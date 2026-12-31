@@ -16,12 +16,13 @@ from psycopg.rows import dict_row
 
 BASE = os.environ.get("CONCLAVE_TEST_PG", "postgresql://postgres@localhost:5432")
 DB = os.environ.get("CONCLAVE_TEST_DB", "conclave_core_test")
-assert re.fullmatch(r"conclave_core_test[a-z0-9_]*", DB), f"CONCLAVE_TEST_DB must start with conclave_core_test: {DB!r}"
-# CONCLAVE_TEST_APP_ROLE=conclave_core has the services under test work with that role's privileges, as they do when
-# deployed, so a grant that is missing fails here too. The tests' own SQL stays the superuser's.
+assert re.fullmatch(r"conclave_core_test[a-z0-9_]*", DB), (
+    f"CONCLAVE_TEST_DB must start with conclave_core_test: {DB!r}"
+)
 APP_ROLE = os.environ.get("CONCLAVE_TEST_APP_ROLE", "")
-assert re.fullmatch(r"[a-z_][a-z0-9_]*|", APP_ROLE), f"CONCLAVE_TEST_APP_ROLE is not a role name: {APP_ROLE!r}"
-# Bind static test service auth before any unit test imports conclave_service (which reads these at import time).
+assert re.fullmatch(r"[a-z_][a-z0-9_]*|", APP_ROLE), (
+    f"CONCLAVE_TEST_APP_ROLE is not a role name: {APP_ROLE!r}"
+)
 os.environ["CONCLAVE_SERVICE_AUTH"] = "static"
 os.environ["CONCLAVE_SERVICE_TOKEN"] = "test-token"
 
@@ -49,9 +50,16 @@ class CoreFactory:
     def uid(self, name: str) -> str:
         return f"{name}_{self.tag}"
 
-    def group(self, gid: str, name: str | None = None, *, allow_release: bool = True, raw: bool = False) -> str:
+    def group(
+        self, gid: str, name: str | None = None, *, allow_release: bool = True, raw: bool = False
+    ) -> str:
         full = gid if raw else self.uid(gid)
-        ok(self.s.post("/v1/groups", json={"group_id": full, "display_name": name or full, "allow_release": allow_release}))
+        ok(
+            self.s.post(
+                "/v1/groups",
+                json={"group_id": full, "display_name": name or full, "allow_release": allow_release},
+            )
+        )
         return full
 
     def principal(
@@ -80,7 +88,13 @@ class CoreFactory:
         return ok(self.s.post("/v1/roles", json={"principal_id": pid, "role": role, "scope_id": scope_id}))
 
     def label(self, all_of: list[str] | None = None, any_of: list[str] | None = None) -> int:
-        return int(ok(self.p.post("/v1/labels:intern", json={"all_of": list(all_of or []), "any_of": list(any_of or [])}))["label_id"])
+        return int(
+            ok(
+                self.p.post(
+                    "/v1/labels:intern", json={"all_of": list(all_of or []), "any_of": list(any_of or [])}
+                )
+            )["label_id"]
+        )
 
     def space(
         self,
@@ -169,7 +183,9 @@ class CoreFactory:
             conn.commit()
 
     def sql(self, query: str, *args: Any):
-        with psycopg.connect(os.environ["CONCLAVE_APP_DB_URL"], autocommit=True, row_factory=dict_row) as conn:
+        with psycopg.connect(
+            os.environ["CONCLAVE_APP_DB_URL"], autocommit=True, row_factory=dict_row
+        ) as conn:
             cur = conn.execute(query, args)
             return cur.fetchall() if cur.description else None
 
@@ -180,7 +196,9 @@ def settle() -> None:
     with psycopg.connect(os.environ["CONCLAVE_APP_DB_URL"], autocommit=True) as conn:
         (now,) = conn.execute("select pg_current_xact_id()::text").fetchone()
         for _ in range(600):
-            if conn.execute("select pg_snapshot_xmin(pg_current_snapshot()) > %s::text::xid8", (now,)).fetchone()[0]:
+            if conn.execute(
+                "select pg_snapshot_xmin(pg_current_snapshot()) > %s::text::xid8", (now,)
+            ).fetchone()[0]:
                 return
             time.sleep(0.1)
     raise AssertionError("a transaction has been open on this Postgres for a minute")
@@ -201,15 +219,13 @@ def apps():
     from conclave_db import apply_migrations
 
     apply_migrations(url)
-    # M-5: Disable autovacuum on the throwaway test DB so background `ANALYZE` workers never hold an old
-    # transaction open and pin `_horizon()` during integration test runs on a shared Postgres cluster.
     with psycopg.connect(url, autocommit=True) as conn:
         for (tbl,) in conn.execute("select tablename from pg_tables where schemaname = 'public'").fetchall():
             conn.execute(f'alter table "{tbl}" set (autovacuum_enabled = false)')
-        # Claim checks ship turned off. Most of what they do is tested here, so they are on unless a test turns them off.
-        conn.execute("update feature_flag set default_enabled = true where feature_key = 'verification.answers'")
+        conn.execute(
+            "update feature_flag set default_enabled = true where feature_key = 'verification.answers'"
+        )
 
-    # Each service opens its pool when it is imported, and that is the only time it reads the address.
     if APP_ROLE:
         os.environ["CONCLAVE_APP_DB_URL"] = f"{url}?options=-c%20role%3D{APP_ROLE}"
     from broker_svc.app import app as broker
@@ -234,7 +250,9 @@ def cf(apps) -> CoreFactory:
 @pytest.fixture(scope="session")
 def db_sql(apps):
     def _run(query: str, *args: Any):
-        with psycopg.connect(os.environ["CONCLAVE_APP_DB_URL"], autocommit=True, row_factory=dict_row) as conn:
+        with psycopg.connect(
+            os.environ["CONCLAVE_APP_DB_URL"], autocommit=True, row_factory=dict_row
+        ) as conn:
             cur = conn.execute(query, args)
             return cur.fetchall() if cur.description else None
 

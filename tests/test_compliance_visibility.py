@@ -68,9 +68,9 @@ def test_compliance_cannot_read_personal_approval_draft_without_compliance_stage
     ps_alice = s.post(
         "/v1/spaces", json={"kind": "personal", "name": f"CV Personal {t}", "created_by": alice}
     ).json()["space_id"]
-    t_ps = s.post(
-        "/v1/tasks", json={"space_id": ps_alice, "requested_by": alice, "agent_role": role}
-    ).json()["task_id"]
+    t_ps = s.post("/v1/tasks", json={"space_id": ps_alice, "requested_by": alice, "agent_role": role}).json()[
+        "task_id"
+    ]
     apr_ps = s.post(
         "/v1/approvals",
         json={
@@ -91,7 +91,6 @@ def test_compliance_cannot_read_personal_approval_draft_without_compliance_stage
         f"Compliance read personal approval draft without a compliance stage: {r_comp.status_code} {r_comp.text}"
     )
 
-    # Positive check: when an approval DOES have a compliance stage, Compliance CAN inspect it and its lineage
     apr_with_comp = f"apr_cstage_{t}"
     with _tx() as conn:
         conn.execute(
@@ -133,9 +132,9 @@ def test_compliance_and_removed_member_cannot_read_private_approval_draft(apps):
         "/v1/spaces",
         json={"kind": "private", "name": f"Private Deal {t}", "created_by": alice, "members": [bob]},
     ).json()["space_id"]
-    t_priv = s.post(
-        "/v1/tasks", json={"space_id": priv, "requested_by": bob, "agent_role": role}
-    ).json()["task_id"]
+    t_priv = s.post("/v1/tasks", json={"space_id": priv, "requested_by": bob, "agent_role": role}).json()[
+        "task_id"
+    ]
     apr_priv = s.post(
         "/v1/approvals",
         json={
@@ -151,15 +150,13 @@ def test_compliance_and_removed_member_cannot_read_private_approval_draft(apps):
         },
     ).json()
 
-    # Non-member Compliance cannot read private draft without a compliance stage
     r_comp = s.get(f"/v1/approvals/{apr_priv['approval_id']}", params={"viewer": comp})
     assert r_comp.status_code in (403, 404)
 
-    # Even if Compliance joins the private room as a member, task-details strips Bob's draft body
     s.post(f"/v1/spaces/{priv}/members", json={"principal_id": comp, "added_by": alice}).raise_for_status()
-    t_priv2 = s.post(
-        "/v1/tasks", json={"space_id": priv, "requested_by": bob, "agent_role": role}
-    ).json()["task_id"]
+    t_priv2 = s.post("/v1/tasks", json={"space_id": priv, "requested_by": bob, "agent_role": role}).json()[
+        "task_id"
+    ]
     apr_priv2 = s.post(
         "/v1/approvals",
         json={
@@ -171,9 +168,11 @@ def test_compliance_and_removed_member_cannot_read_private_approval_draft(apps):
     ).json()
     td_comp = s.get(f"/v1/tasks/{t_priv2}/details", params={"viewer": comp}).json()
     assert f"MEMBER_COMP_NO_BODY_{t}" not in json.dumps(td_comp)
-    assert s.get(f"/v1/approvals/{apr_priv2['approval_id']}", params={"viewer": comp}).status_code in (403, 404)
+    assert s.get(f"/v1/approvals/{apr_priv2['approval_id']}", params={"viewer": comp}).status_code in (
+        403,
+        404,
+    )
 
-    # Removed member Bob loses access to both get_approval and non-pending list_approvals
     s.delete(f"/v1/spaces/{priv}/members/{bob}").raise_for_status()
     r_bob = s.get(f"/v1/approvals/{apr_priv['approval_id']}", params={"viewer": bob})
     assert r_bob.status_code in (403, 404)
@@ -197,9 +196,9 @@ def test_compliance_cannot_read_private_room_lineage_without_release_or_complian
         "/v1/spaces",
         json={"kind": "private", "name": f"Secret M&A Deal {t}", "created_by": alice, "members": [bob]},
     ).json()["space_id"]
-    task_id = s.post(
-        "/v1/tasks", json={"space_id": priv, "requested_by": alice, "agent_role": role}
-    ).json()["task_id"]
+    task_id = s.post("/v1/tasks", json={"space_id": priv, "requested_by": alice, "agent_role": role}).json()[
+        "task_id"
+    ]
     lbl = p.post("/v1/labels:intern", json={"all_of": [], "any_of": []}).json()["label_id"]
     s.post(
         f"/v1/tasks/{task_id}/reads",
@@ -226,11 +225,10 @@ def test_compliance_cannot_read_private_room_lineage_without_release_or_complian
             "name": f"TargetValuation_{t}.pdf",
         },
     ).json()["artifact_id"]
-    msg_id = s.post(
-        f"/v1/tasks/{task_id}/deliver", json={"body": {"text": f"Private memo {t}"}}
-    ).json()["message_id"]
+    msg_id = s.post(f"/v1/tasks/{task_id}/deliver", json={"body": {"text": f"Private memo {t}"}}).json()[
+        "message_id"
+    ]
 
-    # Non-member Compliance gets 404 on ALL private-room lineage entrypoints
     for qparam, qval in (
         ("message_id", msg_id),
         ("artifact_id", art_id),
@@ -240,7 +238,6 @@ def test_compliance_cannot_read_private_room_lineage_without_release_or_complian
         r = s.get("/v1/lineage", params={"viewer": comp, qparam: qval})
         assert r.status_code == 404, f"Compliance read private lineage via {qparam}: {r.status_code} {r.text}"
 
-    # Positive check: Compliance CAN still inspect division-room lineage and approvals without being a member
     div = s.post(
         "/v1/spaces",
         json={
@@ -251,9 +248,9 @@ def test_compliance_cannot_read_private_room_lineage_without_release_or_complian
             "members": [alice],
         },
     ).json()["space_id"]
-    div_task = s.post(
-        "/v1/tasks", json={"space_id": div, "requested_by": alice, "agent_role": role}
-    ).json()["task_id"]
+    div_task = s.post("/v1/tasks", json={"space_id": div, "requested_by": alice, "agent_role": role}).json()[
+        "task_id"
+    ]
     div_apr = s.post(
         "/v1/approvals",
         json={
@@ -263,9 +260,9 @@ def test_compliance_cannot_read_private_room_lineage_without_release_or_complian
             "summary": {"action": "Send email", "to": [alice], "body": f"DIV_BODY_{t}"},
         },
     ).json()["approval_id"]
-    div_msg = s.post(
-        f"/v1/tasks/{div_task}/deliver", json={"body": {"text": f"Division memo {t}"}}
-    ).json()["message_id"]
+    div_msg = s.post(f"/v1/tasks/{div_task}/deliver", json={"body": {"text": f"Division memo {t}"}}).json()[
+        "message_id"
+    ]
 
     r_div_lin = s.get("/v1/lineage", params={"viewer": comp, "message_id": div_msg})
     assert r_div_lin.status_code == 200

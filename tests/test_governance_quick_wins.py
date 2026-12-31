@@ -24,7 +24,9 @@ def qw_world(apps):
         ("qw-cr", "QW Credit", True),
         ("qw-eq", "QW Equities", True),
     ]:
-        s.post("/v1/groups", json={"group_id": gid, "display_name": name, "allow_release": allow_rel}).raise_for_status()
+        s.post(
+            "/v1/groups", json={"group_id": gid, "display_name": name, "allow_release": allow_rel}
+        ).raise_for_status()
 
     people = [
         ("qw_comp", "QW Compliance", "public", True, ["qw-res"]),
@@ -47,8 +49,12 @@ def qw_world(apps):
             },
         ).raise_for_status()
 
-    s.post("/v1/roles", json={"principal_id": "qw_comp", "role": "compliance_admin", "scope_id": "*"}).raise_for_status()
-    s.post("/v1/roles", json={"principal_id": "qw_plat", "role": "platform_admin", "scope_id": "*"}).raise_for_status()
+    s.post(
+        "/v1/roles", json={"principal_id": "qw_comp", "role": "compliance_admin", "scope_id": "*"}
+    ).raise_for_status()
+    s.post(
+        "/v1/roles", json={"principal_id": "qw_plat", "role": "platform_admin", "scope_id": "*"}
+    ).raise_for_status()
 
     s.post(
         "/v1/divisions",
@@ -87,15 +93,18 @@ def qw_world(apps):
 
 def test_multi_compartment_ethical_walls(apps, qw_world):
     s = apps["session"]
-    # Non-compliance cannot add or delete barrier conflicts.
     assert (
         s.post(
             "/v1/barriers/conflicts",
-            json={"actor": "qw_cr1", "barrier_a": "deal:alpha", "barrier_b": "deal:beta", "description": "no"},
+            json={
+                "actor": "qw_cr1",
+                "barrier_a": "deal:alpha",
+                "barrier_b": "deal:beta",
+                "description": "no",
+            },
         ).status_code
         == 403
     )
-    # Default private/public wall cannot be removed even by Compliance.
     assert (
         s.delete(
             "/v1/barriers/conflicts",
@@ -104,7 +113,6 @@ def test_multi_compartment_ethical_walls(apps, qw_world):
         == 403
     )
 
-    # Compliance establishes deal:alpha <-> deal:beta ethical wall.
     added = s.post(
         "/v1/barriers/conflicts",
         json={
@@ -120,21 +128,21 @@ def test_multi_compartment_ethical_walls(apps, qw_world):
     listed = s.get("/v1/barriers/conflicts", params={"viewer": "qw_comp"}).json()
     assert any(r["barrier_a"] == "deal:alpha" and r["barrier_b"] == "deal:beta" for r in listed)
 
-    # Creating a room with both deal:alpha and deal:beta is blocked by Cedar!
     blocked = s.post(
         "/v1/spaces",
         json={"kind": "private", "name": "Conflict Deal", "created_by": "qw_alpha", "members": ["qw_beta"]},
     )
     assert blocked.status_code == 403
 
-    # Room with qw_alpha alone succeeds, inviting qw_beta is blocked, check-invite reports blocked.
     room = s.post(
         "/v1/spaces",
         json={"kind": "private", "name": "Alpha Only", "created_by": "qw_alpha", "members": []},
     ).json()
     sid = room["space_id"]
     assert (
-        s.post(f"/v1/spaces/{sid}/members", json={"principal_id": "qw_beta", "added_by": "qw_alpha"}).status_code
+        s.post(
+            f"/v1/spaces/{sid}/members", json={"principal_id": "qw_beta", "added_by": "qw_alpha"}
+        ).status_code
         == 403
     )
     chk = s.post(
@@ -143,7 +151,6 @@ def test_multi_compartment_ethical_walls(apps, qw_world):
     ).json()
     assert chk["allowed"] is False
 
-    # Compliance wall-crossing overrides the deal conflict cleanly!
     wc = s.post(
         "/v1/wall-crossings",
         json={
@@ -161,7 +168,6 @@ def test_multi_compartment_ethical_walls(apps, qw_world):
     assert dec.status_code == 200 and dec.json()["status"] == "approved"
     assert "qw_beta" in s.get(f"/v1/spaces/{sid}").json()["members"]
 
-    # Removing the custom deal wall restores direct room creation.
     rm = s.delete(
         "/v1/barriers/conflicts",
         params={"actor": "qw_comp", "barrier_a": "deal:alpha", "barrier_b": "deal:beta"},
@@ -176,7 +182,6 @@ def test_multi_compartment_ethical_walls(apps, qw_world):
 
 def test_cross_division_room_restriction(apps, qw_world):
     s = apps["session"]
-    # qw_div_credit has allow_cross_division_rooms = False -> qw_cr1 (Credit) + qw_eq1 (Equities) blocked.
     denied = s.post(
         "/v1/spaces",
         json={"kind": "private", "name": "Cross Div Blocked", "created_by": "qw_cr1", "members": ["qw_eq1"]},
@@ -190,7 +195,6 @@ def test_cross_division_room_restriction(apps, qw_world):
     ).json()
     assert chk["allowed"] is False and "cross-division" in (chk["reason"] or "").lower()
 
-    # Same-division room (qw_cr1 + qw_cr2) succeeds, but inviting qw_eq1 into it is blocked.
     ok_room = s.post(
         "/v1/spaces",
         json={"kind": "private", "name": "Credit Same Div", "created_by": "qw_cr1", "members": ["qw_cr2"]},
@@ -211,7 +215,6 @@ def test_approval_ttl_peer_four_eyes_rationale_and_history(apps, qw_world):
     ).json()
     sid = room["space_id"]
 
-    # Create a 4-eyes peer approval policy with 60m TTL on actions.email_send for this room.
     pol = s.post(
         "/v1/approval-policies",
         json={
@@ -246,7 +249,6 @@ def test_approval_ttl_peer_four_eyes_rationale_and_history(apps, qw_world):
         aid = apr["approval_id"]
         assert apr["expires_at"] is not None
 
-        # Requester (qw_cr1) CANNOT self-approve a peer (4-eyes) stage; outsider (qw_eq1) cannot either!
         assert (
             s.post(f"/v1/approvals/{aid}/decide", json={"principal_id": "qw_cr1", "allow": True}).status_code
             == 403
@@ -256,7 +258,6 @@ def test_approval_ttl_peer_four_eyes_rationale_and_history(apps, qw_world):
             == 403
         )
 
-        # Peer (qw_cr2) sees it in inbox and pending approvals, and approves with written rationale!
         inbox_cr2 = s.get("/v1/inbox", params={"principal_id": "qw_cr2"}).json()
         assert any(a["approval_id"] == aid for a in inbox_cr2["approvals"])
 
@@ -273,11 +274,9 @@ def test_approval_ttl_peer_four_eyes_rationale_and_history(apps, qw_world):
         assert decided.json()["decision_reason"] == "Checked figures against Q4 credit book"
         assert decided.json()["stages"][0]["reason"] == "Checked figures against Q4 credit book"
 
-        # Historical list_approvals(status='approved') returns the item to the stage decider!
         hist = s.get("/v1/approvals", params={"principal_id": "qw_cr2", "status": "approved"}).json()
         assert any(a["approval_id"] == aid for a in hist)
 
-        # Now verify TTL auto-expiration rejects late approval with 409 and flips status='expired'.
         apr2 = s.post(
             "/v1/approvals",
             json={
@@ -333,7 +332,6 @@ def test_sandbox_snapshot_covered_by_sandbox_export_policy(apps, qw_world):
 
 def test_compliance_audit_explorer_redacts_private_bodies_and_blocks_search_oracle(apps, qw_world):
     s, b = apps["session"], apps["broker"]
-    # Post a secret message in qw_cr1's personal space & mint a broker token.
     secret_phrase = "PERSONAL_SECRET_CANARY_99812"
     s.post(
         "/v1/spaces/personal_qw_cr1/messages",
@@ -346,12 +344,12 @@ def test_compliance_audit_explorer_redacts_private_bodies_and_blocks_search_orac
     mint = b.post("/v1/task-tokens", json={"task_id": t["task_id"], "tool": "store1.search"})
     assert mint.status_code == 200
 
-    # Non-compliance receives 403 on all three explorer endpoints.
     for path in ("/v1/audit/events", "/v1/audit/token-mints", "/v1/audit/entitlements"):
         assert s.get(path, params={"actor": "qw_cr1"}).status_code == 403
 
-    # Compliance sees events, but personal/private message bodies are redacted AND q cannot oracle-match them!
-    oracle = s.get("/v1/audit/events", params={"actor": "qw_comp", "stream": "message", "q": secret_phrase}).json()
+    oracle = s.get(
+        "/v1/audit/events", params={"actor": "qw_comp", "stream": "message", "q": secret_phrase}
+    ).json()
     assert oracle["events"] == [], "Compliance q filter must never act as a search oracle on private rooms"
 
     msgs = s.get(
@@ -361,7 +359,6 @@ def test_compliance_audit_explorer_redacts_private_bodies_and_blocks_search_orac
     assert secret_phrase not in json.dumps(msgs["events"])
     assert any(e["record"].get("body", {}).get("_redacted") is True for e in msgs["events"])
 
-    # Compliance can inspect token mints and entitlement events.
     mints = s.get("/v1/audit/token-mints", params={"actor": "qw_comp", "task_id": t["task_id"]}).json()
     assert any(m["tool"] == "store1.search" and m["decision"] == "allowed" for m in mints["mints"])
     ents = s.get("/v1/audit/entitlements", params={"actor": "qw_comp"}).json()
@@ -397,7 +394,6 @@ def test_task_usage_budget_config_and_live_spillover(apps, qw_world):
     assert details["task"]["usage"]["cost_usd"] == pytest.approx(0.0085)
     assert any(m["tool"] == "store1.search" for m in details["token_mints"])
 
-    # Verify LiveHub >7KB spillover writes to live_frame_spillover and loads intact.
     from conclave_db import Database
     from session_svc.live import LiveHub
 

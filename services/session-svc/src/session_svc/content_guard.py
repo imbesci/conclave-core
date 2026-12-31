@@ -41,51 +41,82 @@ DLP_WINDOW_OVERLAP = 512
 MAX_ADMISSION_CLAUSES = 16
 _UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", re.IGNORECASE)
 
-# Common Cyrillic / Greek / Latin confusable homoglyphs folded prior to DLP regex matching (P2-M1).
 _HOMOGLYPH_TABLE = str.maketrans(
     {
-        # Cyrillic lowercase & uppercase lookalikes
-        "\u0430": "a", "\u0410": "A",
-        "\u0432": "b", "\u0412": "B",
-        "\u0441": "c", "\u0421": "C",
-        "\u0501": "d", "\u0500": "D",
-        "\u0435": "e", "\u0415": "E",
-        "\u0455": "s", "\u0405": "S",
-        "\u04bb": "h", "\u041d": "H",
-        "\u0456": "i", "\u0406": "I",
-        "\u0458": "j", "\u0408": "J",
-        "\u043a": "k", "\u041a": "K",
-        "\u043c": "m", "\u041c": "M",
-        "\u043e": "o", "\u041e": "O",
-        "\u0440": "p", "\u0420": "P",
-        "\u0442": "t", "\u0422": "T",
-        "\u0443": "y", "\u0423": "Y",
-        "\u0445": "x", "\u0425": "X",
-        # Greek lowercase & uppercase lookalikes
-        "\u03b1": "a", "\u0391": "A",
-        "\u03b2": "b", "\u0392": "B",
-        "\u03b5": "e", "\u0395": "E",
-        "\u03b6": "z", "\u0396": "Z",
-        "\u03b7": "n", "\u0397": "H",
-        "\u03b9": "i", "\u0399": "I",
-        "\u03ba": "k", "\u039a": "K",
-        "\u03bc": "m", "\u039c": "M",
-        "\u03bd": "v", "\u039d": "N",
-        "\u03bf": "o", "\u039f": "O",
-        "\u03c1": "p", "\u03a1": "P",
-        "\u03c4": "t", "\u03a4": "T",
-        "\u03c5": "u", "\u03a5": "Y",
-        "\u03c7": "x", "\u03a7": "X",
-        # Dash/hyphen variants
-        "\u2010": "-", "\u2011": "-", "\u2012": "-", "\u2013": "-", "\u2014": "-", "\u2212": "-",
+        "\u0430": "a",
+        "\u0410": "A",
+        "\u0432": "b",
+        "\u0412": "B",
+        "\u0441": "c",
+        "\u0421": "C",
+        "\u0501": "d",
+        "\u0500": "D",
+        "\u0435": "e",
+        "\u0415": "E",
+        "\u0455": "s",
+        "\u0405": "S",
+        "\u04bb": "h",
+        "\u041d": "H",
+        "\u0456": "i",
+        "\u0406": "I",
+        "\u0458": "j",
+        "\u0408": "J",
+        "\u043a": "k",
+        "\u041a": "K",
+        "\u043c": "m",
+        "\u041c": "M",
+        "\u043e": "o",
+        "\u041e": "O",
+        "\u0440": "p",
+        "\u0420": "P",
+        "\u0442": "t",
+        "\u0422": "T",
+        "\u0443": "y",
+        "\u0423": "Y",
+        "\u0445": "x",
+        "\u0425": "X",
+        "\u03b1": "a",
+        "\u0391": "A",
+        "\u03b2": "b",
+        "\u0392": "B",
+        "\u03b5": "e",
+        "\u0395": "E",
+        "\u03b6": "z",
+        "\u0396": "Z",
+        "\u03b7": "n",
+        "\u0397": "H",
+        "\u03b9": "i",
+        "\u0399": "I",
+        "\u03ba": "k",
+        "\u039a": "K",
+        "\u03bc": "m",
+        "\u039c": "M",
+        "\u03bd": "v",
+        "\u039d": "N",
+        "\u03bf": "o",
+        "\u039f": "O",
+        "\u03c1": "p",
+        "\u03a1": "P",
+        "\u03c4": "t",
+        "\u03a4": "T",
+        "\u03c5": "u",
+        "\u03a5": "Y",
+        "\u03c7": "x",
+        "\u03a7": "X",
+        "\u2010": "-",
+        "\u2011": "-",
+        "\u2012": "-",
+        "\u2013": "-",
+        "\u2014": "-",
+        "\u2212": "-",
     }
 )
 
 
-# Blank-like separators that can either split words (when replacing space) OR be deleted mid-word (R3-5).
-_SEPARATOR_EVASION_CHARS = frozenset({"\x0b", "\x0c", "\x85", "\u115f", "\u1160", "\u2800", "\u3164", "\uffa0"})
+_SEPARATOR_EVASION_CHARS = frozenset(
+    {"\x0b", "\x0c", "\x85", "\u115f", "\u1160", "\u2800", "\u3164", "\uffa0"}
+)
 
-# Precomputed C-speed translation tables for pure-ASCII fast path (bit-for-bit identical to Unicode loop).
 _ASCII_STRIP_TABLE = str.maketrans(
     {cp: None for cp in range(128) if cp not in (0x09, 0x0A, 0x0D) and (cp < 0x20 or cp == 0x7F)}
 )
@@ -98,8 +129,6 @@ _ASCII_SEP_SPACE_TABLE = str.maketrans(
 )
 
 
-# Invisible / default-ignorable characters outside Unicode category Cf that can be inserted mid-word to evade DLP (P2-N9):
-# variation selectors, Mongolian free variation selectors, Combining Grapheme Joiner (U+034F), Hangul/Braille fillers.
 def _is_invisible_dlp_char(ch: str) -> bool:
     cp = ord(ch)
     if ch in ("\n", "\r", "\t", " "):
@@ -171,7 +200,11 @@ def chunk_texts_for_hash(chunks: Iterable[Any]) -> list[str]:
 
 def normalized_text_sha256(texts: Iterable[str]) -> str | None:
     """Compute a canonical SHA-256 digest over normalized non-trivial (>= 64 chars) extracted text (P2-M6)."""
-    parts = [re.sub(r"\s+", " ", normalize_dlp_folded(t)).strip().casefold() for t in texts if isinstance(t, str) and t.strip()]
+    parts = [
+        re.sub(r"\s+", " ", normalize_dlp_folded(t)).strip().casefold()
+        for t in texts
+        if isinstance(t, str) and t.strip()
+    ]
     joined = " ".join(p for p in parts if p)
     if len(joined) < 64:
         return None
@@ -284,7 +317,6 @@ def _fold_dlp_pattern(pattern: str) -> str:
             if buf:
                 out.append(_fold_segment("".join(buf)))
                 buf.clear()
-            # Scan to matching unescaped ']' (respecting leading '[]...' / '[^]...').
             j = i + 1
             if j < n and base[j] == "^":
                 j += 1
@@ -299,7 +331,6 @@ def _fold_dlp_pattern(pattern: str) -> str:
                 j += 1
             if j < n and base[j] == "]":
                 inner = base[i + 1 : j]
-                # R4-N5: Never fold inside character classes with a range like [А-Я] or [а-яё]!
                 if _class_has_range(inner):
                     out.append(base[i : j + 1])
                 else:
@@ -423,8 +454,6 @@ def _match_group_dlp(rules: list[dict], texts: list[str]) -> set[str]:
     if has_sep:
         passes.extend([(False, True), (True, True)])
     matched: set[str] = set()
-    # P2-N9 / R3-4 / R3-5: Linear-time RE2 matching against base NFKC AND folded text/patterns, plus
-    # space-replaced blank separators when present so VT/FF/NEL/Hangul/Braille separators cannot defeat `\s+`.
     for folded, sep_as_space in passes:
         if len(matched) == len(dlp_rules):
             break
@@ -481,14 +510,12 @@ def _match_sensitivity_labels(
             else:
                 name_parts.append(p.casefold())
 
-        # 1. GUID match ALWAYS takes precedence over display name (P2-M8).
         if guid_part is not None:
             if guid_part in unrestricted:
                 continue
             if guid_part in by_label:
                 matched |= by_label[guid_part]
                 continue
-            # Unknown GUID: allow display-name match ONLY against groups (or unrestricted) that did NOT bind a specific GUID.
             hit_from_name: set[str] = set()
             unrestricted_by_name = False
             for nm in name_parts:
@@ -507,7 +534,6 @@ def _match_sensitivity_labels(
                 unmapped.append(raw)
             continue
 
-        # 2. No GUID present (name-only label): check explicit unrestricted first, then mapped groups / exact group_id.
         if any(nm in unrestricted for nm in name_parts):
             continue
         hit_groups: set[str] = set()
@@ -556,11 +582,12 @@ def classify_and_check_room_content(
         needed = sorted(set(clean_explicit) | set(clean_any_of))
         known = {
             r["group_id"]
-            for r in conn.execute("select group_id from acg_group where group_id = any(%s)", (needed,)).fetchall()
+            for r in conn.execute(
+                "select group_id from acg_group where group_id = any(%s)", (needed,)
+            ).fetchall()
         }
         missing = sorted(set(needed) - known)
         if missing:
-            # Neutral error so callers cannot probe group existence (P1-H5 / Low).
             raise HTTPException(400, "unknown or invalid classification group")
 
     rules = _load_group_rules(conn) if (clean_texts or clean_mip) else []
@@ -570,7 +597,9 @@ def classify_and_check_room_content(
         raise HTTPException(403, NEUTRAL_RESTRICTED_MSG)
 
     existing_set: set[int] = {int(x) for x in existing_label_ids}
-    admission_labels: set[int] = set(space_admission_labels(conn, space)) if include_space_admission else set()
+    admission_labels: set[int] = (
+        set(space_admission_labels(conn, space)) if include_space_admission else set()
+    )
     content_labels: set[int] = set()
 
     all_of_groups = sorted(dlp_groups | mip_groups | set(clean_explicit))
@@ -590,10 +619,12 @@ def classify_and_check_room_content(
             raise HTTPException(403, NEUTRAL_RESTRICTED_MSG)
 
     if enforce_epoch:
-        # P1-H8: In strict division spaces with multi-alternative admission (e.g., [[A],[B]]), division admission
-        # labels are stamped by the room itself and should not self-block division writes; still check all content labels.
         if space.get("kind") == "division":
-            check_pool = (existing_set - admission_labels) | content_labels if enforce_epoch_on_existing else (content_labels - existing_set)
+            check_pool = (
+                (existing_set - admission_labels) | content_labels
+                if enforce_epoch_on_existing
+                else (content_labels - existing_set)
+            )
         else:
             check_pool = final_labels if enforce_epoch_on_existing else (added_labels - existing_set)
         to_check = sorted(check_pool)
@@ -672,8 +703,6 @@ def reclassify_artifact_content(
     Returns ``(updated_label_ids, labels_changed, epoch_permitted)``.
     Raises HTTPException(403) if an unmapped sensitivity label is found.
     """
-    # Lock candidate artifact(s) in deterministic ascending artifact_id order FIRST so concurrent workers
-    # finishing same-hash files across rooms can never AB/BA deadlock.
     text_list = list(texts)
     extra_list = list(extra_scan_texts)
     text_hash = normalized_text_sha256(text_list) if compute_text_hash else None
@@ -716,12 +745,6 @@ def reclassify_artifact_content(
     if not space:
         return sorted(locked_art.get("label_ids") or []), False, False
     existing = sorted({int(x) for x in (locked_art.get("label_ids") or [])})
-    # R3-1 / R4-N2 / R4-N3 / R4-N4: Keep 3 label tiers strictly separate!
-    # 1. `text_only`: DLP labels discovered on canonical chunk text (may spread by content_sha256, uri, series, AND text_sha256).
-    # 2. `meta_only`: labels discovered ONLY in file metadata (sheet names / MIP labels) — spread ONLY to same-file copies
-    #    (artifact_id, series_id, content_sha256, uri), NEVER by text_sha256 (R4-N4)!
-    # 3. `inherited_only`: labels inherited from prior text_sha256 copies (which may include another room's admission label) —
-    #    apply STRICTLY to locked_art + locked_art's own room derivatives, read_log, answers, task cancellation, and audit (R3-1, R4-N3)!
     text_only = classify_and_check_room_content(
         conn,
         space=space,
@@ -752,11 +775,11 @@ def reclassify_artifact_content(
     content_only = sorted(set(text_only) | set(meta_only))
     updated_set = set(existing) | set(content_only)
 
-    # P2-N12 / P2-N14: Inherit labels from prior text_sha256 copies across rooms onto locked_art ONLY,
-    # and enforce compliance no_reshare/released bans on background uploads too.
     if text_hash:
         prior_hash_rows = [
-            r for aid, r in locked_by_id.items() if aid != locked_art["artifact_id"] and r.get("text_sha256") == text_hash
+            r
+            for aid, r in locked_by_id.items()
+            if aid != locked_art["artifact_id"] and r.get("text_sha256") == text_hash
         ]
         for r in prior_hash_rows:
             pm = r["meta"] if isinstance(r["meta"], dict) else {}
@@ -766,8 +789,6 @@ def reclassify_artifact_content(
 
     updated = sorted(updated_set)
     ep = epoch_info(conn, locked_art["space_id"], int(locked_art["epoch"]))
-    # P2-N8: Mirror classify_and_check_room_content — division admission labels are stamped by the room itself
-    # and must not self-block background uploads in strict multi-alternative division spaces.
     own_div_adm = set(space_admission_labels(conn, space)) if space.get("kind") == "division" else set()
     ep_permitted = bool(
         ep and label_set_readable(sorted(updated_set - own_div_adm), set(ep["permitted_label_ids"]))
@@ -831,7 +852,6 @@ def reclassify_artifact_content(
                 where c.row_id = r.row_id and r.artifact_id = any(%s)""",
             (labels_to_add, ordered_ids),
         )
-        # H5: Allow retroactive relabelling on memories even in closed rooms without hitting CL001.
         conn.execute("select set_config('conclave.system_memory_op', '1', true)")
         if touched_msg_ids:
             conn.execute(
@@ -877,8 +897,6 @@ def reclassify_artifact_content(
                 (labels_to_add, t["task_id"]),
             ).fetchall()
             relabelled_msg_ids = [r["message_id"] for r in relabelled_msgs]
-            # Propagate retroactive file labels to ANY memory created by this reader task, pinned from its
-            # delivered answers, or referencing it in memory_evidence (closing the answer-pin relabelling gap).
             conn.execute("select set_config('conclave.system_memory_op', '1', true)")
             conn.execute(
                 """update memory
@@ -901,7 +919,6 @@ def reclassify_artifact_content(
                     )
         return True
 
-    # Identify same-file copies (never matched purely by text_sha256, R4-N4).
     my_aid = locked_art["artifact_id"]
     my_sp = locked_art["space_id"]
     my_series = locked_art.get("series_id")
@@ -918,21 +935,22 @@ def reclassify_artifact_content(
     all_related_ids = sorted(locked_by_id)
 
     propagated_labels: set[int] = set()
-    # Tier C (R3-1, R4-N3): Inherited prior-copy labels apply ONLY to locked_art + its OWN room derivatives/tasks!
     inherited_only = sorted(set(added_to_self) - set(content_only))
     if inherited_only:
         _propagate_to_artifacts([my_aid], inherited_only)
         propagated_labels.update(inherited_only)
 
-    # Tier A (R4-N2): Text-discovered DLP labels propagate to ALL related copies (including same-text_sha256 copies),
-    # even when append_sections already labeled locked_art before finish_file computed text_sha256!
     if text_only:
         if compute_text_hash:
             text_targets = [
                 aid
                 for aid in all_related_ids
-                if aid == my_aid and (set(text_only) - set(existing))
-                or (aid != my_aid and not (set(text_only) <= {int(x) for x in (locked_by_id[aid].get("label_ids") or [])}))
+                if aid == my_aid
+                and (set(text_only) - set(existing))
+                or (
+                    aid != my_aid
+                    and not (set(text_only) <= {int(x) for x in (locked_by_id[aid].get("label_ids") or [])})
+                )
             ]
         else:
             text_targets = all_related_ids if (set(text_only) - set(existing)) else []
@@ -940,13 +958,16 @@ def reclassify_artifact_content(
             _propagate_to_artifacts(text_targets, text_only)
             propagated_labels.update(text_only)
 
-    # Tier B (R4-N4): Metadata-only labels (sheet names / MIP sensitivity labels) propagate ONLY to same-file copies!
     if meta_only:
         meta_targets = [
             aid
             for aid in same_file_ids
-            if aid == my_aid and (set(meta_only) - set(existing))
-            or (aid != my_aid and not (set(meta_only) <= {int(x) for x in (locked_by_id[aid].get("label_ids") or [])}))
+            if aid == my_aid
+            and (set(meta_only) - set(existing))
+            or (
+                aid != my_aid
+                and not (set(meta_only) <= {int(x) for x in (locked_by_id[aid].get("label_ids") or [])})
+            )
         ]
         if meta_targets:
             _propagate_to_artifacts(meta_targets, meta_only)

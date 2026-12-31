@@ -127,7 +127,6 @@ def test_join_starts_new_epoch_and_pinned_task_goes_back_to_requester(apps, worl
     assert r["changed"] and r["epoch"] == 2
     narrowed = set(epoch(s, "q4", 2)["permitted_label_ids"])
     assert world["L2"] not in narrowed and world["L1"] in narrowed
-    # A join doesn't revoke: the pinned task can still get tokens for its own epoch.
     assert (
         b.post("/v1/task-tokens", json={"task_id": pytest.lead_task, "tool": "store1.search"}).status_code
         == 200
@@ -241,7 +240,6 @@ def test_directory_lists_names_not_groups(apps, world):
 
 def test_cancelled_or_revoked_task_cannot_deliver(apps, world):
     s = apps["session"]
-    # Restore ana's group 3 and test both division revocation and manual cancel blocking deliver().
     s.post(
         "/v1/entitlements/events", json={"principal_id": "ana", "group_id": "3", "op": "add"}
     ).raise_for_status()
@@ -257,7 +255,6 @@ def test_cancelled_or_revoked_task_cannot_deliver(apps, world):
         == 409
     )
 
-    # Division space revocation cancels task and blocks delivery even though epoch didn't advance.
     s.post("/v1/spaces/eq/members", json={"principal_id": "ben", "added_by": "ben"}).raise_for_status()
     div_t = s.post("/v1/tasks", json={"space_id": "eq", "requested_by": "ben", "agent_role": "lead"}).json()
     s.post(
@@ -280,7 +277,6 @@ def test_same_epoch_label_mismatch_blocks_delivery(apps, world):
     t = s.post(
         "/v1/tasks", json={"space_id": room["space_id"], "requested_by": "ana", "agent_role": "lead"}
     ).json()
-    # Simulate an invariant breach where read_log somehow recorded L3 (Ana-only) in the A+B room.
     s.post(
         f"/v1/tasks/{t['task_id']}/reads",
         json={"server": "store1", "items": [{"label_id": world["L3"], "object_ref": "secret"}]},
@@ -292,7 +288,6 @@ def test_same_epoch_label_mismatch_blocks_delivery(apps, world):
 
 def test_barrier_hides_division_space_in_directory_and_check_invite(apps, world):
     s = apps["session"]
-    # Give Dana EQ so she meets admission, but her private barrier conflicts with public division space eq.
     s.post(
         "/v1/entitlements/events", json={"principal_id": "dana", "group_id": "EQ", "op": "add"}
     ).raise_for_status()
@@ -313,7 +308,6 @@ def test_share_to_room_flow_check_and_prejoin_artifacts(apps, world):
         "/v1/spaces",
         json={"kind": "private", "name": "Share target", "created_by": "ana", "members": ["ben"]},
     ).json()
-    # Create an artifact in epoch 1 before Chloe joins.
     s.post(
         "/v1/artifacts",
         json={
@@ -332,7 +326,6 @@ def test_share_to_room_flow_check_and_prejoin_artifacts(apps, world):
         "newcomer must not see pre-join artifacts"
     )
 
-    # Ana produces a group-3 answer in her personal workspace -> blocked from sharing to room.
     pt = s.post(
         "/v1/tasks", json={"space_id": "personal_ana", "requested_by": "ana", "agent_role": "lead"}
     ).json()
@@ -355,7 +348,6 @@ def test_share_to_room_flow_check_and_prejoin_artifacts(apps, world):
     assert blocked.json()["detail"]["error"] == "share_blocked"
     assert blocked.json()["detail"]["prompt"] == "Falcon?"
 
-    # Ana produces a group-1 answer -> allowed to share to room.
     pt2 = s.post(
         "/v1/tasks", json={"space_id": "personal_ana", "requested_by": "ana", "agent_role": "lead"}
     ).json()
@@ -377,7 +369,6 @@ def test_share_to_room_flow_check_and_prejoin_artifacts(apps, world):
 
 def test_threads_memories_and_500_division_members(apps, world):
     s = apps["session"]
-    # Threads on division space.
     root_msg = s.post(
         "/v1/spaces/eq/messages", json={"author": "ana", "kind": "chat", "body": {"text": "Morning brief"}}
     ).json()
@@ -398,7 +389,6 @@ def test_threads_memories_and_500_division_members(apps, world):
     ).json()
     assert len(replies) == 1 and replies[0]["body"]["text"] == "Go deeper"
 
-    # Labeled memory filtered by epoch.
     room = s.post(
         "/v1/spaces", json={"kind": "private", "name": "Mem room", "created_by": "ana", "members": ["ben"]}
     ).json()
@@ -414,7 +404,6 @@ def test_threads_memories_and_500_division_members(apps, world):
         "group 2 memory must not surface after Chloe joins"
     )
 
-    # 500 simulated members joining & leaving division space cause zero epoch changes.
     before_epoch = s.get("/v1/spaces/eq").json()["current_epoch"]
     for i in range(500):
         pid = f"sim_{i}"

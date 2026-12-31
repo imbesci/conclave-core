@@ -46,7 +46,10 @@ class MemoryIn(BaseModel):
 
 
 _MemoryWriteCaller = require_caller_roles(
-    "edge:conclave-edge-api", "core:conclave-core", "agents:conclave-agents-worker", "agents:conclave-agents-api"
+    "edge:conclave-edge-api",
+    "core:conclave-core",
+    "agents:conclave-agents-worker",
+    "agents:conclave-agents-api",
 )
 
 
@@ -103,7 +106,9 @@ def _record_history_taint(
     extra_label_ids: list[int] | None = None,
 ) -> None:
     """Stamp every label (and untrusted integrity flag) from a prior chat turn into read_log for IFC soundness."""
-    lids = sorted({int(x) for x in (msg_row.get("label_ids") or [])} | {int(x) for x in (extra_label_ids or [])})
+    lids = sorted(
+        {int(x) for x in (msg_row.get("label_ids") or [])} | {int(x) for x in (extra_label_ids or [])}
+    )
     if not lids and not untrusted:
         return
     if not lids:
@@ -194,13 +199,11 @@ def build_memory_history_router(db: Database) -> APIRouter:
                 if not message_visible_in_scope(conn, space, min_ep, set(mine), src_msg):
                     raise HTTPException(404, "unknown message")
                 src_body = src_msg.get("body") or {}
-                # M12: Do not allow pinning compliance-released no-reshare messages (their empty labels would strip the restriction).
                 if src_body.get("released") or src_body.get("no_reshare"):
                     raise HTTPException(
                         403,
                         "Compliance-released items marked no-reshare cannot be pinned into room context.",
                     )
-                # M13: Always copy canonical body & task_id from source message so pin authorship cannot be spoofed.
                 if task_id and src_msg.get("task_id") and task_id != src_msg["task_id"]:
                     raise HTTPException(400, "task_id does not match source_message_id")
                 from .viewer_access import effective_thread_visibility
@@ -210,18 +213,20 @@ def build_memory_history_router(db: Database) -> APIRouter:
                 )
                 task_id = src_msg.get("task_id")
                 raw_text = text_with_notes(src_body).strip()
-                # Pass2-#15: Explicitly mark when a long answer was truncated at the 4,000-char memory cap.
                 pin_truncated = len(raw_text) > 4000
                 text_body = raw_text[:4000]
                 if not title:
                     said = str(src_body.get("text") or "").strip()
                     first_line = (said.splitlines()[0] if said else "Pinned answer").lstrip("#*•- ").strip()
                     title = _clean_memory_title(first_line)[:90] or "Pinned insight"
-                # Pass2-#11: Preserve untrusted data taint when pinning an agent answer or tainted task output!
                 if task_id:
-                    st = conn.execute("select root_task_id from task where task_id = %s", (task_id,)).fetchone()
+                    st = conn.execute(
+                        "select root_task_id from task where task_id = %s", (task_id,)
+                    ).fetchone()
                     if st:
-                        pin_untrusted = task_has_untrusted_reads(conn, st["root_task_id"], exempt_history=True)
+                        pin_untrusted = task_has_untrusted_reads(
+                            conn, st["root_task_id"], exempt_history=True
+                        )
                 elif src_msg["kind"] == "agent":
                     pin_untrusted = True
             elif task_id:
@@ -230,7 +235,8 @@ def build_memory_history_router(db: Database) -> APIRouter:
                     raise HTTPException(403, "task does not belong to this space")
                 min_ep = int(mem["joined_epoch"]) if (mem and space["kind"] == "private") else 0
                 if (mem and task["epoch"] < min_ep) or (
-                    mem and not thread_root_visible(conn, space, min_ep, set(mine), task.get("thread_root_id"))
+                    mem
+                    and not thread_root_visible(conn, space, min_ep, set(mine), task.get("thread_root_id"))
                 ):
                     raise HTTPException(404, "unknown task")
                 from .viewer_access import effective_thread_visibility
@@ -252,8 +258,6 @@ def build_memory_history_router(db: Database) -> APIRouter:
             else:
                 epoch = int(space["current_epoch"])
 
-            # Always attach declared admission labels (division spaces and deal-bound private rooms)
-            # and classify memory title/body against group DLP rules (for both manual AND agent/pinned memories — P1-C3).
             labels = classify_and_check_room_content(
                 conn,
                 space=space,
@@ -277,7 +281,6 @@ def build_memory_history_router(db: Database) -> APIRouter:
             ep = epoch_info(conn, space_id, epoch)
             if not ep or not label_set_readable(labels, set(ep["permitted_label_ids"])):
                 raise HTTPException(403, "memory labels exceed epoch scope")
-            # Also verify the space's CURRENT epoch permits the labels if pinning a message from an earlier non-revoked epoch.
             cur_ep = epoch_info(conn, space_id, int(space["current_epoch"]))
             if cur_ep and not label_set_readable(labels, set(cur_ep["permitted_label_ids"])):
                 raise HTTPException(403, "memory labels exceed current room scope")
@@ -328,10 +331,13 @@ def build_memory_history_router(db: Database) -> APIRouter:
         out = {k: v for k, v in dict(row).items() if k != "tsv"}
         return {**out, "created_by_name": creator["display_name"]}
 
-
     @router.get("/v1/spaces/{space_id}/memories")
     def list_memories(
-        space_id: str, viewer: str | None = None, epoch: int | None = None, limit: int = 50, _=EdgeOrCoreCaller
+        space_id: str,
+        viewer: str | None = None,
+        epoch: int | None = None,
+        limit: int = 50,
+        _=EdgeOrCoreCaller,
     ) -> list[dict]:
         """Return only space memories whose label set is readable by the epoch (and active viewer if provided)."""
         with db.tx() as conn:
@@ -355,7 +361,6 @@ def build_memory_history_router(db: Database) -> APIRouter:
             if mine is not None:
                 permitted &= mine
             agent_min_epoch = _room_file_min_epoch(conn, space)
-            # Filter label_ids in SQL BEFORE applying LIMIT so restricted rows never starve readable results.
             rows = conn.execute(
                 """
                 select m.*, coalesce(p.display_name, m.created_by) as created_by_name
@@ -380,7 +385,6 @@ def build_memory_history_router(db: Database) -> APIRouter:
                 if label_set_readable(r["label_ids"], permitted)
             ]
 
-
     @router.delete("/v1/spaces/{space_id}/memories/{memory_id}")
     def delete_memory(space_id: str, memory_id: str, actor: str, _=EdgeOrCoreCaller) -> dict:
         with db.tx() as conn:
@@ -399,10 +403,7 @@ def build_memory_history_router(db: Database) -> APIRouter:
                 raise HTTPException(404, "unknown memory")
             if space["kind"] == "division":
                 div_id = space.get("division_id")
-                can_unpin = (
-                    row["created_by"] == actor
-                    or can(conn, actor, "content.moderate", div_id)
-                )
+                can_unpin = row["created_by"] == actor or can(conn, actor, "content.moderate", div_id)
                 if not can_unpin:
                     raise HTTPException(403, "only the author or a division admin can unpin this item")
             elif space["kind"] == "private" and row["created_by"] != actor:
@@ -426,9 +427,12 @@ def build_memory_history_router(db: Database) -> APIRouter:
         with db.tx() as conn:
             task, space, info = _active_task_for_context(conn, task_id)
             is_chat = (task.get("purpose") or "chat") == "chat"
-            # Chat tasks read pinned room context unless disabled by policy; background runs (purpose != "chat")
-            # only receive memories when `memory.read` is explicitly in their scope (H4).
-            if check_tool_policy_allowed(conn, task, space, "memory.read", check_scope=not is_chat, enforce_promoted_approval=False) is not None:
+            if (
+                check_tool_policy_allowed(
+                    conn, task, space, "memory.read", check_scope=not is_chat, enforce_promoted_approval=False
+                )
+                is not None
+            ):
                 return {"memories": [], "total_count": 0, "truncated": False}
             permitted = set(info["permitted_label_ids"]) if info else set()
             min_epoch = _room_file_min_epoch(conn, space)
@@ -470,7 +474,6 @@ def build_memory_history_router(db: Database) -> APIRouter:
                 "total_count": len(visible),
                 "truncated": len(visible) > len(selected) or any(bool(r.get("truncated")) for r in selected),
             }
-
 
     @router.get("/v1/tasks/{task_id}/memories/{memory_id}")
     def read_task_memory(task_id: str, memory_id: str, _=_AgentsOrCoreCaller) -> dict:
@@ -529,8 +532,6 @@ def build_memory_history_router(db: Database) -> APIRouter:
         max_other_chars = 8_000
         with db.tx() as conn:
             task, space, info = _active_task_for_context(conn, task_id)
-            # Background runs (grids, monitors, verification, playbooks, scheduled briefs) get only their prompt
-            # and scoped tools, never arbitrary room chat history (H4).
             if (task.get("purpose") or "chat") != "chat":
                 return {"turns": [], "truncated": False}
             if str(task.get("requested_by") or "").startswith("svc:"):
@@ -540,31 +541,31 @@ def build_memory_history_router(db: Database) -> APIRouter:
                 (task["task_id"], task["root_task_id"]),
             ).fetchone():
                 return {"turns": [], "truncated": False}
-            # LOW: Respect platform/connector kill-switches on history reads (`history.read` / `history.*`).
-            if check_tool_policy_allowed(conn, task, space, "history.read", check_scope=False, enforce_promoted_approval=False) is not None:
+            if (
+                check_tool_policy_allowed(
+                    conn, task, space, "history.read", check_scope=False, enforce_promoted_approval=False
+                )
+                is not None
+            ):
                 return {"turns": [], "truncated": False}
 
             permitted = set(info["permitted_label_ids"]) if info else set()
-            # HIGH-2: Division spaces and deal-bound private rooms carry their declared admission label.
             div_labels = space_admission_labels(conn, space)
             if div_labels:
-                # HIGH-5: Interning may have just extended this epoch; re-read permitted labels before checking.
-                # In strict-mode multi-alternative division spaces, the disjunctive admission label is not permitted
-                # by the epoch intersection, so fail closed with empty history instead of tainting a doomed delivery.
                 info = epoch_info(conn, space["space_id"], task["epoch"])
                 permitted = set(info["permitted_label_ids"]) if info else set()
                 if not label_set_readable(div_labels, permitted):
                     return {"turns": [], "truncated": False}
 
-            # In personal spaces, carry conversation history across non-revocation epoch rotations
-            # (labels are still strictly filtered by `permitted`). Shared rooms preserve exact epoch isolation.
             if space["kind"] == "personal":
                 rev_row = conn.execute(
                     """select max(epoch) as rev_ep from epoch
                        where space_id = %s and epoch < %s and end_reason = 'revocation'""",
                     (space["space_id"], int(task["epoch"])),
                 ).fetchone()
-                min_hist_epoch = (int(rev_row["rev_ep"]) + 1) if (rev_row and rev_row["rev_ep"] is not None) else 1
+                min_hist_epoch = (
+                    (int(rev_row["rev_ep"]) + 1) if (rev_row and rev_row["rev_ep"] is not None) else 1
+                )
                 epoch_clause = "m.epoch >= %s and m.epoch <= %s"
                 epoch_params: tuple[Any, ...] = (min_hist_epoch, int(task["epoch"]))
             else:
@@ -587,8 +588,6 @@ def build_memory_history_router(db: Database) -> APIRouter:
                     (thread_root, space["space_id"], *epoch_params, task["created_at"]),
                 ).fetchone()
                 if root_meta is None:
-                    # Strictly boolean: tell the agent earlier thread messages exist that it cannot read,
-                    # without revealing who joined, when, how many messages, or what they are about.
                     hidden_row = conn.execute(
                         """
                         select exists (
@@ -606,9 +605,6 @@ def build_memory_history_router(db: Database) -> APIRouter:
                 elif not label_set_readable(root_meta["label_ids"], permitted):
                     earlier_hidden = True
                 if root_meta:
-                    # Include thread replies AND prior top-level session turns up to (and including) the root message,
-                    # excluding any main-feed turns posted after the root message. Prioritize thread replies first,
-                    # then the root message and earlier session turns so `chosen.reverse()` yields chronological order.
                     rows = conn.execute(
                         f"""
                         select m.message_id, m.kind, m.author, m.body, m.label_ids, m.task_id, m.created_at,
@@ -726,20 +722,18 @@ def build_memory_history_router(db: Database) -> APIRouter:
                 if not label_set_readable(r["label_ids"], permitted):
                     return None
                 body = r["body"] if isinstance(r["body"], dict) else {}
-                # HIGH-1: Never pull compliance-released or no_reshare messages into history (prevents re-share/pin laundering).
                 if body.get("released") or body.get("no_reshare"):
                     return None
-                # LOW: Skip failed assistant fallback notices so error boilerplate isn't replayed as chat history.
                 if r["kind"] == "agent" and r.get("msg_task_status") == "failed":
                     return None
-                # L5: Omit auto-posted calculator card messages whose linked calculator has been removed from the room.
                 if r["kind"] == "chat":
                     if body.get("removed_scenario_card"):
                         return None
                     if removed_scenario_ids:
                         atts = [a for a in (body.get("attachments") or []) if isinstance(a, dict)]
                         if atts and all(
-                            a.get("kind") == "scenario" and str(a.get("artifact_id") or "") in removed_scenario_ids
+                            a.get("kind") == "scenario"
+                            and str(a.get("artifact_id") or "") in removed_scenario_ids
                             for a in atts
                         ):
                             return None
@@ -755,7 +749,12 @@ def build_memory_history_router(db: Database) -> APIRouter:
 
             def _is_trusted_requester_turn(r: dict) -> bool:
                 body = r["body"] if isinstance(r["body"], dict) else {}
-                if body.get("via_bridge") or body.get("shared_from") or body.get("untrusted") or body.get("by_agent"):
+                if (
+                    body.get("via_bridge")
+                    or body.get("shared_from")
+                    or body.get("untrusted")
+                    or body.get("by_agent")
+                ):
                     return False
                 if r["author"] != task["requested_by"]:
                     return False
@@ -763,8 +762,6 @@ def build_memory_history_router(db: Database) -> APIRouter:
                     return True
                 return r["kind"] == "chat" and space["kind"] == "personal"
 
-            # Select the most recent permitted turns within separate protected requester vs other character budgets
-            # so verbose assistant outputs never evict a user's earlier correction.
             chosen: list[tuple[dict, str]] = []
             requester_chars = 0
             other_chars = 0
@@ -778,7 +775,9 @@ def build_memory_history_router(db: Database) -> APIRouter:
                     break
                 clipped = raw_text[:max_turn_chars] + ("…" if len(raw_text) > max_turn_chars else "")
                 if _is_trusted_requester_turn(r):
-                    if requester_chars + len(clipped) > max_requester_chars and any(_is_trusted_requester_turn(x) for x, _ in chosen):
+                    if requester_chars + len(clipped) > max_requester_chars and any(
+                        _is_trusted_requester_turn(x) for x, _ in chosen
+                    ):
                         truncated = True
                         continue
                     requester_chars += len(clipped)
@@ -789,7 +788,6 @@ def build_memory_history_router(db: Database) -> APIRouter:
                     other_chars += len(clipped)
                 chosen.append((r, clipped))
 
-            # LOW: Preserve the thread root topic on long threads (> cap replies) so context isn't lost.
             if thread_root and not any(r["message_id"] == thread_root for r, _ in chosen):
                 root_row = conn.execute(
                     f"""
@@ -814,25 +812,31 @@ def build_memory_history_router(db: Database) -> APIRouter:
                         chosen.append((root_row, root_clipped))
 
             chosen.reverse()
-            # The rules of a room go with what came out of it. Noted now, since these messages may be deleted later.
             rooms = set(rooms_behind(conn, things=[r["message_id"] for r, _ in chosen])) - {space["space_id"]}
-            log_reads(conn, task, "history", [(f"room:{x}", [], {"kind": "history", "from_space": x}) for x in sorted(rooms)])
+            log_reads(
+                conn,
+                task,
+                "history",
+                [(f"room:{x}", [], {"kind": "history", "from_space": x}) for x in sorted(rooms)],
+            )
             turns: list[dict[str, Any]] = []
             for r, clipped in chosen:
                 body = r["body"] if isinstance(r["body"], dict) else {}
                 is_untrusted = False
-                # MEDIUM-1: Bridged messages, messages written by other room members, and taskless/shared agent messages
-                # are treated as untrusted for FIDES approval-gate enforcement.
                 if body.get("via_bridge"):
                     is_untrusted = True
                 elif r["kind"] not in ("agent", "question"):
                     if r["author"] != task["requested_by"]:
                         is_untrusted = True
                 else:
-                    # A settled question also holds the words of whoever answered it.
                     answered_by = body.get("answered_by") if r["kind"] == "question" else None
                     from_another = bool(answered_by) and answered_by != task["requested_by"]
-                    if body.get("untrusted") or body.get("shared_from") or not r.get("task_id") or from_another:
+                    if (
+                        body.get("untrusted")
+                        or body.get("shared_from")
+                        or not r.get("task_id")
+                        or from_another
+                    ):
                         is_untrusted = True
                     else:
                         ht_row = conn.execute(
@@ -840,7 +844,8 @@ def build_memory_history_router(db: Database) -> APIRouter:
                             (r["task_id"],),
                         ).fetchone()
                         is_untrusted = bool(
-                            ht_row and task_has_untrusted_reads(conn, ht_row["root_task_id"], exempt_history=True)
+                            ht_row
+                            and task_has_untrusted_reads(conn, ht_row["root_task_id"], exempt_history=True)
                         )
                 _record_history_taint(conn, task, r, untrusted=is_untrusted, extra_label_ids=div_labels)
                 trusted_req = _is_trusted_requester_turn(r)
@@ -854,8 +859,9 @@ def build_memory_history_router(db: Database) -> APIRouter:
                         "created_at": r["created_at"],
                         **({"trusted_requester": True} if trusted_req else {}),
                         **({"is_steer": True} if r["kind"] == "steer" else {}),
-                        # Said to the people in the room, not to the agent, which should know it but not answer it.
-                        **({"to_people": True} if r["kind"] == "chat" and space["kind"] != "personal" else {}),
+                        **(
+                            {"to_people": True} if r["kind"] == "chat" and space["kind"] != "personal" else {}
+                        ),
                     }
                 )
             out: dict[str, Any] = {"turns": turns, "truncated": truncated}

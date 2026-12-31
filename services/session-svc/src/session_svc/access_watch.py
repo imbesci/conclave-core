@@ -22,14 +22,12 @@ from .jobs import periodic
 log = logging.getLogger("conclave.session.access")
 
 POLL_SECONDS = 1.0
-FRESH_SECONDS = 2.0  # without a good read for this long, streams ask for themselves
-BACKSTOP_SECONDS = 300.0  # and now and then they ask in any case
+FRESH_SECONDS = 2.0
+BACKSTOP_SECONDS = 300.0
 KEEP_SECONDS = 600.0
-KEPT_ROWS = "1 hour"  # far longer than any copy can go without reading and still trust what it read before
+KEPT_ROWS = "1 hour"
 WAKE = {"type": "access_check"}
 
-# Rows of transactions that the last read couldn't see. By snapshot and not by number or time: a transaction that began
-# earlier and committed later is not missed. Overdue wall-crossings change access without any write.
 _NEW_ROWS = """
 with now_at as materialized (select pg_current_snapshot() as snap)
 select (select snap from now_at)::text as snap,
@@ -46,13 +44,12 @@ class AccessWatch:
         self._lock = threading.Lock()
         self._changed: dict[str, float] = {}
         self._waiting: dict[str, set[tuple[asyncio.AbstractEventLoop, asyncio.Queue]]] = defaultdict(set)
-        self._since: float | None = None  # changes are known from here on
+        self._since: float | None = None
         self._read_at = float("-inf")
         self._last: str | None = None
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
 
-    # ---------------------------------------------------------------- for a stream
     def due(
         self, principal_id: str, checked_at: float, *, alone_every: float, backstop: float = BACKSTOP_SECONDS
     ) -> bool:
@@ -87,7 +84,6 @@ class AccessWatch:
 
         return _end
 
-    # ---------------------------------------------------------------- reading
     def read(self, conn) -> None:
         """Take in what changed since the last time."""
         started = time.monotonic()
@@ -100,7 +96,7 @@ class AccessWatch:
         who = {*json.loads(_value(row, "changed", 1)), *json.loads(_value(row, "overdue", 2))}
         snap, seen = _value(row, "snap", 0), time.monotonic()
         if int(snap.split(":")[1]) < int(self._last.split(":")[1]):
-            self._last = None  # another database, or this one put back to an earlier time
+            self._last = None
             raise RuntimeError("the database's transactions went backwards")
         with self._lock:
             self._last = snap
@@ -115,7 +111,7 @@ class AccessWatch:
         for loop, queue in entries:
             try:
                 loop.call_soon_threadsafe(_put, queue)
-            except RuntimeError:  # the loop is closed
+            except RuntimeError:
                 pass
 
     def start(self, conn_factory) -> None:
@@ -145,12 +141,12 @@ class AccessWatch:
                     with conn_factory() as conn:
                         conn.autocommit = True
                         conn.execute("set statement_timeout = '5s'")
-                        self._last = None  # perhaps another server by now, whose transactions say nothing about the last one's
+                        self._last = None
                         while not self._stop.is_set():
                             self.read(conn)
                             wait = POLL_SECONDS
                             self._stop.wait(POLL_SECONDS)
-                except Exception as exc:  # noqa: BLE001 - whatever it was, streams look after themselves meanwhile
+                except Exception as exc:
                     log.warning("reading access changes failed, trying again: %s", exc)
                     self._stop.wait(wait)
                     wait = min(wait * 2, 15.0)
@@ -161,7 +157,7 @@ def _value(row, name: str, index: int) -> str:
 
 
 def _put(queue: asyncio.Queue) -> None:
-    if not queue.full():  # a stream with that much to do looks at its access before each event anyway
+    if not queue.full():
         queue.put_nowait(WAKE)
 
 

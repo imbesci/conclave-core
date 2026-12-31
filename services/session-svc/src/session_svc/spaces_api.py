@@ -74,7 +74,13 @@ class CheckInviteIn(BaseModel):
 
 
 def open_personal_session(
-    conn, owner: str, name: str, *, space_id: str | None = None, customized: bool = True, title_source: str = "user"
+    conn,
+    owner: str,
+    name: str,
+    *,
+    space_id: str | None = None,
+    customized: bool = True,
+    title_source: str = "user",
 ) -> dict:
     """A new session that only ``owner`` is in."""
     space_id = space_id or new_id("ps")
@@ -111,7 +117,6 @@ def build_spaces_router(db: Database) -> APIRouter:
                 admission = space.get("admission") or []
                 qualifies = (not admission) or meets_admission(groups_of(conn, body.candidate), admission)
             else:
-                # When starting a new room, check ONLY against the inviter (never arbitrary caller-supplied pairs).
                 space = {"space_id": "new-room", "kind": "private", "barriers": []}
                 inv = _principal(conn, body.inviter)
                 barriers = list(inv.get("barriers") or ([] if not inv.get("barrier") else [inv["barrier"]]))
@@ -134,11 +139,9 @@ def build_spaces_router(db: Database) -> APIRouter:
                     return {"allowed": False, "reason": cross_reason, "wall_crossed": crossed}
         return {"allowed": decision.allowed, "reason": decision.reason, "wall_crossed": crossed}
 
-
     @router.post("/v1/spaces")
     def create_space(body: SpaceIn, caller: ServiceIdentity = EdgeOrCoreCaller) -> dict:
         if body.kind == "division" and caller.name in ("edge", "conclave-edge-api"):
-            # Only setup jobs name the creator and the rules freely. People go through the route that checks their role.
             raise HTTPException(403, "division spaces are created by the division's administrators")
         if body.space_id and body.space_id.startswith("personal_"):
             raise HTTPException(400, "space_id cannot use the reserved personal_ prefix")
@@ -153,17 +156,25 @@ def build_spaces_router(db: Database) -> APIRouter:
             title_source = "user" if title_custom else "default"
             space_id = body.space_id or new_id("ps")
             with db.tx() as conn:
-                if body.space_id and conn.execute(
-                    "select 1 from space where space_id = %s", (space_id,)
-                ).fetchone():
+                if (
+                    body.space_id
+                    and conn.execute("select 1 from space where space_id = %s", (space_id,)).fetchone()
+                ):
                     raise HTTPException(409, "space_id already exists")
                 return open_personal_session(
-                    conn, body.created_by, clean_name, space_id=space_id, customized=title_custom, title_source=title_source
+                    conn,
+                    body.created_by,
+                    clean_name,
+                    space_id=space_id,
+                    customized=title_custom,
+                    title_source=title_source,
                 )
 
         if body.kind == "division" and (not body.admission or any(not alt for alt in body.admission)):
             raise HTTPException(400, "division space admission alternatives cannot be empty")
-        if body.kind == "private" and any(not alt or any(not str(g).strip() for g in alt) for alt in body.admission or []):
+        if body.kind == "private" and any(
+            not alt or any(not str(g).strip() for g in alt) for alt in body.admission or []
+        ):
             raise HTTPException(400, "private room admission alternatives cannot be empty")
         if any(not is_valid_barrier(b) for b in body.barriers):
             raise HTTPException(400, "invalid barrier compartment identifier")
@@ -172,16 +183,14 @@ def build_spaces_router(db: Database) -> APIRouter:
             validate_admission_complexity(clean_admission)
         space_id = body.space_id or new_id("sp")
         with db.tx() as conn:
-            if body.space_id and conn.execute(
-                "select 1 from space where space_id = %s", (space_id,)
-            ).fetchone():
+            if (
+                body.space_id
+                and conn.execute("select 1 from space where space_id = %s", (space_id,)).fetchone()
+            ):
                 raise HTTPException(409, "space_id already exists")
             initial_members = list(dict.fromkeys([body.created_by, *body.members]))
-            # B3: settle entitlements for creator & ALL initial members in ONE sorted list lock!
             settle_entitlements(conn, initial_members)
             if body.kind == "private" and clean_admission:
-                # P1-H8 / M3: strict-mode (explicit OR inherited from division/platform) private rooms cannot support
-                # multi-alternative DNF admission.
                 from conclave_labels import Mode
                 from conclave_policy import effective_label_mode
 
@@ -204,9 +213,9 @@ def build_spaces_router(db: Database) -> APIRouter:
 
                 is_barrier_mgr = can(conn, body.created_by, "barriers.manage")
                 creator_groups = groups_of(conn, body.created_by) if not is_barrier_mgr else known_groups
-                # L1 & P1-H5: Return identical neutral 403 for BOTH unknown groups and unheld groups
-                # so non-compliance creators cannot probe either group existence OR deal membership!
-                if (set(wanted_groups) - known_groups) or (not is_barrier_mgr and not (set(wanted_groups) <= creator_groups)):
+                if (set(wanted_groups) - known_groups) or (
+                    not is_barrier_mgr and not (set(wanted_groups) <= creator_groups)
+                ):
                     raise HTTPException(
                         403,
                         {"error": "admission_denied", "reason": "invalid or unauthorized admission policy"},
@@ -234,11 +243,9 @@ def build_spaces_router(db: Database) -> APIRouter:
                 _admit(conn, space, pid)
                 conn.execute("insert into space_member values (%s, %s, 1)", (space_id, pid))
             info = start_new_epoch(conn, space, None)
-            # P2-H4: screen room name against group DLP patterns (after epoch exists so deal-room names pass inside their own deal room!).
             check_text_dlp_global(conn, actor=body.created_by, texts=[body.name], allowed_space=space)
             _event(conn, space_id, info["epoch"], f"Space created by {body.created_by}")
         return {"space_id": space_id, "epoch": info["epoch"]}
-
 
     @router.post("/v1/spaces/{space_id}/fork", status_code=201)
     def fork_space(space_id: str, body: SpaceForkIn, _=EdgeOrCoreCaller) -> dict:
@@ -290,7 +297,6 @@ def build_spaces_router(db: Database) -> APIRouter:
             info = start_new_epoch(conn, new_space, None)
             new_permitted = set(info["permitted_label_ids"])
 
-            # Inherit the source space's verification mode so forking a required room never drops verification.
             from .send_gate import message_provenance_summary
             from .verification import room_modes
 
@@ -302,7 +308,6 @@ def build_spaces_router(db: Database) -> APIRouter:
                     (src_vmodes["mode"], body.actor, new_space_id),
                 )
 
-            # 1. Copy visible, classification-ready artifacts up to target timestamp (B5/N1: never fork pending/failed!).
             src_artifacts = conn.execute(
                 """
                 select * from artifact
@@ -321,7 +326,9 @@ def build_spaces_router(db: Database) -> APIRouter:
                 new_art_id = new_id("art")
                 old_art_to_new[art["artifact_id"]] = new_art_id
                 new_series_id = old_series_to_new.setdefault(art["series_id"], new_art_id)
-                new_parent_id = old_art_to_new.get(art["parent_artifact_id"]) if art.get("parent_artifact_id") else None
+                new_parent_id = (
+                    old_art_to_new.get(art["parent_artifact_id"]) if art.get("parent_artifact_id") else None
+                )
                 conn.execute(
                     """
                     insert into artifact (
@@ -373,7 +380,6 @@ def build_spaces_router(db: Database) -> APIRouter:
                         out.append(mapped)
                 return out
 
-            # 2. Copy visible top-level messages up to (and including) up_to_message_id.
             src_msgs = conn.execute(
                 """
                 select m.*, coalesce(p.display_name, m.author) as author_name
@@ -404,7 +410,9 @@ def build_spaces_router(db: Database) -> APIRouter:
                 m_body = m["body"] if isinstance(m["body"], dict) else {}
                 if m_body.get("released") or m_body.get("no_reshare"):
                     continue
-                needs_ver, check_labels = message_provenance_summary(conn, m) if m["kind"] == "agent" else (False, set())
+                needs_ver, check_labels = (
+                    message_provenance_summary(conn, m) if m["kind"] == "agent" else (False, set())
+                )
                 m_labels = sorted(set(m["label_ids"] or []) | set(div_labels) | check_labels)
                 if not label_set_readable(m_labels, new_permitted):
                     continue
@@ -413,8 +421,6 @@ def build_spaces_router(db: Database) -> APIRouter:
                 old_msg_to_new[m["message_id"]] = new_msg_id
 
                 if m["kind"] == "task":
-                    # Store copied task prompts as regular chat turns so they render cleanly without
-                    # cross-space task lookups and seamlessly feed multi-turn history in the forked session.
                     prompt_text = str(m_body.get("prompt") or m_body.get("text") or "").strip()
                     new_body: dict[str, Any] = {
                         "text": prompt_text,
@@ -445,7 +451,11 @@ def build_spaces_router(db: Database) -> APIRouter:
                     }
                     if "artifacts" in new_body:
                         new_body["artifacts"] = _rewrite_artifact_refs(new_body.get("artifacts"))
-                    if m.get("task_id") and m["task_id"] in task_prompts and not new_body.get("origin_prompt"):
+                    if (
+                        m.get("task_id")
+                        and m["task_id"] in task_prompts
+                        and not new_body.get("origin_prompt")
+                    ):
                         new_body["origin_prompt"] = task_prompts[m["task_id"]]
                     new_body["forked_from_space_id"] = space_id
                     new_body["forked_from_message_id"] = m["message_id"]
@@ -483,8 +493,6 @@ def build_spaces_router(db: Database) -> APIRouter:
                     ),
                 )
 
-            # 3. Copy visible pinned room memories anchored to any copied message OR standalone notes created up to cutoff.
-            #    H7: Restrict strictly to active space-scoped notes (never copy session/removed/candidate rows).
             copied_src_msg_ids = list(old_msg_to_new.keys())
             src_mems = conn.execute(
                 """
@@ -508,7 +516,9 @@ def build_spaces_router(db: Database) -> APIRouter:
                     continue
                 new_mem_id = new_id("mem")
                 mapped_src_msg = (
-                    old_msg_to_new.get(mem_row["source_message_id"]) if mem_row.get("source_message_id") else None
+                    old_msg_to_new.get(mem_row["source_message_id"])
+                    if mem_row.get("source_message_id")
+                    else None
                 )
                 conn.execute(
                     """
@@ -557,7 +567,6 @@ def build_spaces_router(db: Database) -> APIRouter:
             "up_to_message_id": body.up_to_message_id,
         }
 
-
     @router.patch("/v1/spaces/{space_id}")
     def update_space(space_id: str, body: SpaceUpdateIn, _=EdgeOrCoreCaller) -> dict:
         """Rename or archive/unarchive an owner's personal session (strictly sole-owner; zero admin override)."""
@@ -581,8 +590,10 @@ def build_spaces_router(db: Database) -> APIRouter:
                 new_source = "user"
             new_archived = space.get("archived_at")
             if body.archived is True and new_archived is None:
-                # Serialize concurrent archive calls for the same owner so >= 1 active personal session always remains.
-                conn.execute("select pg_advisory_xact_lock(%s)", (_advisory_lock_key(f"personal_archive:{body.actor}"),))
+                conn.execute(
+                    "select pg_advisory_xact_lock(%s)",
+                    (_advisory_lock_key(f"personal_archive:{body.actor}"),),
+                )
                 others = conn.execute(
                     """
                     select count(*)::int as cnt
@@ -594,7 +605,6 @@ def build_spaces_router(db: Database) -> APIRouter:
                 ).fetchone()["cnt"]
                 if others < 1:
                     raise HTTPException(400, "cannot archive your only active personal session")
-                # Cancel any active tasks and their pending approvals when archiving a session.
                 cancelled = conn.execute(
                     """update task set status = 'cancelled', ended_at = now()
                        where space_id = %s and status = 'running' returning task_id""",
@@ -633,7 +643,6 @@ def build_spaces_router(db: Database) -> APIRouter:
             "archived_at": updated.get("archived_at"),
             "current_epoch": updated["current_epoch"],
         }
-
 
     @router.get("/v1/spaces")
     def list_spaces(principal_id: str, include_archived: bool = False, _=EdgeOrCoreCaller) -> list[dict]:
@@ -713,8 +722,9 @@ def build_spaces_router(db: Database) -> APIRouter:
                 item = dict(r)
                 active = int(item.get("active_tasks") or 0)
                 pending = int(item.get("pending_approvals") or 0) + int(item["open_questions"])
-                # A run that waits for a person keeps task.status='running', so waiting takes precedence over working!
-                item["activity_state"] = "needs_input" if pending > 0 else ("working" if active > 0 else "idle")
+                item["activity_state"] = (
+                    "needs_input" if pending > 0 else ("working" if active > 0 else "idle")
+                )
                 mine.append(item)
             groups = groups_of(conn, principal_id)
             candidates = conn.execute(
@@ -787,7 +797,6 @@ def build_spaces_router(db: Database) -> APIRouter:
                     )
         return [*mine, *joinable]
 
-
     @router.get("/v1/spaces/{space_id}")
     def get_space(space_id: str, viewer: str | None = None, _=EdgeOrCoreCaller) -> dict:
         with db.tx() as conn:
@@ -811,17 +820,14 @@ def build_spaces_router(db: Database) -> APIRouter:
                 **closing_state(conn, space, viewer),
             }
 
-
     @router.get("/v1/spaces/{space_id}/epochs/{epoch}", response_model=EpochInfo)
     def get_epoch(space_id: str, epoch: int, _=ServiceCaller) -> Any:
         with db.tx() as conn:
-            # Expire any overdue wall-crossings in this space in real time (M9).
             expire_wall_crossings(conn, space_id=space_id)
             info = epoch_info(conn, space_id, epoch)
         if not info:
             raise HTTPException(404, "unknown epoch")
         return info
-
 
     @router.post("/v1/spaces/{space_id}/members")
     def add_member(space_id: str, body: MemberIn, _=EdgeOrCoreCaller) -> dict:
@@ -831,7 +837,8 @@ def build_spaces_router(db: Database) -> APIRouter:
             if space["kind"] == "personal":
                 raise HTTPException(400, "personal spaces have one member")
             if conn.execute(
-                "select 1 from space_member where space_id=%s and principal_id=%s", (space_id, body.principal_id)
+                "select 1 from space_member where space_id=%s and principal_id=%s",
+                (space_id, body.principal_id),
             ).fetchone():
                 return {"space_id": space_id, "epoch": space["current_epoch"], "changed": False}
             settle_entitlements(conn, [body.principal_id])
@@ -870,7 +877,6 @@ def build_spaces_router(db: Database) -> APIRouter:
                 principal_id=body.principal_id,
             )
         return {"space_id": space_id, "epoch": info["epoch"], "changed": True}
-
 
     @router.delete("/v1/spaces/{space_id}/members/{principal_id}")
     def remove_member(space_id: str, principal_id: str, _=EdgeOrCoreCaller) -> dict:

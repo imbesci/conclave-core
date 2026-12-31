@@ -95,7 +95,6 @@ def visible_series_rows(
     return visible, {r["artifact_id"] for r in visible}
 
 
-#: Of one room, a list across rooms shows this many at most, so that a busy room doesn't push out all others.
 MAX_PER_ROOM = 50
 
 
@@ -153,10 +152,15 @@ def latest_in_own_rooms(
         limit %(limit)s
         """,
         {
-            "viewer": viewer, "denied": denied, "kind": kind, "labels": sorted(mine), "needle": needle.strip().lower(),
-            "per_room": MAX_PER_ROOM, "limit": limit,
+            "viewer": viewer,
+            "denied": denied,
+            "kind": kind,
+            "labels": sorted(mine),
+            "needle": needle.strip().lower(),
+            "per_room": MAX_PER_ROOM,
+            "limit": limit,
         },
-    ).fetchall()  # fmt: skip
+    ).fetchall()
 
 
 def conflict_409(
@@ -171,7 +175,9 @@ def conflict_409(
     if not saved_by_name:
         who_id = meta.get("saved_by") or latest["uploaded_by"]
         if lookup_principal and who_id:
-            p_row = conn.execute("select display_name from principal where principal_id = %s", (who_id,)).fetchone()
+            p_row = conn.execute(
+                "select display_name from principal where principal_id = %s", (who_id,)
+            ).fetchone()
             saved_by_name = (p_row["display_name"] if p_row else None) or str(who_id)
         else:
             saved_by_name = str(who_id or meta.get("author_role") or "Someone")

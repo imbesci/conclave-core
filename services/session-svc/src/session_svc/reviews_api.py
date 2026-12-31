@@ -56,10 +56,18 @@ MAX_PROMPT_CHARS = 200_000
 LEASE_SECONDS = 120
 MAX_ATTEMPTS = 3
 ACTIVE = ("running", "ready", "applying")
-# The agent may look things up to act on a comment. It gets no tool that writes, sends or runs code.
 READ_TOOLS = [
-    "artifacts.read", "room_files.search", "room_files.read", "docs.search", "docs.read",
-    "store1.search", "store1.get", "store1.aggregate", "crm.search", "crm.get", "skills.load",
+    "artifacts.read",
+    "room_files.search",
+    "room_files.read",
+    "docs.search",
+    "docs.read",
+    "store1.search",
+    "store1.get",
+    "store1.aggregate",
+    "crm.search",
+    "crm.get",
+    "skills.load",
 ]
 
 
@@ -71,7 +79,7 @@ class Block(BaseModel):
 class ApplyIn(BaseModel):
     actor: str = Field(min_length=1, max_length=120)
     comment_ids: list[str] = Field(min_length=1, max_length=25)
-    comments_on: str | None = Field(default=None, max_length=120)  # a PDF whose comments go into this document
+    comments_on: str | None = Field(default=None, max_length=120)
     instruction: str = Field(default="", max_length=4000)
     role: Literal["lead", "analyst", "researcher", "reviewer"] = "lead"
     model_id: str | None = Field(default=None, max_length=200)
@@ -170,7 +178,16 @@ _HOW = {
 }
 
 
-def _prompt(art: dict, mode: str, blocks: list[dict], comments: list[dict], instruction: str, *, partial: bool, other: str) -> str:
+def _prompt(
+    art: dict,
+    mode: str,
+    blocks: list[dict],
+    comments: list[dict],
+    instruction: str,
+    *,
+    partial: bool,
+    other: str,
+) -> str:
     """Instructions, then the document and the comments inside fences whose names their authors can't guess."""
     fence = f"data-{secrets.token_hex(6)}"
     listed = "\n".join(json.dumps({"ref": b["ref"], "text": b["text"]}, ensure_ascii=False) for b in blocks)
@@ -182,10 +199,17 @@ def _prompt(art: dict, mode: str, blocks: list[dict], comments: list[dict], inst
                 {
                     "comment": n,
                     "from": c["author_name"],
-                    "where": " ".join(str(v) for v in (anchor_label(a), a.get("ref") if a.get("kind") else "") if v) or "whole document",
+                    "where": " ".join(
+                        str(v) for v in (anchor_label(a), a.get("ref") if a.get("kind") else "") if v
+                    )
+                    or "whole document",
                     **({"about_the_text": a["quote"]} if a.get("quote") else {}),
                     "says": c["body"],
-                    **({"replies": [f"{r['author_name']}: {r['body']}" for r in c["replies"][:10]]} if c["replies"] else {}),
+                    **(
+                        {"replies": [f"{r['author_name']}: {r['body']}" for r in c["replies"][:10]]}
+                        if c["replies"]
+                        else {}
+                    ),
                 },
                 ensure_ascii=False,
             )
@@ -239,7 +263,10 @@ def _set(conn, review: dict, status: str, **values: Any) -> dict:
     conn.execute("select set_config('conclave.actor', %s, true)", (review["requested_by"],))
     row = conn.execute(
         f"update artifact_review set {names}, updated_at = now() where review_id = %s returning *",
-        (*[json.dumps(v, default=str) if k in ("proposal", "changes") else v for k, v in cols.items()], review["review_id"]),
+        (
+            *[json.dumps(v, default=str) if k in ("proposal", "changes") else v for k, v in cols.items()],
+            review["review_id"],
+        ),
     ).fetchone()
     _signal(conn, row)
     return row
@@ -287,32 +314,48 @@ def _edits(review: dict) -> list[dict]:
 
 def _ready_to_save(conn, review: dict) -> tuple[dict, dict, dict, dict, set[int]]:
     """``(space, membership, base version, latest version, labels)``, or an HTTPException saying why nothing may be saved."""
-    space, mem, art, mine = viewer_artifact(conn, review["space_id"], review["artifact_id"], review["requested_by"])
+    space, mem, art, mine = viewer_artifact(
+        conn, review["space_id"], review["artifact_id"], review["requested_by"]
+    )
     if space["current_epoch"] != review["epoch"]:
-        raise HTTPException(409, "The people in this room changed while this was running. Apply the comments again.")
+        raise HTTPException(
+            409, "The people in this room changed while this was running. Apply the comments again."
+        )
     if space.get("archived_at") is not None:
         raise HTTPException(409, "This session is archived.")
     conn.execute("select artifact_id from artifact where series_id = %s for update", (art["series_id"],))
     return space, mem, art, latest_version(conn, space, mem, art["series_id"], mine), mine
 
 
-def _finish(conn, review: dict, changes: list[dict], *, file: StoredFile | None = None, content: str | None = None) -> dict:
+def _finish(
+    conn, review: dict, changes: list[dict], *, file: StoredFile | None = None, content: str | None = None
+) -> dict:
     """Save what was applied as the next version and settle its comments. Raises HTTPException if it may not be saved."""
     space, _mem, art, latest, _mine = _ready_to_save(conn, review)
     if latest["artifact_id"] != art["artifact_id"]:
         row = _set(conn, review, "stale", lease_until=None, error=None)
         _tell_requester(
-            conn, row, "A newer version was saved before your comments were applied",
+            conn,
+            row,
+            "A newer version was saved before your comments were applied",
             f"{art.get('title') or art['name']} is now at version {latest['version']}. You can apply the comments to that version.",
             latest["artifact_id"],
         )
         return row
     applied = [c for c in changes if c["status"] == "applied"]
     refused = {c["comment_id"] for c in changes if c["status"] == "refused"}
-    settled = [i for i in review["comment_ids"] if i in {c["comment_id"] for c in applied} and i not in refused]
+    settled = [
+        i for i in review["comment_ids"] if i in {c["comment_id"] for c in applied} and i not in refused
+    ]
     if not applied:
         row = _set(conn, review, "unchanged", changes=changes, lease_until=None, error=None)
-        _tell_requester(conn, row, "Your comments didn't lead to any changes", art.get("title") or art["name"], art["artifact_id"])
+        _tell_requester(
+            conn,
+            row,
+            "Your comments didn't lead to any changes",
+            art.get("title") or art["name"],
+            art["artifact_id"],
+        )
         return row
     mode = _mode(art)
     count = len({c["comment_id"] for c in applied})
@@ -321,7 +364,13 @@ def _finish(conn, review: dict, changes: list[dict], *, file: StoredFile | None 
     if content is not None:
         content, sha = _sanitize_content(conn, mode, content, art.get("title") or "")
         meta = {"raw_sha256": sha, "interactive": True}
-        file = StoredFile(uri="inline://", name=art["name"], kind=art["kind"], size_bytes=len(content.encode("utf-8")), meta=meta)
+        file = StoredFile(
+            uri="inline://",
+            name=art["name"],
+            kind=art["kind"],
+            size_bytes=len(content.encode("utf-8")),
+            meta=meta,
+        )
     elif file is not None:
         doc_texts = [str(ch.get("text") or "") for ch in file.chunks if isinstance(ch, dict)]
         headings = [str(ch.get("heading") or "") for ch in file.chunks if isinstance(ch, dict)]
@@ -353,11 +402,22 @@ def _finish(conn, review: dict, changes: list[dict], *, file: StoredFile | None 
         (review["requested_by"], saved["artifact_id"], settled, review["space_id"]),
     )
     ev_epoch = min(int(review["epoch"]), int(saved["epoch"]))
-    row = _set(conn, review, "done", changes=changes, new_artifact_id=saved["artifact_id"], lease_until=None, error=None)
+    row = _set(
+        conn,
+        review,
+        "done",
+        changes=changes,
+        new_artifact_id=saved["artifact_id"],
+        lease_until=None,
+        error=None,
+    )
     left = len(review["comment_ids"]) - len(settled)
     _tell_requester(
-        conn, row, "Your comments were applied",
-        f"{art.get('title') or art['name']}, version {saved['version']}" + (f". {left} still open." if left else "."),
+        conn,
+        row,
+        "Your comments were applied",
+        f"{art.get('title') or art['name']}, version {saved['version']}"
+        + (f". {left} still open." if left else "."),
         saved["artifact_id"],
         epoch=ev_epoch,
     )
@@ -378,8 +438,14 @@ def _screen(conn, edits: list[dict]) -> tuple[list[dict], list[dict]]:
     for e in edits:
         if _scan_inline_dlp(conn, e["new"]):
             refused.append(
-                {"comment_id": e["comment_id"], "status": "refused", "place": "", "before": e["old"], "after": "",
-                 "reason": "The firm's data rules don't allow this text in a document."}
+                {
+                    "comment_id": e["comment_id"],
+                    "status": "refused",
+                    "place": "",
+                    "before": e["old"],
+                    "after": "",
+                    "reason": "The firm's data rules don't allow this text in a document.",
+                }
             )
         else:
             ok.append(e)
@@ -392,14 +458,18 @@ def _apply_text(conn, review: dict, mode: str, content: str) -> tuple[str, list[
         content, outcomes = apply_chart_edits(content, edits)
     else:
         content, outcomes = apply_text_edits(content, edits, paragraphs=mode in ("markdown", "text"))
-    return content, [{"comment_id": e["comment_id"], **o} for e, o in zip(edits, outcomes, strict=True)] + refused
+    return content, [
+        {"comment_id": e["comment_id"], **o} for e, o in zip(edits, outcomes, strict=True)
+    ] + refused
 
 
 def _go(conn, review: dict) -> dict:
     """Apply what the agent returned: here for text, through the edge for files. Failures end the request, never the caller."""
     try:
         with conn.transaction():
-            art = conn.execute("select * from artifact where artifact_id = %s", (review["artifact_id"],)).fetchone()
+            art = conn.execute(
+                "select * from artifact where artifact_id = %s", (review["artifact_id"],)
+            ).fetchone()
             if art["inline_content"] is None:
                 return _set(conn, review, "ready", error=None)
             content, changes = _apply_text(conn, review, _mode(art), art["inline_content"])
@@ -412,7 +482,9 @@ def _go(conn, review: dict) -> dict:
 
 @on_result(PURPOSE)
 def _run_finished(conn, o: Outcome) -> None:
-    review = conn.execute("select * from artifact_review where review_id = %s for update", (o.purpose_ref,)).fetchone()
+    review = conn.execute(
+        "select * from artifact_review where review_id = %s for update", (o.purpose_ref,)
+    ).fetchone()
     if not review or review["status"] != "running":
         return
     if o.status == "cancelled":
@@ -421,7 +493,6 @@ def _run_finished(conn, o: Outcome) -> None:
         log.info("review %s: the run failed: %s", review["review_id"], o.error)
         _fail(conn, review, "The agent couldn't work out the edits. Try again, or pick another agent.")
     else:
-        # Whatever the agent read to answer is now part of the edits, and so of the new version.
         labels = sorted({*review["label_ids"], *o.label_ids})
         _go(conn, _set(conn, review, "running", proposal=o.result, label_ids=labels))
 
@@ -440,7 +511,9 @@ def build_reviews_router(db: Database) -> APIRouter:
             for item in (r["proposal"] or {}).get("comments", [])
             if 1 <= item["comment"] <= len(r["comment_ids"])
         }
-        name = conn.execute("select display_name from principal where principal_id = %s", (r["requested_by"],)).fetchone()
+        name = conn.execute(
+            "select display_name from principal where principal_id = %s", (r["requested_by"],)
+        ).fetchone()
         versions = {
             v["artifact_id"]: v["version"]
             for v in conn.execute(
@@ -453,8 +526,20 @@ def build_reviews_router(db: Database) -> APIRouter:
             **{
                 k: r[k]
                 for k in (
-                    "review_id", "space_id", "series_id", "artifact_id", "requested_by", "role", "instruction", "comment_ids",
-                    "status", "changes", "new_artifact_id", "error", "created_at", "updated_at",
+                    "review_id",
+                    "space_id",
+                    "series_id",
+                    "artifact_id",
+                    "requested_by",
+                    "role",
+                    "instruction",
+                    "comment_ids",
+                    "status",
+                    "changes",
+                    "new_artifact_id",
+                    "error",
+                    "created_at",
+                    "updated_at",
                 )
             },
             "requested_by_name": name["display_name"] if name else r["requested_by"],
@@ -467,15 +552,20 @@ def build_reviews_router(db: Database) -> APIRouter:
             ],
         }
 
-    def _visible(conn, space_id: str, review_id: str, viewer: str, *, lock: bool = False) -> tuple[dict, dict, dict, set[int]]:
+    def _visible(
+        conn, space_id: str, review_id: str, viewer: str, *, lock: bool = False
+    ) -> tuple[dict, dict, dict, set[int]]:
         r = conn.execute(
-            "select * from artifact_review where review_id = %s and space_id = %s" + (" for update" if lock else ""),
+            "select * from artifact_review where review_id = %s and space_id = %s"
+            + (" for update" if lock else ""),
             (review_id, space_id),
         ).fetchone()
         if not r:
             raise HTTPException(404, "unknown review")
         space, mem, _art, mine = viewer_artifact(conn, space_id, r["artifact_id"], viewer)
-        if (space["kind"] == "private" and r["epoch"] < mem["joined_epoch"]) or not label_set_readable(r["label_ids"], mine):
+        if (space["kind"] == "private" and r["epoch"] < mem["joined_epoch"]) or not label_set_readable(
+            r["label_ids"], mine
+        ):
             raise HTTPException(404, "unknown review")
         return r, space, mem, mine
 
@@ -527,7 +617,11 @@ def build_reviews_router(db: Database) -> APIRouter:
             if dead:
                 if status == "running":
                     cancel_runs(conn, purpose_ref=b["review_id"])
-                _fail(conn, b, "This review stopped responding before it finished. Try applying the comments again.")
+                _fail(
+                    conn,
+                    b,
+                    "This review stopped responding before it finished. Try applying the comments again.",
+                )
             else:
                 alive.append(b)
         return alive
@@ -553,9 +647,9 @@ def build_reviews_router(db: Database) -> APIRouter:
             mode = _mode(art)
             if mode not in TEXT_MODES | OFFICE_MODES:
                 raise HTTPException(400, "comments can't be applied to this type of document")
-            # Serialize review starts on this document series before checking active runs.
-            conn.execute("select artifact_id from artifact where series_id = %s for update", (art["series_id"],))
-            # An agent sees only what everyone in the room may see now, so the same goes for what it is asked to edit.
+            conn.execute(
+                "select artifact_id from artifact where series_id = %s for update", (art["series_id"],)
+            )
             epoch = int(space["current_epoch"])
             permitted = set(epoch_info(conn, space_id, epoch)["permitted_label_ids"])
             since = _room_file_min_epoch(conn, space)
@@ -574,19 +668,35 @@ def build_reviews_router(db: Database) -> APIRouter:
                 series.append(source["series_id"])
                 other = source.get("title") or source["name"]
                 source_labels = list(source["label_ids"] or [])
-            if (space["kind"] == "private" and art["epoch"] < since) or not label_set_readable(art["label_ids"], permitted):
-                raise HTTPException(403, "The agent can't open this document in this room, because not everyone here can see it.")
+            if (space["kind"] == "private" and art["epoch"] < since) or not label_set_readable(
+                art["label_ids"], permitted
+            ):
+                raise HTTPException(
+                    403,
+                    "The agent can't open this document in this room, because not everyone here can see it.",
+                )
             found = {
                 c["comment_id"]: c
                 for c in load_comments(
-                    conn, space_id, series, min_epoch=since, readers=[mine, permitted], open_only=True, limit=1000
+                    conn,
+                    space_id,
+                    series,
+                    min_epoch=since,
+                    readers=[mine, permitted],
+                    open_only=True,
+                    limit=1000,
                 )
             }
             if any(i not in found for i in wanted):
-                raise HTTPException(409, "Some of these comments were resolved, deleted, or can't be used by the agent. Refresh and try again.")
+                raise HTTPException(
+                    409,
+                    "Some of these comments were resolved, deleted, or can't be used by the agent. Refresh and try again.",
+                )
             comments = [found[i] for i in wanted]
             if _reap_dead_reviews(conn, space_id, art["series_id"]):
-                raise HTTPException(409, "Comments are already being applied to this document. Wait for that to finish.")
+                raise HTTPException(
+                    409, "Comments are already being applied to this document. Wait for that to finish."
+                )
 
             if art["inline_content"] is not None or body.content is not None:
                 text = art["inline_content"] if art["inline_content"] is not None else body.content
@@ -600,7 +710,9 @@ def build_reviews_router(db: Database) -> APIRouter:
                         try:
                             json.loads(text)
                         except (json.JSONDecodeError, ValueError, RecursionError) as exc:
-                            raise HTTPException(400, "This JSON file is damaged and can't be edited here.") from exc
+                            raise HTTPException(
+                                400, "This JSON file is damaged and can't be edited here."
+                            ) from exc
                     blocks = text_blocks(text, paragraphs=mode in ("markdown", "text"))
             else:
                 blocks = [b.model_dump() for b in body.blocks or []]
@@ -616,7 +728,6 @@ def build_reviews_router(db: Database) -> APIRouter:
             from .content_guard import classify_and_check_room_content
 
             labels = sorted({*(art["label_ids"] or []), *source_labels, *comment_labels(comments)})
-            # N2: Screen review instruction against group DLP rules and room admission before storing/queuing!
             labels = classify_and_check_room_content(
                 conn,
                 space=space,
@@ -637,12 +748,22 @@ def build_reviews_router(db: Database) -> APIRouter:
                              (review_id, space_id, epoch, label_ids, series_id, artifact_id, requested_by, role, instruction, comment_ids)
                            values (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s) returning *""",
                         (
-                            review_id, space_id, epoch, labels, art["series_id"], artifact_id, body.actor, body.role,
-                            body.instruction.strip(), wanted,
+                            review_id,
+                            space_id,
+                            epoch,
+                            labels,
+                            art["series_id"],
+                            artifact_id,
+                            body.actor,
+                            body.role,
+                            body.instruction.strip(),
+                            wanted,
                         ),
                     ).fetchone()
             except UniqueViolation as exc:
-                raise HTTPException(409, "Comments are already being applied to this document. Wait for that to finish.") from exc
+                raise HTTPException(
+                    409, "Comments are already being applied to this document. Wait for that to finish."
+                ) from exc
             enqueue_run(
                 conn,
                 space_id=space_id,
@@ -687,7 +808,6 @@ def build_reviews_router(db: Database) -> APIRouter:
             preview, *_ = _visible(conn, space_id, review_id, body.actor, lock=False)
             if preview["requested_by"] != body.actor:
                 raise HTTPException(403, "only the person who asked can stop this")
-            # Lock agent_launch -> task before artifact_review (matching launches.py) so Stop racing submit_result never deadlocks.
             if preview["status"] == "running":
                 launches = conn.execute(
                     "select launch_id, task_id from agent_launch where purpose_ref = %s order by launch_id for update",
@@ -705,7 +825,11 @@ def build_reviews_router(db: Database) -> APIRouter:
                 if was == "running":
                     cancel_runs(conn, purpose_ref=review_id)
                 r = _fail(conn, r, "Stopped before it finished.", "cancelled")
-                return {**_shown(conn, r), "cancelled": True, "outcome": "Stopped before a new version was saved."}
+                return {
+                    **_shown(conn, r),
+                    "cancelled": True,
+                    "outcome": "Stopped before a new version was saved.",
+                }
             shown = _shown(conn, r)
             if was == "done":
                 ver = f" (version {shown['new_version']})" if shown.get("new_version") else ""
@@ -727,21 +851,29 @@ def build_reviews_router(db: Database) -> APIRouter:
 
         with db.tx() as conn:
             preview, *_ = _visible(conn, space_id, review_id, body.actor, lock=False)
-            # Lock the document series before locking artifact_review to match apply_comments and prevent deadlocks.
-            conn.execute("select artifact_id from artifact where series_id = %s for update", (preview["series_id"],))
+            conn.execute(
+                "select artifact_id from artifact where series_id = %s for update", (preview["series_id"],)
+            )
             r, space, mem, mine = _visible(conn, space_id, review_id, body.actor, lock=True)
             if space.get("archived_at") is not None:
                 raise HTTPException(409, "this session is archived; unarchive it to apply comments")
             if r["status"] != "stale":
                 raise HTTPException(409, "There is nothing to apply again.")
             if space["current_epoch"] != r["epoch"]:
-                raise HTTPException(409, "The people in this room changed since these edits were prepared. Apply the comments again.")
+                raise HTTPException(
+                    409,
+                    "The people in this room changed since these edits were prepared. Apply the comments again.",
+                )
             if _reap_dead_reviews(conn, space_id, r["series_id"]):
-                raise HTTPException(409, "Comments are already being applied to this document. Wait for that to finish.")
+                raise HTTPException(
+                    409, "Comments are already being applied to this document. Wait for that to finish."
+                )
             top = latest_version(conn, space, mem, r["series_id"], mine)
             permitted = set(epoch_info(conn, space_id, int(space["current_epoch"]))["permitted_label_ids"])
             since = _room_file_min_epoch(conn, space)
-            if (space["kind"] == "private" and top["epoch"] < since) or not label_set_readable(top["label_ids"], permitted):
+            if (space["kind"] == "private" and top["epoch"] < since) or not label_set_readable(
+                top["label_ids"], permitted
+            ):
                 raise HTTPException(403, "The newest version can't be changed by the agent in this room.")
             c_series = [
                 row["series_id"]
@@ -754,7 +886,13 @@ def build_reviews_router(db: Database) -> APIRouter:
                 {
                     c["comment_id"]: c
                     for c in load_comments(
-                        conn, space_id, c_series, min_epoch=since, readers=[mine, permitted], open_only=True, limit=1000
+                        conn,
+                        space_id,
+                        c_series,
+                        min_epoch=since,
+                        readers=[mine, permitted],
+                        open_only=True,
+                        limit=1000,
                     )
                 }
                 if c_series
@@ -762,7 +900,9 @@ def build_reviews_router(db: Database) -> APIRouter:
             )
             still_open = [cid for cid in r["comment_ids"] if cid in found]
             if not still_open:
-                raise HTTPException(409, "All of these comments have already been resolved, deleted, or can't be applied now.")
+                raise HTTPException(
+                    409, "All of these comments have already been resolved, deleted, or can't be applied now."
+                )
             proposal = r["proposal"]
             if len(still_open) < len(r["comment_ids"]) and isinstance(proposal, dict):
                 new_index = {cid: idx for idx, cid in enumerate(still_open, start=1)}
@@ -777,7 +917,9 @@ def build_reviews_router(db: Database) -> APIRouter:
             try:
                 with conn.transaction():
                     r = _set(
-                        conn, {**r, "requested_by": body.actor}, "running",
+                        conn,
+                        {**r, "requested_by": body.actor},
+                        "running",
                         artifact_id=top["artifact_id"],
                         requested_by=body.actor,
                         comment_ids=still_open,
@@ -789,10 +931,11 @@ def build_reviews_router(db: Database) -> APIRouter:
                         attempts=0,
                     )
             except UniqueViolation as exc:
-                raise HTTPException(409, "Comments are already being applied to this document. Wait for that to finish.") from exc
+                raise HTTPException(
+                    409, "Comments are already being applied to this document. Wait for that to finish."
+                ) from exc
             return _shown(conn, _go(conn, r))
 
-    # ------------------------------------------------------------ the edge writes Office and stored text files
     @router.post("/v1/reviews/claim")
     def claim_reviews(body: ReviewClaimIn, _=EdgeOrCoreCaller) -> list[dict]:
         """Hand edits to the edge to write into files. A claim that isn't finished in time is handed out again."""
@@ -823,19 +966,32 @@ def build_reviews_router(db: Database) -> APIRouter:
                     (LEASE_SECONDS, r["review_id"]),
                 ).fetchone()
                 series = conn.execute(
-                    "select distinct series_id from artifact_comment where comment_id = any(%s)", (r["comment_ids"],)
+                    "select distinct series_id from artifact_comment where comment_id = any(%s)",
+                    (r["comment_ids"],),
                 ).fetchall()
                 since = _room_file_min_epoch(conn, _space)
                 comments = [
                     {
-                        "comment_id": c["comment_id"], "author_name": c["author_name"], "body": c["body"],
+                        "comment_id": c["comment_id"],
+                        "author_name": c["author_name"],
+                        "body": c["body"],
                         "created_at": c["created_at"],
                         "replies": [
-                            {"author_name": x["author_name"], "body": x["body"], "created_at": x["created_at"]} for x in c["replies"]
+                            {
+                                "author_name": x["author_name"],
+                                "body": x["body"],
+                                "created_at": x["created_at"],
+                            }
+                            for x in c["replies"]
                         ],
                     }
                     for c in load_comments(
-                        conn, r["space_id"], [s["series_id"] for s in series], min_epoch=since, readers=[mine], limit=1000
+                        conn,
+                        r["space_id"],
+                        [s["series_id"] for s in series],
+                        min_epoch=since,
+                        readers=[mine],
+                        limit=1000,
                     )
                     if c["comment_id"] in r["comment_ids"] and c["deleted_at"] is None
                 ]
@@ -844,16 +1000,27 @@ def build_reviews_router(db: Database) -> APIRouter:
                 ).fetchone()["display_name"]
                 out.append(
                     {
-                        "review_id": r["review_id"], "attempt": row["attempts"], "space_id": r["space_id"], "epoch": r["epoch"],
-                        "requested_by": r["requested_by"], "requested_by_name": name, "artifact_id": art["artifact_id"],
-                        "uri": art["uri"], "name": art["name"], "render_mode": _mode(art), "edits": edits, "refused": refused,
+                        "review_id": r["review_id"],
+                        "attempt": row["attempts"],
+                        "space_id": r["space_id"],
+                        "epoch": r["epoch"],
+                        "requested_by": r["requested_by"],
+                        "requested_by_name": name,
+                        "artifact_id": art["artifact_id"],
+                        "uri": art["uri"],
+                        "name": art["name"],
+                        "render_mode": _mode(art),
+                        "edits": edits,
+                        "refused": refused,
                         "comments": comments,
                     }
                 )
         return out
 
     def _claimed(conn, review_id: str, attempt: int) -> dict:
-        r = conn.execute("select * from artifact_review where review_id = %s for update", (review_id,)).fetchone()
+        r = conn.execute(
+            "select * from artifact_review where review_id = %s for update", (review_id,)
+        ).fetchone()
         if not r:
             raise HTTPException(404, "unknown review")
         if r["status"] != "applying" or r["attempts"] != attempt:
@@ -865,7 +1032,9 @@ def build_reviews_router(db: Database) -> APIRouter:
         """Make the edits in a text file whose bytes the edge holds, and give back the new text to store."""
         with db.tx() as conn:
             r = _claimed(conn, review_id, body.attempt)
-            art = conn.execute("select * from artifact where artifact_id = %s", (r["artifact_id"],)).fetchone()
+            art = conn.execute(
+                "select * from artifact where artifact_id = %s", (r["artifact_id"],)
+            ).fetchone()
             mode = _mode(art)
             if mode not in TEXT_MODES:
                 raise HTTPException(400, "this document isn't text")
@@ -884,10 +1053,11 @@ def build_reviews_router(db: Database) -> APIRouter:
                         blocked = _scan_inline_dlp(conn, content, art.get("title") or "")
                         if blocked:
                             raise HTTPException(403, blocked)
-                    # P2-C3: Also enforce group DLP & room flow checks on review-applied text before storing!
                     from .content_guard import classify_and_check_room_content
 
-                    sp = conn.execute("select * from space where space_id = %s", (art["space_id"],)).fetchone()
+                    sp = conn.execute(
+                        "select * from space where space_id = %s", (art["space_id"],)
+                    ).fetchone()
                     if sp:
                         classify_and_check_room_content(
                             conn,
@@ -915,12 +1085,15 @@ def build_reviews_router(db: Database) -> APIRouter:
             changes = [c.model_dump() for c in body.changes if c.comment_id in r["comment_ids"]]
             try:
                 with conn.transaction():
-                    row = _fail(conn, r, body.error) if body.error else _finish(conn, r, changes, file=body.file)
+                    row = (
+                        _fail(conn, r, body.error)
+                        if body.error
+                        else _finish(conn, r, changes, file=body.file)
+                    )
             except HTTPException as exc:
                 row = _fail(conn, r, str(exc.detail))
             return {"status": row["status"], "artifact_id": row["new_artifact_id"]}
 
-    # ------------------------------------------------------------ editing without an agent
     @router.post("/v1/spaces/{space_id}/artifacts/{artifact_id}/edits", status_code=201)
     def edit_directly(space_id: str, artifact_id: str, body: DirectEditIn, _=EdgeOrCoreCaller) -> dict:
         """Save a person's own edit of a Markdown, HTML, chart or text document as its next version.
@@ -951,13 +1124,23 @@ def build_reviews_router(db: Database) -> APIRouter:
             if content == art["inline_content"] and title == art["title"]:
                 raise HTTPException(400, "Nothing has changed.")
             file = body.file or StoredFile(
-                uri="inline://", name=art["name"], kind=art["kind"], size_bytes=len(content.encode("utf-8")),
+                uri="inline://",
+                name=art["name"],
+                kind=art["kind"],
+                size_bytes=len(content.encode("utf-8")),
                 meta={"raw_sha256": sha, "interactive": True},
             )
             note = body.note.strip()
             return save_artifact(
-                conn, file, space=space, saved_by=body.actor, revises=art, title=title[:160], note=note,
-                source={"feature": "edit"}, message=f"Edited {title} (version {{version}})" + (f": {note}" if note else ""),
+                conn,
+                file,
+                space=space,
+                saved_by=body.actor,
+                revises=art,
+                title=title[:160],
+                note=note,
+                source={"feature": "edit"},
+                message=f"Edited {title} (version {{version}})" + (f": {note}" if note else ""),
                 inline_content=content if body.file is None else None,
             )
 
@@ -982,8 +1165,16 @@ def build_reviews_router(db: Database) -> APIRouter:
         return {
             "kind": "files",
             "space_id": space_id,
-            "left": {"artifact_id": artifact_id, "name": f"{name}, version {art['version']}", "created_at": art["created_at"]},
-            "right": {"artifact_id": None, "name": "Your unsaved version", "created_at": datetime.now(tz=art["created_at"].tzinfo)},
+            "left": {
+                "artifact_id": artifact_id,
+                "name": f"{name}, version {art['version']}",
+                "created_at": art["created_at"],
+            },
+            "right": {
+                "artifact_id": None,
+                "name": "Your unsaved version",
+                "created_at": datetime.now(tz=art["created_at"].tzinfo),
+            },
             "identical": saved == draft,
             "truncated": cut_left or cut_right or cut,
             "hunks_truncated": cut,
@@ -1014,8 +1205,12 @@ def build_reviews_router(db: Database) -> APIRouter:
                 continue
             if r["series_id"] not in found or found[r["series_id"]]["version"] < r["version"]:
                 found[r["series_id"]] = {
-                    "artifact_id": r["artifact_id"], "series_id": r["series_id"], "version": r["version"],
-                    "name": r["name"], "title": r["title"] or r["name"], "render_mode": mode,
+                    "artifact_id": r["artifact_id"],
+                    "series_id": r["series_id"],
+                    "version": r["version"],
+                    "name": r["name"],
+                    "title": r["title"] or r["name"],
+                    "render_mode": mode,
                 }
         return list(found.values())[:5]
 

@@ -18,18 +18,27 @@ from .scenario_lang import Failure, Node, Run
 from .scenario_model import Model, _places, format_input, format_value, to_inner
 from .scenario_words import _basis, in_words, plain
 
-MAX_COPY_CELLS = 20_000  # cells of repeated workings for the sensitivity table or the cases
+MAX_COPY_CELLS = 20_000
 MAX_COPY_COLUMNS = 400
-MAX_FORMULA = 8000  # Excel's own limit is 8,192 characters
+MAX_FORMULA = 8000
 
-_DIRECT = {"abs": "ABS", "sqrt": "SQRT", "exp": "EXP", "ln": "LN", "floor": "INT", "if": "IF", "and": "AND",
-           "or": "OR", "not": "NOT"}  # fmt: skip
+_DIRECT = {
+    "abs": "ABS",
+    "sqrt": "SQRT",
+    "exp": "EXP",
+    "ln": "LN",
+    "floor": "INT",
+    "if": "IF",
+    "and": "AND",
+    "or": "OR",
+    "not": "NOT",
+}
 _LISTS = {"sum": "SUM", "avg": "AVERAGE", "min": "MIN", "max": "MAX"}
 _LEVEL = {"=": 1, "!=": 1, "<": 1, "<=": 1, ">": 1, ">=": 1, "+": 2, "-": 2, "*": 3, "/": 3, "^": 4}
 _ATOM = 9
 _MIN_DAY = lang.MIN_DAY
 _MAX_DAY = lang.MAX_DAY
-_MIN_DATE_MONTH = 1900 * 12 + 2  # March 1900
+_MIN_DATE_MONTH = 1900 * 12 + 2
 
 
 def _int_literal(node: Node) -> int | None:
@@ -56,9 +65,8 @@ class Sheet:
     name: str
     widths: list[float]
     freeze: str = ""
-    # [row, column, kind, content, value, style, number format]; kind is s(text) n(umber) b(oolean) f(ormula).
     cells: list[list[Any]] = field(default_factory=list)
-    lists: list[list[Any]] = field(default_factory=list)  # [row, column, range of choices]
+    lists: list[list[Any]] = field(default_factory=list)
 
     def put(self, row: int, col: int, content: Any, style: str = "", fmt: str = "") -> None:
         if content is None or content == "":
@@ -68,7 +76,9 @@ class Sheet:
 
     def formula(self, row: int, col: int, text: str, value: Any, style: str = "", fmt: str = "") -> None:
         if len(text) > MAX_FORMULA:
-            return self.put(row, col, format_value(None, "number") if isinstance(value, Failure) else value, style, fmt)
+            return self.put(
+                row, col, format_value(None, "number") if isinstance(value, Failure) else value, style, fmt
+            )
         self.cells.append([row, col, "f", text, None if isinstance(value, Failure) else value, style, fmt])
 
 
@@ -80,7 +90,7 @@ class Spot:
     row: int
     col: int
     length: int = 0
-    over: int = 1  # what the cell has to be divided by: a bps input is written as 250, not 0.025
+    over: int = 1
 
 
 def column(n: int) -> str:
@@ -106,15 +116,19 @@ class Writer:
         return lang.varies(node, self.model.per_period.__contains__)
 
     def cell(self, spot: Spot, t: int = 1) -> str:
-        sheet = "" if spot.sheet == self.home else f"'{spot.sheet}'!" if " " in spot.sheet else f"{spot.sheet}!"
+        sheet = (
+            "" if spot.sheet == self.home else f"'{spot.sheet}'!" if " " in spot.sheet else f"{spot.sheet}!"
+        )
         fixed = "" if spot.length else "$"
         return f"{sheet}{fixed}{column(spot.col + t - 1)}${spot.row}"
 
     def across(self, spot: Spot) -> str:
-        first, last = Spot(spot.sheet, spot.row, spot.col), Spot(self.home, spot.row, spot.col + spot.length - 1)
+        first, last = (
+            Spot(spot.sheet, spot.row, spot.col),
+            Spot(self.home, spot.row, spot.col + spot.length - 1),
+        )
         return f"{self.cell(first)}:{self.cell(last)}"
 
-    # A list that Excel can only take as a range needs a row of its own, unless it is one row already.
     def plain_row(self, node: Node) -> Spot | None:
         if node[0] == "name" and node[1] in self.model.per_period:
             spot = self.spots[node[1]]
@@ -138,8 +152,15 @@ class Writer:
                 if fn == "irr" and (len(args) > 1 or self.plain_row(args[0]) is None):
                     out.append(("flows", args))
                     return
-                lists = (args if fn == "xirr" else args[1:] if fn == "npv" else args[:1]
-                         if fn in ("at", "first", "last") or (fn in _LISTS and len(args) == 1) else ())  # fmt: skip
+                lists = (
+                    args
+                    if fn == "xirr"
+                    else args[1:]
+                    if fn == "npv"
+                    else args[:1]
+                    if fn in ("at", "first", "last") or (fn in _LISTS and len(args) == 1)
+                    else ()
+                )
                 out.extend(("each", a) for a in lists if self.varies(a) and self.plain_row(a) is None)
 
         look(node)
@@ -193,11 +214,18 @@ class Writer:
         if kind == "op":
             op, level = node[1], _LEVEL[node[1]]
             left, right = (_ATOM, _ATOM) if op == "^" else (level + (level == 1), level + 1)
-            return f"{self._in(node[2], t, left)}{'<>' if op == '!=' else op}{self._in(node[3], t, right)}", level
+            return (
+                f"{self._in(node[2], t, left)}{'<>' if op == '!=' else op}{self._in(node[3], t, right)}",
+                level,
+            )
         return self._call(node[1], node[2], t, about)
 
     def _call(self, fn: str, args: tuple[Node, ...], t: int | None, about: Any) -> tuple[str, int]:
-        w = [self.write(a, t) for a in args] if fn not in ("prev", "lookup", "irr", "xirr", "npv", "at", "first", "last") else []
+        w = (
+            [self.write(a, t) for a in args]
+            if fn not in ("prev", "lookup", "irr", "xirr", "npv", "at", "first", "last")
+            else []
+        )
         if fn == "prev":
             return self._write(args[1], t) if t == 1 else self._write(args[0], (t or 2) - 1)
         if fn in _LISTS:
@@ -240,7 +268,15 @@ class Writer:
             ry, rm, rd = (_as_whole(a, txt) for a, txt in zip(args, w, strict=True))
             checks = [c for a, txt in zip(args, w, strict=True) if (c := _not_whole(a, txt))]
             core = f"DATE({ry},{rm},{rd})"
-            checks.extend([f"{ry}<1900", f"{ry}>2199", f"{ry}*12+{rm}-1<{_MIN_DATE_MONTH}", f"{core}<{_MIN_DAY}", f"{core}>{_MAX_DAY}"])
+            checks.extend(
+                [
+                    f"{ry}<1900",
+                    f"{ry}>2199",
+                    f"{ry}*12+{rm}-1<{_MIN_DATE_MONTH}",
+                    f"{core}<{_MIN_DAY}",
+                    f"{core}>{_MAX_DAY}",
+                ]
+            )
             return f"IF(OR({','.join(checks)}),NA(),{core})", _ATOM
         if fn == "edate":
             d, m = w[0], w[1]
@@ -274,16 +310,24 @@ class Writer:
             if n[0] == "num" and n[1].is_integer() and 1 <= n[1] <= self.model.periods:
                 return self.cell(row, int(n[1])), _ATOM
             idx = self.write(n, t)
-            checked = _as_whole(n, idx) if _int_literal(n) is not None else f"IF(ABS(({idx})-ROUND({idx},0))<=1E-12*MAX(1,ABS({idx})),ROUND({idx},0),NA())"
+            checked = (
+                _as_whole(n, idx)
+                if _int_literal(n) is not None
+                else f"IF(ABS(({idx})-ROUND({idx},0))<=1E-12*MAX(1,ABS({idx})),ROUND({idx},0),NA())"
+            )
             return f"INDEX({self.across(row)},MATCH({checked},{self.across(self.spots['period'])},0))", _ATOM
         table = self.model.tables[args[0][1]]
         spot = self.spots[table["name"]]
         size = len(table["keys"]) - 1
         ref = f"'{spot.sheet}'!" if " " in spot.sheet else f"{spot.sheet}!"
-        keys, values = (f"{ref}${column(c)}${spot.row}:${column(c)}${spot.row + size}" for c in (spot.col, spot.col + 1))
+        keys, values = (
+            f"{ref}${column(c)}${spot.row}:${column(c)}${spot.row + size}" for c in (spot.col, spot.col + 1)
+        )
         key = self.write(args[1], t)
         text = isinstance(table["keys"][0], str)
-        found = f"INDEX({values},MATCH({key if text else f'({key})+1E-12*ABS({key})'},{keys},{0 if text else 1}))"
+        found = (
+            f"INDEX({values},MATCH({key if text else f'({key})+1E-12*ABS({key})'},{keys},{0 if text else 1}))"
+        )
         return (f"{found}/10000", 3) if table["type"] == "bps" else (found, _ATOM)
 
 
@@ -294,7 +338,9 @@ def number_format(fmt: str, value: Any, decimals: int | None = None) -> str:
         return ""
     if decimals is None:
         shown = value if isinstance(value, (int, float)) else 0.0
-        decimals = {"percent": 1, "multiple": 2, "currency": 1, "bps": 0}.get(fmt, 0 if _places(round(shown, 2)) == 0 else 2)
+        decimals = {"percent": 1, "multiple": 2, "currency": 1, "bps": 0}.get(
+            fmt, 0 if _places(round(shown, 2)) == 0 else 2
+        )
     body = "0" + ("." + "0" * decimals if decimals else "")
     return {"percent": f"{body}%", "multiple": f'{body}"x"', "bps": f'{body}" bps"'}.get(fmt, f"#,##{body}")
 
@@ -327,7 +373,9 @@ class Workbook:
         return s
 
     def build(self) -> dict[str, Any]:
-        summary = self.sheet("Summary", [38, 18, 14, 14, 60], self.model.doc["title"], self.model.doc.get("description", ""))
+        summary = self.sheet(
+            "Summary", [38, 18, 14, 14, 60], self.model.doc["title"], self.model.doc.get("description", "")
+        )
         self._inputs()
         self._tables()
         self._workings()
@@ -339,14 +387,28 @@ class Workbook:
             extra += self._cases()
         self._sources()
         order = ["Summary", "Inputs", "Workings", "Sensitivity", "Cases", "Tables", "Sources"]
-        self.sheets = [s for s in sorted(self.sheets, key=lambda s: order.index(s.name)) if len(s.cells) > 2] + extra
-        return {"title": self.model.doc["title"], "sheets": [
-            {"name": s.name, "widths": s.widths, "freeze": s.freeze, "cells": s.cells, "lists": s.lists} for s in self.sheets
-        ]}  # fmt: skip
+        self.sheets = [
+            s for s in sorted(self.sheets, key=lambda s: order.index(s.name)) if len(s.cells) > 2
+        ] + extra
+        return {
+            "title": self.model.doc["title"],
+            "sheets": [
+                {"name": s.name, "widths": s.widths, "freeze": s.freeze, "cells": s.cells, "lists": s.lists}
+                for s in self.sheets
+            ],
+        }
 
     def _inputs(self) -> None:
-        s = self.sheet("Inputs", [38, 18, 12, 14, 14, 58, 50], "Inputs", "Change the blue cells. Every other sheet recalculates.", "B5")
-        for c, head in enumerate(("Input", "Value", "Unit", "Lowest", "Highest", "Where it comes from", "Note"), 1):
+        s = self.sheet(
+            "Inputs",
+            [38, 18, 12, 14, 14, 58, 50],
+            "Inputs",
+            "Change the blue cells. Every other sheet recalculates.",
+            "B5",
+        )
+        for c, head in enumerate(
+            ("Input", "Value", "Unit", "Lowest", "Highest", "Where it comes from", "Note"), 1
+        ):
             s.put(4, c, head, "head")
         row = 5
         group = None
@@ -394,7 +456,12 @@ class Workbook:
 
     def _tables(self) -> None:
         choices = [i for i in self.model.doc["inputs"] if i["type"] == "choice"]
-        s = self.sheet("Tables", [32, 18, 40], "Tables", "Rows the formulas look values up in, and the choices of the inputs.")
+        s = self.sheet(
+            "Tables",
+            [32, 18, 40],
+            "Tables",
+            "Rows the formulas look values up in, and the choices of the inputs.",
+        )
         row = 4
         for t in self.model.doc.get("tables", []):
             s.put(row, 1, t.get("key_label") or t["label"], "head")
@@ -404,7 +471,13 @@ class Workbook:
             for key, value in zip(t["keys"], t["values"], strict=True):
                 row += 1
                 s.put(row, 1, key, "label", "@" if isinstance(key, str) else "")
-                s.put(row, 2, _raw(t["type"], value), "input", number_format(t["type"], value, _places(float(value))))
+                s.put(
+                    row,
+                    2,
+                    _raw(t["type"], value),
+                    "input",
+                    number_format(t["type"], value, _places(float(value))),
+                )
             row += 2
         ranges = {}
         for i in choices:
@@ -419,7 +492,13 @@ class Workbook:
 
     def _workings(self) -> None:
         model = self.model
-        s = self.sheet("Workings", [38, 62, 10, 16, *[13] * max(self.n, 1)], "Workings", "Every step, in the calculator’s order.", "E5")
+        s = self.sheet(
+            "Workings",
+            [38, 62, 10, 16, *[13] * max(self.n, 1)],
+            "Workings",
+            "Every step, in the calculator’s order.",
+            "E5",
+        )
         for c, head in enumerate(("Step", "How it is worked out", "Unit", "Value"), 1):
             s.put(4, c, head, "head")
         for k, label in enumerate(self.labels):
@@ -449,7 +528,11 @@ class Workbook:
                 s.formula(spot.row, spot.col + k, text, v, "value", number_format(fmt, v, decimals))
         for h, spot in places.items():
             nodes = [h[1]] if h[0] == "each" else h[1]
-            what = "Money in order, for the return above" if h[0] == "flows" else "Each period, for the step above"
+            what = (
+                "Money in order, for the return above"
+                if h[0] == "flows"
+                else "Each period, for the step above"
+            )
             s.put(spot.row, 1, what, "helper")
             s.put(spot.row, 2, ", then ".join(plain(in_words(a), model) for a in nodes), "note")
             write.fill(s, h, spot, "helper")
@@ -476,12 +559,28 @@ class Workbook:
             for tone, word in (("good", "Good"), ("bad", "Poor")):
                 if rule := o.get(tone):
                     want = rule["value"]
-                    limit = ("TRUE" if want else "FALSE") if isinstance(want, bool) else _number(want / (100 if o["format"] == "percent" else 1))
+                    limit = (
+                        ("TRUE" if want else "FALSE")
+                        if isinstance(want, bool)
+                        else _number(want / (100 if o["format"] == "percent" else 1))
+                    )
                     said = f'IF($B{row}{"<>" if rule["op"] == "!=" else rule["op"]}{limit},"{word}",{said})'
-                    shown = "Yes" if want is True else "No" if want is False else format_input({"type": o["format"], "unit": o.get("unit", "")}, want)
+                    shown = (
+                        "Yes"
+                        if want is True
+                        else "No"
+                        if want is False
+                        else format_input({"type": o["format"], "unit": o.get("unit", "")}, want)
+                    )
                     means.append(f"{word} when {_RULE[rule['op']]} {shown}.")
             if said != '""':
-                s.formula(row, 4, said, {"good": "Good", "bad": "Poor", "": ""}[r.tone] if r.value is not None else Failure(""), "value")
+                s.formula(
+                    row,
+                    4,
+                    said,
+                    {"good": "Good", "bad": "Poor", "": ""}[r.tone] if r.value is not None else Failure(""),
+                    "value",
+                )
             s.put(row, 5, " ".join(means), "text")
             row += 1
         s.put(row + 1, 1, "Change the blue cells on the Inputs sheet and these results follow.", "note")
@@ -497,7 +596,9 @@ class Workbook:
         s.put(1, 1, title, "title")
         return s
 
-    def _copy(self, s: Sheet, row: int, first: int, only: list[str], spots: dict[str, Spot], run: Run) -> dict[str, Spot]:
+    def _copy(
+        self, s: Sheet, row: int, first: int, only: list[str], spots: dict[str, Spot], run: Run
+    ) -> dict[str, Spot]:
         """The formulas in ``only`` once more, on one row, for another set of inputs. Returns where everything now is."""
         spots = dict(spots)
         write = Writer(self.model, s.name, spots, run)
@@ -517,7 +618,14 @@ class Workbook:
         for n in only:
             tree, spot = self.model.trees[n], spots[n]
             for k, v in enumerate(run.values[n] if spot.length else [run.values[n]]):
-                s.formula(row, spot.col + k, write.write(tree, k + 1 if spot.length else None, v), v, "helper", "#,##0.0000")
+                s.formula(
+                    row,
+                    spot.col + k,
+                    write.write(tree, k + 1 if spot.length else None, v),
+                    v,
+                    "helper",
+                    "#,##0.0000",
+                )
         for h, spot in places.items():
             write.fill(s, h, spot, "helper")
         return spots
@@ -526,24 +634,44 @@ class Workbook:
         model, d = self.model, self.model.doc["sensitivity"]
         rows, columns, out = d["rows"], d["columns"], model.outputs[d["output"]]
         side, top = model.inputs[rows["input"]], model.inputs[columns["input"]]
-        s = self.sheet("Sensitivity", [26, *[14] * len(columns["values"])], f"{out['label']} as two inputs change", "", "B6")
-        s.put(3, 1, f"Down: {side['label']}. Across: {top['label']}. The other inputs are as on the Inputs sheet.", "note")
+        s = self.sheet(
+            "Sensitivity",
+            [26, *[14] * len(columns["values"])],
+            f"{out['label']} as two inputs change",
+            "",
+            "B6",
+        )
+        s.put(
+            3,
+            1,
+            f"Down: {side['label']}. Across: {top['label']}. The other inputs are as on the Inputs sheet.",
+            "note",
+        )
         for c, v in enumerate(columns["values"], 2):
             s.put(5, c, _raw(top["type"], v), "input", _input_format(top, v))
         for r, v in enumerate(rows["values"], 6):
             s.put(r, 1, _raw(side["type"], v), "input", _input_format(side, v))
         moved = model.needed_for({out["name"]}) & model.moved_by({side["name"], top["name"]})
         only = [f["name"] for f in model.doc["formulas"] if f["name"] in moved]
-        copies = self._copies("Sensitivity workings", "One row for each cell of the sensitivity table", only,
-                              len(rows["values"]) * len(columns["values"]))  # fmt: skip
+        copies = self._copies(
+            "Sensitivity workings",
+            "One row for each cell of the sensitivity table",
+            only,
+            len(rows["values"]) * len(columns["values"]),
+        )
         grid = None if copies else model.grid(base=self.run)
         if not copies:
-            s.put(2, 1, "These results are fixed: this calculator is too long to repeat for every cell.", "note")
+            s.put(
+                2, 1, "These results are fixed: this calculator is too long to repeat for every cell.", "note"
+            )
         k = 4
         for r, rv in enumerate(rows["values"]):
             for c, cv in enumerate(columns["values"]):
-                spots = {**self.spots, side["name"]: Spot("Sensitivity", 6 + r, 1, 0, self.spots[side["name"]].over),
-                         top["name"]: Spot("Sensitivity", 5, 2 + c, 0, self.spots[top["name"]].over)}  # fmt: skip
+                spots = {
+                    **self.spots,
+                    side["name"]: Spot("Sensitivity", 6 + r, 1, 0, self.spots[side["name"]].over),
+                    top["name"]: Spot("Sensitivity", 5, 2 + c, 0, self.spots[top["name"]].over),
+                }
                 if copies:
                     run = model.run({side["name"]: rv, top["name"]: cv}, base=self.run, only=set(only))
                     copies.put(k, 1, f"{format_input(side, rv)}, {format_input(top, cv)}", "helper")
@@ -551,7 +679,13 @@ class Workbook:
                     text, value, fmt = self._out(write, out, run.values[out["name"]])
                     s.formula(6 + r, 2 + c, text, value, "value", fmt)
                 elif grid and not isinstance(v := grid[r][c], Failure):
-                    s.put(6 + r, 2 + c, v * 10_000 if out["format"] == "bps" else v, "value", number_format(out["format"], v, out.get("decimals")))
+                    s.put(
+                        6 + r,
+                        2 + c,
+                        v * 10_000 if out["format"] == "bps" else v,
+                        "value",
+                        number_format(out["format"], v, out.get("decimals")),
+                    )
                 elif grid:
                     s.put(6 + r, 2 + c, format_value(None, "number"), "note")
                 k += 1
@@ -570,7 +704,12 @@ class Workbook:
         series = [i["name"] for i in model.doc["inputs"] if i.get("per_period")]
         copies = self._copies("Case workings", "One row for each case", only, len(cases))
         if not copies:
-            s.put(2, 1, "The saved cases are fixed: this calculator is too long to repeat for each of them.", "note")
+            s.put(
+                2,
+                1,
+                "The saved cases are fixed: this calculator is too long to repeat for each of them.",
+                "note",
+            )
         scalars = [i for i in model.doc["inputs"] if not i.get("per_period")]
         outputs_at = 5 + len(scalars) + len(series) + 1
         s.put(outputs_at, 1, "Results", "head")
@@ -581,7 +720,9 @@ class Workbook:
             if i.get("per_period"):
                 s.put(r, 2, "By period", "note")
             else:
-                s.formula(r, 2, here.cell(self.spots[i["name"]]), _raw(i["type"], v), "value", _input_format(i, v))
+                s.formula(
+                    r, 2, here.cell(self.spots[i["name"]]), _raw(i["type"], v), "value", _input_format(i, v)
+                )
         for r, o in enumerate(model.doc["outputs"], outputs_at + 1):
             s.put(r, 1, o["label"], "label")
             text, value, fmt = self._out(here, o, self.run.values[o["name"]])
@@ -608,7 +749,14 @@ class Workbook:
                         if own:
                             copies.put(c + 1, col + k, _raw(i["type"], v), "input", _input_format(i, v))
                         else:
-                            copies.formula(c + 1, col + k, here.cell(spot, k + 1), _raw(i["type"], v), "helper", _input_format(i, v))
+                            copies.formula(
+                                c + 1,
+                                col + k,
+                                here.cell(spot, k + 1),
+                                _raw(i["type"], v),
+                                "helper",
+                                _input_format(i, v),
+                            )
                     if c == 3:
                         copies.put(3, col, i["label"], "head")
                     spots[n] = Spot(copies.name, c + 1, col, self.n, spot.over)
@@ -625,22 +773,40 @@ class Workbook:
         return [copies] if copies else []
 
     def _sources(self) -> None:
-        s = self.sheet("Sources", [38, 24, 60, 24, 80], "Sources", "Where each starting value was found. The rest are assumptions.")
+        s = self.sheet(
+            "Sources",
+            [38, 24, 60, 24, 80],
+            "Sources",
+            "Where each starting value was found. The rest are assumptions.",
+        )
         for c, head in enumerate(("Value", "Starting value", "Found in", "Place", "What it says there"), 1):
             s.put(4, c, head, "head")
         row = 5
         for i in [*self.model.doc["inputs"], *self.model.doc.get("tables", [])]:
             if ref := i.get("source"):
-                place = ", ".join(f"{w} {ref[k]}" for k, w in (("page", "page"), ("sheet", "sheet"), ("cell", "cell")) if ref.get(k))
+                place = ", ".join(
+                    f"{w} {ref[k]}"
+                    for k, w in (("page", "page"), ("sheet", "sheet"), ("cell", "cell"))
+                    if ref.get(k)
+                )
                 value = format_input(i, i["default"]) if "default" in i else "Table"
-                for c, text in enumerate((i["label"], value, ref["object_ref"], place, ref.get("quote", "")), 1):
+                for c, text in enumerate(
+                    (i["label"], value, ref["object_ref"], place, ref.get("quote", "")), 1
+                ):
                     s.put(row, c, text, "label" if c == 1 else "text")
                 row += 1
         if row == 5:
             self.sheets.remove(s)
 
 
-_RULE = {"=": "it is", "!=": "it is not", "<": "below", "<=": "at or below", ">": "above", ">=": "at or above"}
+_RULE = {
+    "=": "it is",
+    "!=": "it is not",
+    "<": "below",
+    "<=": "at or below",
+    ">": "above",
+    ">=": "at or above",
+}
 
 
 def workbook(model: Model, values: dict[str, Any] | None = None) -> dict[str, Any]:

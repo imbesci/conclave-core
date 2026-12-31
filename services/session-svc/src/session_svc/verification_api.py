@@ -80,9 +80,7 @@ class WorkbookCheckIn(PersonIn):
 def may_change_setting(conn, space: dict, viewer: str) -> bool:
     """The person who made the room, or an admin of the division it belongs to."""
     if space["kind"] == "division":
-        return bool(space["division_id"]) and can(
-            conn, viewer, "policies.division", space["division_id"]
-        )
+        return bool(space["division_id"]) and can(conn, viewer, "policies.division", space["division_id"])
     return space["created_by"] == viewer
 
 
@@ -97,16 +95,22 @@ def answer_states(conn, space_id: str, message_ids: list[str], viewer: str) -> d
     ).fetchall()
     hidden = hidden_thread_roots(conn, space, min_epoch, mine, (m.get("thread_root_id") for m in rows))
     for msg in rows:
-        if (
-            label_set_readable(msg["label_ids"], mine)
-            and (not msg.get("thread_root_id") or msg["thread_root_id"] not in hidden)
+        if label_set_readable(msg["label_ids"], mine) and (
+            not msg.get("thread_root_id") or msg["thread_root_id"] not in hidden
         ):
             out[msg["message_id"]] = answer_state(conn, space, msg, viewer, mine, shown=shown)
     return out
 
 
 def answer_state(
-    conn, space: dict, msg: dict, viewer: str, mine: set[int], *, full: bool = False, shown: bool | None = None
+    conn,
+    space: dict,
+    msg: dict,
+    viewer: str,
+    mine: set[int],
+    *,
+    full: bool = False,
+    shown: bool | None = None,
 ) -> dict:
     """``shown`` is whether claim checks are on here for the viewer. Off, an answer looks like one nobody has checked, and
     only its approvals and reports are left."""
@@ -130,10 +134,14 @@ def answer_state(
             "flagged": [],
             "spans": [],
             "approvals": (
-                approvals_of(conn, "message", msg["message_id"], sha, viewer, mine, space=space) if signoff_on else []
+                approvals_of(conn, "message", msg["message_id"], sha, viewer, mine, space=space)
+                if signoff_on
+                else []
             ),
             "can_approve": (
-                why_not_approve(conn, "message", msg, viewer, space=space, mine=mine) is None if signoff_on else False
+                why_not_approve(conn, "message", msg, viewer, space=space, mine=mine) is None
+                if signoff_on
+                else False
             ),
             "reports": [],
         }
@@ -147,20 +155,21 @@ def answer_state(
         not label_set_readable(check["label_ids"], mine)
         or not check_calculators_readable(conn, check["check_id"], viewer)
     ):
-        check, hidden = None, True  # looks exactly like an answer nobody has checked
+        check, hidden = None, True
     else:
         hidden = False
     state = check_summary(check, sha)
     task = message_run(conn, msg)
     checkable = False
-    can_retry_partial = bool(check and state["status"] == "done" and has_failed_batches(conn, check["check_id"]))
+    can_retry_partial = bool(
+        check and state["status"] == "done" and has_failed_batches(conn, check["check_id"])
+    )
     if (state["status"] in ("none", "stale", "failed") or can_retry_partial) and task and not hidden:
         checkable = bool(split_claims(text))
         young = msg["created_at"] > datetime.now(UTC) - timedelta(minutes=2)
         if state["status"] == "none" and checkable and young and wants_check(conn, task):
-            state["status"], checkable = "queued", False  # the job picks new answers up a moment later
+            state["status"], checkable = "queued", False
     state["can_check"] = checkable and space["archived_at"] is None
-    # R3-H3 / R4-N2: Never leak verbatim quotes/artifact_ids/pages from pre-join or unpromoted sources!
     can_see_sources = viewer_can_see_verification_sources(conn, space, check, viewer, task=task)
     claims = (
         claims_of(conn, check["check_id"], with_sources=can_see_sources)
@@ -168,7 +177,6 @@ def answer_state(
         else []
     )
     if state["status"] == "checking":
-        # Expose Stage-1 deterministic rule progress immediately while the checker agent works on the rest.
         state["total"] = len(claims)
         state["passed"] = sum(1 for c in claims if c["passes"])
         state["pending"] = sum(1 for c in claims if c["waiting"])
@@ -204,7 +212,12 @@ def answer_state(
         why_not_approve(conn, "message", msg, viewer, space=space, mine=mine) is None if signoff_on else False
     )
     state["reports"] = reports_of(
-        conn, msg["message_id"], mine, viewer=viewer, space=space, can_see_sources=can_see_sources if check else None
+        conn,
+        msg["message_id"],
+        mine,
+        viewer=viewer,
+        space=space,
+        can_see_sources=can_see_sources if check else None,
     )
     return state
 
@@ -212,8 +225,6 @@ def answer_state(
 def build_verification_router(db: Database) -> APIRouter:
     router = APIRouter()
     router.include_router(build_signoff_router(db))
-
-    # ------------------------------------------------------------ answers
 
     @router.get("/v1/spaces/{space_id}/verification")
     def states(space_id: str, viewer: str, message_ids: str, _=EdgeOrCoreCaller) -> dict:
@@ -244,7 +255,9 @@ def build_verification_router(db: Database) -> APIRouter:
                 raise HTTPException(409, "checking answers is turned off")
             task = message_run(conn, msg)
             if not task:
-                raise HTTPException(409, "this answer's sources aren't in this room, so it can't be checked here")
+                raise HTTPException(
+                    409, "this answer's sources aren't in this room, so it can't be checked here"
+                )
             cur = current_check(conn, "message", message_id)
             can_retry = bool(
                 cur
@@ -259,8 +272,6 @@ def build_verification_router(db: Database) -> APIRouter:
 
         wake_job("verify-run")
         return out_state
-
-    # ------------------------------------------------------------ settings
 
     @router.get("/v1/spaces/{space_id}/verification-setting")
     def get_setting(space_id: str, viewer: str, _=EdgeOrCoreCaller) -> dict:
@@ -278,15 +289,12 @@ def build_verification_router(db: Database) -> APIRouter:
                 raise HTTPException(403, "Answer verification is disabled by feature flag policy.")
             if not may_change_setting(conn, space, body.principal_id):
                 raise HTTPException(403, "only the room's owner or its division's admin can change this")
-            # A closed room refuses this (trg_closed_room_update), unless it would change nothing.
             conn.execute(
                 """update space set verification_mode = %s, verification_changed_by = %s, verification_changed_at = now()
                    where space_id = %s and verification_mode <> %s""",
                 (body.mode, body.principal_id, space_id, body.mode),
             )
             return {**room_modes(conn, space_id), "can_change": True}
-
-    # ------------------------------------------------------------ before something goes out
 
     @router.get("/v1/send-checks/{kind}/{subject_id}")
     def send_check_view(kind: Gated, subject_id: str, viewer: str, _=EdgeOrCoreCaller) -> dict:
@@ -305,8 +313,6 @@ def build_verification_router(db: Database) -> APIRouter:
     def retry(kind: Gated, subject_id: str, body: PersonIn, _=EdgeOrCoreCaller) -> dict:
         with db.tx() as conn:
             return check_again(conn, kind, subject_id, body.principal_id)
-
-    # ------------------------------------------------------------ Excel files
 
     def _workbook(check: dict | None) -> dict:
         if not check:
@@ -331,9 +337,11 @@ def build_verification_router(db: Database) -> APIRouter:
     def save_workbook_check(artifact_id: str, body: WorkbookCheckIn, _=EdgeOrCoreCaller) -> dict:
         """The edge read the workbook and says what it found. A file version never changes, so neither does its check."""
         found = {
-            "findings": [f.model_dump() for f in body.findings], "formulas": body.formulas, "sheets": body.sheets,
+            "findings": [f.model_dump() for f in body.findings],
+            "formulas": body.formulas,
+            "sheets": body.sheets,
             "truncated": body.truncated,
-        }  # fmt: skip
+        }
         raw = json.dumps(found)
         if "\\u0000" in raw:
             raise HTTPException(400, "text contains an invalid character")
@@ -353,13 +361,18 @@ def build_verification_router(db: Database) -> APIRouter:
                    values (%s, 'workbook', %s, %s, %s, %s, %s, %s, 'done', %s, %s, now())
                    on conflict (subject_kind, subject_id) where current do nothing returning *""",
                 (
-                    new_id("chk"), artifact_id, art["space_id"], art["epoch"], art["label_ids"] or [], body.content_sha256,
-                    body.principal_id, raw, len(body.findings),
+                    new_id("chk"),
+                    artifact_id,
+                    art["space_id"],
+                    art["epoch"],
+                    art["label_ids"] or [],
+                    body.content_sha256,
+                    body.principal_id,
+                    raw,
+                    len(body.findings),
                 ),
-            ).fetchone()  # fmt: skip
+            ).fetchone()
             return _workbook(row or current_check(conn, "workbook", artifact_id))
-
-    # ------------------------------------------------------------ comparing models
 
     @router.get("/v1/model-quality")
     def quality(viewer: str, days: int = 30, _=EdgeOrCoreCaller) -> dict:

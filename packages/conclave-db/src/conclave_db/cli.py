@@ -17,7 +17,9 @@ def main() -> None:
         sub = parser.add_subparsers(dest="cmd", required=True)
         m = sub.add_parser("migrate", help="apply pending migrations to the app database")
         m.add_argument("--url", default=None)
-        m.add_argument("--create-db", action="store_true", help="create the database if it does not exist yet")
+        m.add_argument(
+            "--create-db", action="store_true", help="create the database if it does not exist yet"
+        )
         args = parser.parse_args()
         if args.cmd == "migrate":
             url = args.url or connect_url()

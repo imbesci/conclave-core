@@ -56,8 +56,6 @@ def periodic(name: str, *, seconds: float, needs_tx: bool = True) -> Callable:
 def run_job(db: Database, name: str) -> Any:
     """Run one job now. Returns ``None`` when another replica holds it."""
     job = _JOBS[name]
-    # Keep high-frequency periodic poll ticks span-free when idle; jobs that resume an originating
-    # trace (event_bus, notification-send, launches) attach an unsuppressed trace context for real work.
     with suppress_tracing(), domain_context(job=name):
         if not job.needs_tx:
             return job.fn(db)

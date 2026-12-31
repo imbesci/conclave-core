@@ -96,7 +96,6 @@ def _hash(text: str) -> str:
     return hashlib.sha256(text.encode()).hexdigest()
 
 
-# ---------------------------------------------------------------------------------------------- requests
 class ConnectionIn(BaseModel):
     workspace_id: str = Field(default="", max_length=200)
     workspace_name: str = Field(default="", max_length=200)
@@ -143,8 +142,9 @@ class UnlinkIn(BaseModel):
     principal_id: str = Field(min_length=1, max_length=200)
 
 
-# ---------------------------------------------------------------------------------------------- replies
-def _reply(text: str, *, private: bool = False, replace: bool = False, links: list[dict] | None = None) -> dict:
+def _reply(
+    text: str, *, private: bool = False, replace: bool = False, links: list[dict] | None = None
+) -> dict:
     """``private``: only this person may see it. ``replace``: in place of the message whose button was pressed."""
     return {"text": text, "private": private, "replace": replace, "links": links or []}
 
@@ -154,7 +154,6 @@ def _open(path: str, text: str = "Open in Conclave") -> list[dict]:
     return [{"text": text, "url": url}] if url else []
 
 
-# ---------------------------------------------------------------------------------------------- accounts
 def linked_person(conn, provider: str, workspace_id: str, user_id: str) -> str | None:
     row = conn.execute(
         """select a.principal_id from chat_account a join principal p using (principal_id)
@@ -168,7 +167,6 @@ def linked_person(conn, provider: str, workspace_id: str, user_id: str) -> str |
 def _invite(conn, provider: str, e: ChatEventIn) -> dict:
     """The one thing a person who hasn't linked their account gets."""
     if e.scope == "channel" and provider == "teams":
-        # Everyone in a Teams channel would see the link.
         return _reply("To use Conclave here, first send me a direct message to connect your account.")
     token = secrets.token_urlsafe(32)
     whose = _link_key(provider, e.workspace_id, e.user_id)
@@ -177,20 +175,27 @@ def _invite(conn, provider: str, e: ChatEventIn) -> dict:
         """insert into ephemeral_token (kind, token_key, lookup_key, payload, expires_at)
            values ('chat_link', %s, %s, %s, now() + make_interval(mins => %s))""",
         (
-            _hash(token), whose,
-            json.dumps({"provider": provider, "workspace_id": e.workspace_id, "external_user_id": e.user_id,
-                        "external_name": e.user_name, "code_hash": None}),
+            _hash(token),
+            whose,
+            json.dumps(
+                {
+                    "provider": provider,
+                    "workspace_id": e.workspace_id,
+                    "external_user_id": e.user_id,
+                    "external_name": e.user_name,
+                    "code_hash": None,
+                }
+            ),
             LINK_MINUTES,
         ),
-    )  # fmt: skip
+    )
     return _reply(
         f"Connect your Conclave account to continue. The link works once, for {LINK_MINUTES} minutes, and only for you.",
-        private=True, links=_open(f"/connect/{provider}#{token}", "Connect my account"),
+        private=True,
+        links=_open(f"/connect/{provider}#{token}", "Connect my account"),
     )
 
 
-# A request to link a chat account is an `ephemeral_token` of kind 'chat_link': the hash of the link's token is its
-# key, the chat account it is for its `lookup_key`, and the rest its payload.
 def _link_key(provider: str, workspace_id: str, user_id: str) -> str:
     return f"{provider}\n{workspace_id}\n{user_id}"
 
@@ -203,7 +208,9 @@ def _link_request(row: dict | None) -> dict | None:
 
 
 def _drop_link_request(conn, req: dict) -> None:
-    conn.execute("delete from ephemeral_token where kind = 'chat_link' and token_key = %s", (req["token_hash"],))
+    conn.execute(
+        "delete from ephemeral_token where kind = 'chat_link' and token_key = %s", (req["token_hash"],)
+    )
 
 
 def _finish_link(conn, provider: str, e: ChatEventIn) -> dict | None:
@@ -225,12 +232,15 @@ def _finish_link(conn, provider: str, e: ChatEventIn) -> dict | None:
             _drop_link_request(conn, req)
             return _reply("That code is wrong too often. Send me any message to start again.", private=True)
         conn.execute(
-            "update ephemeral_token set tries = tries + 1 where kind = 'chat_link' and token_key = %s", (req["token_hash"],)
+            "update ephemeral_token set tries = tries + 1 where kind = 'chat_link' and token_key = %s",
+            (req["token_hash"],),
         )
         return _reply("That code isn’t right. Check the page in Conclave and try again.", private=True)
     pid = req["principal_id"]
     _drop_link_request(conn, req)
-    person = conn.execute("select active, is_service, display_name from principal where principal_id = %s", (pid,)).fetchone()
+    person = conn.execute(
+        "select active, is_service, display_name from principal where principal_id = %s", (pid,)
+    ).fetchone()
     if not person or not person["active"] or person["is_service"]:
         return _reply("That Conclave account can’t be connected.", private=True)
     conn.execute(
@@ -244,28 +254,41 @@ def _finish_link(conn, provider: str, e: ChatEventIn) -> dict | None:
         (new_id("cha"), provider, e.workspace_id, e.user_id, e.user_name or req["external_name"], pid),
     )
     notify(
-        conn, [pid], kind="account.connected", title=f"{NAMES[provider]} is now connected to your Conclave account",
-        body="If this wasn’t you, disconnect it in your notification settings.", link="/notifications/settings",
+        conn,
+        [pid],
+        kind="account.connected",
+        title=f"{NAMES[provider]} is now connected to your Conclave account",
+        body="If this wasn’t you, disconnect it in your notification settings.",
+        link="/notifications/settings",
     )
     return _reply(
-        f"Connected as {person['display_name']}. Ask me something here, or send “waiting” to see what needs you.", private=True
+        f"Connected as {person['display_name']}. Ask me something here, or send “waiting” to see what needs you.",
+        private=True,
     )
 
 
-# ---------------------------------------------------------------------------------------------- asking
 def _ask(conn, provider: str, e: ChatEventIn, pid: str, space_id: str, binding: dict | None) -> None:
     """Start an agent run exactly as if the person had asked in the room, and remember where the answer goes."""
     text = e.text.strip()
     if not text or len(text) > MAX_ASK:
         raise HTTPException(400, f"Send me a question of up to {MAX_ASK} characters.")
     task = start_chat_run(
-        conn, space_id, pid, text,
+        conn,
+        space_id,
+        pid,
+        text,
         {"via_bridge": provider, **({"channel": binding["external_channel_name"]} if binding else {})},
     )
     conn.execute(
         """update task set chat_provider = %s, chat_conversation_id = %s, chat_thread_ref = %s, chat_binding_id = %s
            where task_id = %s""",
-        (provider, e.conversation_id, e.thread_ref, binding["binding_id"] if binding else None, task["task_id"]),
+        (
+            provider,
+            e.conversation_id,
+            e.thread_ref,
+            binding["binding_id"] if binding else None,
+            task["task_id"],
+        ),
     )
 
 
@@ -279,10 +302,20 @@ def _could_not_start(conn, o: Outcome) -> None:
     ).fetchone()
     source = {"task_id": o.task_id}
     if chat:
-        source["chat"] = {"provider": chat["provider"], "conversation_id": chat["conversation_id"], "thread_ref": chat["thread_ref"]}
+        source["chat"] = {
+            "provider": chat["provider"],
+            "conversation_id": chat["conversation_id"],
+            "thread_ref": chat["thread_ref"],
+        }
     notify(
-        conn, [o.requested_by], kind="task.failed", title="The agent couldn’t start on your question. Please ask again.",
-        link=f"/spaces/{o.space_id}", space_id=o.space_id, dedupe_key=f"task:{o.purpose_ref}", source=source,
+        conn,
+        [o.requested_by],
+        kind="task.failed",
+        title="The agent couldn’t start on your question. Please ask again.",
+        link=f"/spaces/{o.space_id}",
+        space_id=o.space_id,
+        dedupe_key=f"task:{o.purpose_ref}",
+        source=source,
     )
 
 
@@ -297,12 +330,23 @@ def _explain(exc: HTTPException) -> str:
 def _personal(conn, provider: str, e: ChatEventIn, pid: str) -> list[dict]:
     words = " ".join(e.text.lower().split()).strip("?!. ")
     if words in ("", "help", "hi", "hello"):
-        return [_reply("Ask me a question and I’ll answer in your Conclave workspace. Send “waiting” to see what needs you, or “disconnect” to disconnect this account.")]
+        return [
+            _reply(
+                "Ask me a question and I’ll answer in your Conclave workspace. Send “waiting” to see what needs you, or “disconnect” to disconnect this account."
+            )
+        ]
     if words in ("waiting", "inbox", "approvals", "brief", "morning brief"):
         from .brief import build_brief, outside_brief
 
         b = outside_brief(conn, build_brief(conn, pid), False)
-        return [_reply(b["title"], links=[{"text": i["title"], "url": i["link"]} for i in b["items"] if i["link"]] or b["link"] and [{"text": "Open in Conclave", "url": b["link"]}])]
+        return [
+            _reply(
+                b["title"],
+                links=[{"text": i["title"], "url": i["link"]} for i in b["items"] if i["link"]]
+                or b["link"]
+                and [{"text": "Open in Conclave", "url": b["link"]}],
+            )
+        ]
     if words in ("disconnect", "unlink"):
         _unlink(conn, provider, pid)
         return [_reply("Disconnected. Send me a message whenever you want to connect again.")]
@@ -313,7 +357,12 @@ def _personal(conn, provider: str, e: ChatEventIn, pid: str) -> list[dict]:
             _ask(conn, provider, e, pid, space_id, None)
     except HTTPException as exc:
         return [_reply(_explain(exc))]
-    return [_reply("On it. I’ll send you a link here when the answer is ready in Conclave.", links=_open(f"/spaces/{space_id}"))]
+    return [
+        _reply(
+            "On it. I’ll send you a link here when the answer is ready in Conclave.",
+            links=_open(f"/spaces/{space_id}"),
+        )
+    ]
 
 
 def _channel(conn, provider: str, e: ChatEventIn, pid: str) -> list[dict]:
@@ -328,13 +377,31 @@ def _channel(conn, provider: str, e: ChatEventIn, pid: str) -> list[dict]:
         (pid, provider, e.conversation_id),
     ).fetchone()
     if not b or b["space_kind"] == "personal":
-        return [_reply("This channel isn’t connected to a room you’re in. Send me a direct message instead.", private=True)]
+        return [
+            _reply(
+                "This channel isn’t connected to a room you’re in. Send me a direct message instead.",
+                private=True,
+            )
+        ]
     space = conn.execute("select * from space where space_id = %s", (b["space_id"],)).fetchone()
-    # Refuse now rather than after the work: the answer would not be allowed to come back here.
-    if not b["post_agent_answers"] or _check_bridge_egress(conn, binding=b, space=space, label_ids=[], permitted_label_ids=None):
-        return [_reply("Answers from this room can’t be posted here. Ask in Conclave instead.", private=True, links=_open(f"/spaces/{b['space_id']}"))]
+    if not b["post_agent_answers"] or _check_bridge_egress(
+        conn, binding=b, space=space, label_ids=[], permitted_label_ids=None
+    ):
+        return [
+            _reply(
+                "Answers from this room can’t be posted here. Ask in Conclave instead.",
+                private=True,
+                links=_open(f"/spaces/{b['space_id']}"),
+            )
+        ]
     if room_modes(conn, b["space_id"])["effective"] == "required":
-        return [_reply("Answers from this room must be checked in Conclave before they can be posted here. Ask in Conclave instead.", private=True, links=_open(f"/spaces/{b['space_id']}"))]
+        return [
+            _reply(
+                "Answers from this room must be checked in Conclave before they can be posted here. Ask in Conclave instead.",
+                private=True,
+                links=_open(f"/spaces/{b['space_id']}"),
+            )
+        ]
     try:
         with conn.transaction():
             _ask(conn, provider, e, pid, b["space_id"], b)
@@ -343,7 +410,6 @@ def _channel(conn, provider: str, e: ChatEventIn, pid: str) -> list[dict]:
     return [_reply("On it. The answer will be posted here and in Conclave.")]
 
 
-# ---------------------------------------------------------------------------------------------- approvals
 def outside_block_reason(
     conn, provider: str, a: dict, *, in_channel: bool, firm: dict | None = None
 ) -> tuple[int, Any] | None:
@@ -375,7 +441,6 @@ def outside_block_reason(
         "select policy_id, name, enabled, decide_outside_app from approval_policy where policy_id = %s or name = any(%s)",
         (policy_id, names),
     ).fetchall()
-    # A policy that was disabled, renamed, or removed since can't say yes.
     if not rows:
         return 403, "governing approval policy no longer permits outside-app decisions"
     if policy_id and not any(r["policy_id"] == policy_id for r in rows):
@@ -396,9 +461,7 @@ def _can_view_approval(conn, a: dict, pid: str) -> bool:
     """True only when ``pid`` is a live authorized party to ``a`` (via the shared ``viewer_access`` rule)."""
     from .viewer_access import viewer_may_read_approval
 
-    return viewer_may_read_approval(
-        conn, a, pid, include_future_stages=True, allow_division_compliance=False
-    )
+    return viewer_may_read_approval(conn, a, pid, include_future_stages=True, allow_division_compliance=False)
 
 
 def _decide(conn, db: Database, provider: str, e: ChatEventIn, pid: str) -> list[dict]:
@@ -413,7 +476,13 @@ def _decide(conn, db: Database, provider: str, e: ChatEventIn, pid: str) -> list
     if a["status"] != "pending":
         return [_reply(approval_outcome(conn, a), replace=True, links=_open(f"/inbox/{a['approval_id']}"))]
     if outside_block(conn, provider, a, in_channel=e.scope == "channel"):
-        return [_reply("This one has to be decided in Conclave.", private=True, links=_open(f"/inbox/{a['approval_id']}"))]
+        return [
+            _reply(
+                "This one has to be decided in Conclave.",
+                private=True,
+                links=_open(f"/inbox/{a['approval_id']}"),
+            )
+        ]
     conn.execute("select set_config('conclave.actor', %s, true)", (f"{pid} (via {NAMES[provider]})",))
     before = int(a["current_stage"] or 0)
     try:
@@ -422,28 +491,49 @@ def _decide(conn, db: Database, provider: str, e: ChatEventIn, pid: str) -> list
     except HTTPException as exc:
         if exc.status_code == 403:
             return [_reply("You can’t decide this approval.", private=True)]
-        if exc.status_code == 409 and isinstance(exc.detail, dict) and exc.detail.get("error") == "check_required":
-            return [_reply(str(exc.detail.get("reason") or "This must be checked in Conclave first."), private=True, links=_open(f"/inbox/{a['approval_id']}"))]
-        return [_reply("This approval is no longer waiting.", private=True, links=_open(f"/inbox/{a['approval_id']}"))]
+        if (
+            exc.status_code == 409
+            and isinstance(exc.detail, dict)
+            and exc.detail.get("error") == "check_required"
+        ):
+            return [
+                _reply(
+                    str(exc.detail.get("reason") or "This must be checked in Conclave first."),
+                    private=True,
+                    links=_open(f"/inbox/{a['approval_id']}"),
+                )
+            ]
+        return [
+            _reply(
+                "This approval is no longer waiting.", private=True, links=_open(f"/inbox/{a['approval_id']}")
+            )
+        ]
     if done["status"] != "pending" or int(done["current_stage"] or 0) != before:
         space = conn.execute("select * from space where space_id = %s", (a["space_id"],)).fetchone()
         publish_approval_to_bridges(conn, space=space, epoch=a["epoch"], approval=done, is_update=True)
     if done["status"] != "pending":
         conn.execute(
-            "insert into run_wake (kind, ref_id) values ('approval', %s) on conflict do nothing", (a["approval_id"],)
+            "insert into run_wake (kind, ref_id) values ('approval', %s) on conflict do nothing",
+            (a["approval_id"],),
         )
-    return [_reply(approval_outcome(conn, {**a, **done}), replace=True, links=_open(f"/inbox/{a['approval_id']}"))]
+    return [
+        _reply(approval_outcome(conn, {**a, **done}), replace=True, links=_open(f"/inbox/{a['approval_id']}"))
+    ]
 
 
-# ---------------------------------------------------------------------------------------------- room posts
 def _prepare_room(conn, r: dict) -> tuple[dict | None, str]:
     """A room post recorded by ``bridge.py``, checked again against the room, the channel and the labels as they are now."""
-    d = conn.execute("select * from channel_delivery where delivery_id = %s", (r["room_delivery_id"],)).fetchone()
+    d = conn.execute(
+        "select * from channel_delivery where delivery_id = %s", (r["room_delivery_id"],)
+    ).fetchone()
     b = conn.execute("select * from channel_binding where binding_id = %s", (d["binding_id"],)).fetchone()
     space = conn.execute("select * from space where space_id = %s", (d["space_id"],)).fetchone()
 
     def stop(why: str) -> tuple[None, str]:
-        conn.execute("update channel_delivery set status = 'blocked', error = %s where delivery_id = %s", (why, d["delivery_id"]))
+        conn.execute(
+            "update channel_delivery set status = 'blocked', error = %s where delivery_id = %s",
+            (why, d["delivery_id"]),
+        )
         return None, why
 
     if not b["enabled"] or b["deleted_at"]:
@@ -456,11 +546,18 @@ def _prepare_room(conn, r: dict) -> tuple[dict | None, str]:
         a = load_approval(conn, d["reference_id"])
         if not a:
             return stop("the approval no longer exists")
-        labels = _context_label_set(conn, conn.execute("select * from task where task_id = %s", (a["task_id"],)).fetchone())
-        why = _check_bridge_egress(conn, binding=b, space=space, label_ids=labels, permitted_label_ids=None, is_approval=True)
-        # Rebuilt from the approval as it is now, so a card never offers buttons that no longer apply.
+        labels = _context_label_set(
+            conn, conn.execute("select * from task where task_id = %s", (a["task_id"],)).fetchone()
+        )
+        why = _check_bridge_egress(
+            conn, binding=b, space=space, label_ids=labels, permitted_label_ids=None, is_approval=True
+        )
         card = build_approval_card(
-            b, space, a, names=approval_names(conn, a), link=public_url(f"/inbox/{a['approval_id']}"),
+            b,
+            space,
+            a,
+            names=approval_names(conn, a),
+            link=public_url(f"/inbox/{a['approval_id']}"),
             buttons=not outside_block(conn, d["provider"], a, in_channel=True),
         )
         task_id = a["root_task_id"]
@@ -480,7 +577,11 @@ def _prepare_room(conn, r: dict) -> tuple[dict | None, str]:
         if not info or info["end_reason"] == "revocation":
             return stop("access to this room changed")
         why = _check_bridge_egress(
-            conn, binding=b, space=space, label_ids=m["label_ids"], permitted_label_ids=set(info["permitted_label_ids"])
+            conn,
+            binding=b,
+            space=space,
+            label_ids=m["label_ids"],
+            permitted_label_ids=set(info["permitted_label_ids"]),
         )
         if not why:
             vblock = message_egress_block(conn, m)
@@ -496,19 +597,27 @@ def _prepare_room(conn, r: dict) -> tuple[dict | None, str]:
         return {"card": card, "webhook_url": b["webhook_url"]}, ""
     if task_id:
         t = conn.execute(
-            "select chat_thread_ref as thread_ref from task where task_id = %s and chat_binding_id = %s", (task_id, b["binding_id"])
+            "select chat_thread_ref as thread_ref from task where task_id = %s and chat_binding_id = %s",
+            (task_id, b["binding_id"]),
         ).fetchone()
         thread_ref = t["thread_ref"] if t else ""
     where = conn.execute(
-        "select service_url from chat_conversation where provider = %s and conversation_id = %s", (d["provider"], b["external_channel_id"])
+        "select service_url from chat_conversation where provider = %s and conversation_id = %s",
+        (d["provider"], b["external_channel_id"]),
     ).fetchone()
     service_url = where["service_url"] if where else ""
     if d["provider"] == "teams" and service_url and not teams_service_url_ok(service_url):
         return stop("disallowed Teams service address")
     return {
-        "card": card, "title": fallback,
-        "to": {"conversation_id": b["external_channel_id"], "service_url": service_url,
-               "thread_ref": thread_ref, "update_ref": update_ref, "scope": "channel"},
+        "card": card,
+        "title": fallback,
+        "to": {
+            "conversation_id": b["external_channel_id"],
+            "service_url": service_url,
+            "thread_ref": thread_ref,
+            "update_ref": update_ref,
+            "scope": "channel",
+        },
     }, ""
 
 
@@ -517,13 +626,18 @@ def room_sent(conn, room_delivery_id: str | None, status: str | None, error: str
     if room_delivery_id and status in ("sent", "failed"):
         conn.execute(
             "update channel_delivery set status = %s, error = %s where delivery_id = %s",
-            ("delivered" if status == "sent" else "failed", None if status == "sent" else error[:300], room_delivery_id),
+            (
+                "delivered" if status == "sent" else "failed",
+                None if status == "sent" else error[:300],
+                room_delivery_id,
+            ),
         )
 
 
 def _personal_target(conn, provider: str, c: dict) -> dict | None:
     acc = conn.execute(
-        "select * from chat_account where provider = %s and principal_id = %s and unlinked_at is null", (provider, c["principal_id"])
+        "select * from chat_account where provider = %s and principal_id = %s and unlinked_at is null",
+        (provider, c["principal_id"]),
     ).fetchone()
     if not acc:
         return None
@@ -538,13 +652,15 @@ def _personal_target(conn, provider: str, c: dict) -> dict | None:
     came_from = (c["message"].get("source") or {}).get("chat") or {}
     same = conv and came_from.get("conversation_id") == conv["conversation_id"]
     return {
-        "user_id": acc["external_user_id"], "conversation_id": conv["conversation_id"] if conv else "",
-        "service_url": service_url, "thread_ref": came_from.get("thread_ref", "") if same else "",
-        "update_ref": "", "scope": "personal",
+        "user_id": acc["external_user_id"],
+        "conversation_id": conv["conversation_id"] if conv else "",
+        "service_url": service_url,
+        "thread_ref": came_from.get("thread_ref", "") if same else "",
+        "update_ref": "",
+        "scope": "personal",
     }
 
 
-# ---------------------------------------------------------------------------------------------- routes
 def _unlink(conn, provider: str, pid: str) -> bool:
     return bool(
         conn.execute(
@@ -561,8 +677,6 @@ def build_chat_router(db: Database) -> APIRouter:
     def report_connection(provider: Provider, body: ConnectionIn, _=ChatAdapter) -> dict:
         """The adapter says, about once a minute, whether its credentials work. Silence counts as not connected."""
         with db.tx() as conn:
-            # On the channel's own row. These columns are left out of its audit trigger: a report a minute is no change
-            # to the firm's rules for the channel.
             conn.execute(
                 """update notification_channel set workspace_id = %s, workspace_name = %s, bot_name = %s,
                           conn_state = %s, conn_detail = %s, conn_seen_at = now() where channel = %s""",
@@ -583,14 +697,17 @@ def build_chat_router(db: Database) -> APIRouter:
                 return {"duplicate": True, "replies": []}
             safe_service_url = (
                 e.service_url.strip()
-                if provider == "teams" and e.service_url_verified is not False and teams_service_url_ok(e.service_url)
+                if provider == "teams"
+                and e.service_url_verified is not False
+                and teams_service_url_ok(e.service_url)
                 else ""
             )
             pid = linked_person(conn, provider, e.workspace_id, e.user_id) if e.user_id else None
-            # An existing channel's address is never overwritten by an unlinked user, an untrusted URL, or a repeat
-            # install event; only a verified event from a linked user (or the first verified address) may set it.
             can_update_channel_url = bool(
-                safe_service_url and e.type != "installed" and pid is not None and e.service_url_verified is not False
+                safe_service_url
+                and e.type != "installed"
+                and pid is not None
+                and e.service_url_verified is not False
             )
             if e.scope == "channel":
                 conn.execute(
@@ -634,7 +751,11 @@ def build_chat_router(db: Database) -> APIRouter:
             if not firm_channels(conn)[provider]["enabled"]:
                 return {"replies": [_reply(f"Conclave is switched off for {NAMES[provider]}.", private=True)]}
             if frozen(conn):
-                return {"replies": [_reply("Conclave is paused here for now. Please use the web app.", private=True)]}
+                return {
+                    "replies": [
+                        _reply("Conclave is paused here for now. Please use the web app.", private=True)
+                    ]
+                }
             done = _finish_link(conn, provider, e) if e.type == "message" else None
             if done:
                 return {"replies": [done]}
@@ -660,7 +781,11 @@ def build_chat_router(db: Database) -> APIRouter:
             firm = firm_channels(conn)
             for c in claim(conn, [provider], body.limit, prepare_room=_prepare_room):
                 m = c["message"]
-                item: dict[str, Any] = {"delivery_id": c["delivery_id"], "attempt": c["attempt"], "kind": c["kind"]}
+                item: dict[str, Any] = {
+                    "delivery_id": c["delivery_id"],
+                    "attempt": c["attempt"],
+                    "kind": c["kind"],
+                }
                 if c.get("traceparent"):
                     item["traceparent"] = c["traceparent"]
                 if c["kind"] == "room":
@@ -668,35 +793,55 @@ def build_chat_router(db: Database) -> APIRouter:
                     continue
                 to = _personal_target(conn, provider, c)
                 if not to:
-                    record_result(conn, c["delivery_id"], c["attempt"], ok=False, gone=True, error="no address")
+                    record_result(
+                        conn, c["delivery_id"], c["attempt"], ok=False, gone=True, error="no address"
+                    )
                     continue
                 decide = None
                 if m["kind"] == "approval.waiting":
                     a = load_approval(conn, str(m["source"].get("approval_id") or ""))
-                    if a and a["status"] == "pending" and not outside_block(conn, provider, a, in_channel=False, firm=firm):
+                    if (
+                        a
+                        and a["status"] == "pending"
+                        and not outside_block(conn, provider, a, in_channel=False, firm=firm)
+                    ):
                         decide = a["approval_id"]
-                out.append({
-                    **item, "to": to, "title": m["title"], "body": m["body"], "label": m["label"], "link": m["link"],
-                    "urgent": m["urgent"], "items": m["items"], "approval_id": decide,
-                })
+                out.append(
+                    {
+                        **item,
+                        "to": to,
+                        "title": m["title"],
+                        "body": m["body"],
+                        "label": m["label"],
+                        "link": m["link"],
+                        "urgent": m["urgent"],
+                        "items": m["items"],
+                        "approval_id": decide,
+                    }
+                )
         return out
 
     @router.post("/v1/chat/{provider}/outbox/{delivery_id}")
     def chat_sent(provider: Provider, delivery_id: str, body: SentIn, _=ChatAdapter) -> dict:
         with db.tx() as conn:
             row = conn.execute(
-                "select channel, room_delivery_id from notification_delivery where delivery_id = %s", (delivery_id,)
+                "select channel, room_delivery_id from notification_delivery where delivery_id = %s",
+                (delivery_id,),
             ).fetchone()
             if not row or row["channel"] != provider:
                 raise HTTPException(404, "unknown delivery")
             status = record_result(
-                conn, delivery_id, body.attempt, ok=body.ok, error=body.error, retry_after=body.retry_after, gone=body.gone,
+                conn,
+                delivery_id,
+                body.attempt,
+                ok=body.ok,
+                error=body.error,
+                retry_after=body.retry_after,
+                gone=body.gone,
                 provider_ref=body.ref,
             )
             room_sent(conn, row["room_delivery_id"], status, body.error)
         return {"status": status}
-
-    # ---- the person's side of linking, called by the web app for whoever is signed in
 
     def _request(conn, body: LinkIn) -> dict:
         person = _require_active(conn, body.principal_id)
@@ -723,7 +868,11 @@ def build_chat_router(db: Database) -> APIRouter:
         """What the page shows before the person agrees: whose chat account this is."""
         with db.tx() as conn:
             r = _request(conn, body)
-            return {"provider": r["provider"], "external_name": r["external_name"], "workspace_name": r["workspace_name"] or ""}
+            return {
+                "provider": r["provider"],
+                "external_name": r["external_name"],
+                "workspace_name": r["workspace_name"] or "",
+            }
 
     @router.post("/v1/chat-accounts/confirm")
     def confirm_link(body: LinkIn, _=EdgeOrCoreCaller) -> dict:
@@ -744,8 +893,6 @@ def build_chat_router(db: Database) -> APIRouter:
         with db.tx() as conn:
             _require_active(conn, body.principal_id)
             return {"unlinked": _unlink(conn, provider, body.principal_id)}
-
-    # ---- the agents service: approvals decided somewhere other than the web app
 
     from .launches import AgentsCaller
 
@@ -786,7 +933,9 @@ def connection_summary(conn) -> list[dict[str, Any]]:
     }
     linked = {
         r["provider"]: r["n"]
-        for r in conn.execute("select provider, count(*)::int as n from chat_account where unlinked_at is null group by provider").fetchall()
+        for r in conn.execute(
+            "select provider, count(*)::int as n from chat_account where unlinked_at is null group by provider"
+        ).fetchall()
     }
     out = []
     for ch, f in firm.items():
@@ -795,13 +944,25 @@ def connection_summary(conn) -> list[dict[str, Any]]:
         detail = ""
         if ch in NAMES and chat and not f["configured"]:
             state = "problem"
-            detail = chat["detail"] or ("The adapter has stopped reporting." if not chat["fresh"] else "Set the web address of Conclave.")
-        out.append({
-            "channel": ch, "state": state, "detail": detail, "enabled": f["enabled"], "allow_body": f["allow_body"],
-            "allow_decisions": f["allow_decisions"], "workspace_name": chat["workspace_name"] if chat else "",
-            "bot_name": chat["bot_name"] if chat else "", "linked_people": linked.get(ch, 0),
-            "retrying": s.get("retrying", 0), "failed": s.get("failed", 0), "last_sent_at": s.get("last_sent_at"),
-        })
+            detail = chat["detail"] or (
+                "The adapter has stopped reporting."
+                if not chat["fresh"]
+                else "Set the web address of Conclave."
+            )
+        out.append(
+            {
+                "channel": ch,
+                "state": state,
+                "detail": detail,
+                "enabled": f["enabled"],
+                "allow_body": f["allow_body"],
+                "allow_decisions": f["allow_decisions"],
+                "workspace_name": chat["workspace_name"] if chat else "",
+                "bot_name": chat["bot_name"] if chat else "",
+                "linked_people": linked.get(ch, 0),
+                "retrying": s.get("retrying", 0),
+                "failed": s.get("failed", 0),
+                "last_sent_at": s.get("last_sent_at"),
+            }
+        )
     return out
-
-

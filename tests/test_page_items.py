@@ -17,7 +17,9 @@ class Items(World):
         self.page = self.publish()
 
     def save(self, who: str, key: str, value=None, **more):
-        return self.s.post(f"/v1/pages/{self.page}/items", json={"actor": who, "key": key, "value": value, **more})
+        return self.s.post(
+            f"/v1/pages/{self.page}/items", json={"actor": who, "key": key, "value": value, **more}
+        )
 
     def list(self, who: str, **params):
         return self.s.get(f"/v1/pages/{self.page}/items", params={"viewer": who, **params})
@@ -49,8 +51,9 @@ def test_who_can_not_open_it_can_not_read_or_save(w):
     assert w.list(w.dan).status_code == w.save(w.dan, "a", 2).status_code == 404
     share = ok(w.ask(w.page, f"user:{w.dan}"), 201)
     assert w.list(w.dan).status_code == 404
-    # Whoever checks the page sees what is on it, and changes nothing.
-    assert list(w.seen(w.cat, share_id=share["share_id"])) == ["a"] and w.save(w.cat, "a", 3).status_code == 404
+    assert (
+        list(w.seen(w.cat, share_id=share["share_id"])) == ["a"] and w.save(w.cat, "a", 3).status_code == 404
+    )
     assert w.list(w.dan, share_id=share["share_id"]).status_code == 404
     ok(w.decide(share, w.cat))
     ok(w.save(w.dan, "a", 2))
@@ -81,7 +84,13 @@ def test_only_changes_are_sent_again(w):
 
 def test_a_new_version_keeps_what_was_saved(w):
     ok(w.save(w.ben, "a", 1))
-    ok(w.s.post(f"/v1/spaces/{w.room}/pages", json={"actor": w.ana, "title": "Two", "html": "<p>2</p>", "page_id": w.page}), 201)
+    ok(
+        w.s.post(
+            f"/v1/spaces/{w.room}/pages",
+            json={"actor": w.ana, "title": "Two", "html": "<p>2</p>", "page_id": w.page},
+        ),
+        201,
+    )
     assert w.seen(w.ben) == {"a": (1, w.ben)}
 
 
@@ -102,7 +111,13 @@ def test_limits_and_secrets(w, monkeypatch):
 def test_whoever_checks_a_page_is_told_that_people_can_save_on_it(w):
     plain = ok(w.ask(w.page, "firm"), 201)
     assert ok(w.get(w.page, w.cat, share_id=plain["share_id"]))["saves"] is False
-    page = ok(w.s.post(f"/v1/spaces/{w.room}/pages", json={"actor": w.ana, "title": "T", "html": "<script>conclave.store.list()</script>"}), 201)["page_id"]
+    page = ok(
+        w.s.post(
+            f"/v1/spaces/{w.room}/pages",
+            json={"actor": w.ana, "title": "T", "html": "<script>conclave.store.list()</script>"},
+        ),
+        201,
+    )["page_id"]
     share = ok(w.ask(page, "firm"), 201)
     assert ok(w.get(page, w.cat, share_id=share["share_id"]))["saves"] is True
     ok(w.decide(share, w.cat, allow=False))
@@ -112,7 +127,9 @@ def test_saving_can_be_turned_off_on_its_own(w, db_sql):
     from session_svc.features import disabled_tools_for_task, globally_disabled_feature_tools
 
     html = "<script>conclave.store.list()</script>"
-    page = ok(w.s.post(f"/v1/spaces/{w.room}/pages", json={"actor": w.ana, "title": "T", "html": html}), 201)["page_id"]
+    page = ok(w.s.post(f"/v1/spaces/{w.room}/pages", json={"actor": w.ana, "title": "T", "html": html}), 201)[
+        "page_id"
+    ]
     ok(w.save(w.ana, "a", 1))
 
     def told() -> tuple[bool, bool]:
@@ -128,11 +145,12 @@ def test_saving_can_be_turned_off_on_its_own(w, db_sql):
     db_sql("update feature_flag set kill_switched = true where feature_key = 'pages.store'")
     try:
         assert w.list(w.ana).status_code == w.save(w.ana, "a", 2).status_code == 403
-        assert told() == (False, True) and w.open(page, w.ana).status_code == 200, "the page itself still opens"
+        assert told() == (False, True) and w.open(page, w.ana).status_code == 200, (
+            "the page itself still opens"
+        )
         assert blocked(w.ana) == (True, True)
     finally:
         db_sql("update feature_flag set kill_switched = false where feature_key = 'pages.store'")
-    # For what is made in one room only, wherever it is opened from.
     db_sql(
         """insert into feature_flag_rule (rule_id, feature_key, scope_kind, scope_id, effect, created_by)
            values ('r_store', 'pages.store', 'space', %s, 'deny', 'admin')""",
@@ -152,9 +170,15 @@ def test_saving_can_be_turned_off_on_its_own(w, db_sql):
 
 def test_what_may_not_leave_the_session_is_not_shared_with_the_page(w):
     code = w.cf.uid("TITANX").upper()
-    group = {"group_id": w.cf.group("titan", allow_release=False), "display_name": "Titan", "allow_release": False}
+    group = {
+        "group_id": w.cf.group("titan", allow_release=False),
+        "display_name": "Titan",
+        "allow_release": False,
+    }
     for who in (w.ana, w.ben):
-        w.cf.sql("insert into principal_group (principal_id, group_id) values (%s, %s)", who, group["group_id"])
+        w.cf.sql(
+            "insert into principal_group (principal_id, group_id) values (%s, %s)", who, group["group_id"]
+        )
     ok(w.save(w.ben, "bid", f"PROJECT {code} is 42"))
     ok(w.save(w.ben, "mine", f"PROJECT {code}", mine=True))
     ok(w.s.post("/v1/groups", json={**group, "dlp_patterns": [code]}))
@@ -162,9 +186,13 @@ def test_what_may_not_leave_the_session_is_not_shared_with_the_page(w):
         res = w.ask(w.page, f"user:{w.dan}")
         assert res.status_code == 409 and "may not leave its session" in res.text and code not in res.text
         ok(w.save(w.ana, "bid"))
-        share = ok(w.ask(w.page, f"user:{w.dan}"), 201)  # what somebody keeps to themselves goes nowhere
+        share = ok(w.ask(w.page, f"user:{w.dan}"), 201)
         assert w.save(w.ben, "bid", f"PROJECT {code}").status_code == 403, "from when it is asked"
-        w.cf.sql("update shared_page_item set value = to_jsonb(%s::text) where page_id = %s and key = 'bid'", code, w.page)
+        w.cf.sql(
+            "update shared_page_item set value = to_jsonb(%s::text) where page_id = %s and key = 'bid'",
+            code,
+            w.page,
+        )
         assert w.decide(share, w.cat).status_code == 409, "and once more when it is decided"
         assert w.list(w.dan).status_code == 404
         ok(w.decide(share, w.cat, allow=False))
@@ -177,7 +205,12 @@ def test_a_page_goes_on_after_its_session_closes_and_stops_on_legal_hold(w):
     ok(w.s.post(f"/v1/spaces/{w.room}/close", json={"actor": w.ana}))
     ok(w.save(w.ben, "a", 2))
     assert ok(w.get(w.page, w.ben))["frozen"] is False
-    hold = lambda on: ok(w.s.put(f"/v1/closed-rooms/{w.room}/hold", json={"actor": w.cat, "held": on, "reason": "Inquiry" if on else ""}))
+    hold = lambda on: ok(
+        w.s.put(
+            f"/v1/closed-rooms/{w.room}/hold",
+            json={"actor": w.cat, "held": on, "reason": "Inquiry" if on else ""},
+        )
+    )
     w.cf.role(w.cat, "compliance_admin")
     hold(True)
     assert ok(w.get(w.page, w.ben))["frozen"] is True
@@ -210,13 +243,19 @@ def test_a_page_left_open_hears_of_a_removal_however_late(w):
     ok(w.save(w.ana, "note", 1, mine=True))
     assert [i["key"] for i in ok(w.list(w.ben, since=rev))["items"]] == ["a"]
     ok(w.save(w.ana, "c", 1))
-    left = w.cf.sql("select key from shared_page_item where page_id = %s and private_to = '' order by key", w.page)
-    assert [r["key"] for r in left] == ["a", "c"], "it is cleared away with the next change that everybody sees"
+    left = w.cf.sql(
+        "select key from shared_page_item where page_id = %s and private_to = '' order by key", w.page
+    )
+    assert [r["key"] for r in left] == ["a", "c"], (
+        "it is cleared away with the next change that everybody sees"
+    )
 
 
 def test_saving_is_noticed_however_the_code_writes_it(w):
     html = "<script>const {store} = conclave; store.list()</script>"
-    page = ok(w.s.post(f"/v1/spaces/{w.room}/pages", json={"actor": w.ana, "title": "T", "html": html}), 201)["page_id"]
+    page = ok(w.s.post(f"/v1/spaces/{w.room}/pages", json={"actor": w.ana, "title": "T", "html": html}), 201)[
+        "page_id"
+    ]
     share = ok(w.ask(page, "firm"), 201)
     assert ok(w.get(page, w.cat, share_id=share["share_id"]))["saves"] is True
     ok(w.decide(share, w.cat, allow=False))

@@ -81,7 +81,6 @@ def why_not_approve(
         return None
     permitted = sorted(mine if mine is not None else viewer_permitted(conn, viewer))
     min_ep = _min_epoch(conn, space, viewer)
-    # Only consider newer versions this viewer can actually see, so restricted/pre-join versions are never disclosed.
     newer = conn.execute(
         """select 1 from artifact
            where series_id = %s and space_id = %s and version > %s
@@ -143,11 +142,12 @@ def approvals_of(
            order by d.created_at limit 50""",
         (kind, subject_id, sha),
     ).fetchall()
-    # R4-N6: Never expose pre-join sign-off notes in private rooms to newcomers.
     min_ep = 0
     sp = space
     if sp is None and rows:
-        sp = conn.execute("select space_id, kind from space where space_id = %s", (rows[0]["space_id"],)).fetchone()
+        sp = conn.execute(
+            "select space_id, kind from space where space_id = %s", (rows[0]["space_id"],)
+        ).fetchone()
     if sp and sp["kind"] == "private":
         mem = conn.execute(
             "select joined_epoch from space_member where space_id = %s and principal_id = %s",
@@ -157,7 +157,10 @@ def approvals_of(
             return []
         min_ep = int(mem["joined_epoch"])
     return [
-        {**{k: v for k, v in r.items() if k not in ("label_ids", "epoch", "space_id")}, "mine": r["approved_by"] == viewer}
+        {
+            **{k: v for k, v in r.items() if k not in ("label_ids", "epoch", "space_id")},
+            "mine": r["approved_by"] == viewer,
+        }
         for r in rows
         if label_set_readable(r["label_ids"], mine) and int(r["epoch"]) >= min_ep
     ]
@@ -183,7 +186,10 @@ def reports_of(
         (message_id,),
     ).fetchall()
     if mine is None:
-        return [{k: v for k, v in r.items() if k not in ("label_ids", "space_id", "task_id", "epoch")} for r in rows]
+        return [
+            {k: v for k, v in r.items() if k not in ("label_ids", "space_id", "task_id", "epoch")}
+            for r in rows
+        ]
     chk = current_check(conn, "message", message_id)
     chk_readable = chk is None or (
         label_set_readable(chk["label_ids"], mine)
@@ -193,12 +199,17 @@ def reports_of(
     m_row = None
     if viewer is not None:
         if sp is None:
-            m_row = conn.execute("select space_id, task_id from message where message_id = %s", (message_id,)).fetchone()
+            m_row = conn.execute(
+                "select space_id, task_id from message where message_id = %s", (message_id,)
+            ).fetchone()
             if m_row:
-                sp = conn.execute("select space_id, kind from space where space_id = %s", (m_row["space_id"],)).fetchone()
+                sp = conn.execute(
+                    "select space_id, kind from space where space_id = %s", (m_row["space_id"],)
+                ).fetchone()
         else:
-            m_row = conn.execute("select task_id from message where message_id = %s", (message_id,)).fetchone()
-    # R5-6: Filter out pre-join reports in private rooms so free-text report reasons cannot leak to newcomers.
+            m_row = conn.execute(
+                "select task_id from message where message_id = %s", (message_id,)
+            ).fetchone()
     min_ep = 0
     if viewer is not None and sp and sp["kind"] == "private":
         mem = conn.execute(
@@ -228,7 +239,6 @@ def reports_of(
             continue
         if int(r["epoch"]) < min_ep:
             continue
-        # Also protect existing pre-fix rows created before check labels were stamped onto citation_report.
         if r["claim_n"] is not None and not chk_readable:
             continue
         item = {k: v for k, v in r.items() if k not in ("label_ids", "space_id", "task_id", "epoch")}
@@ -241,16 +251,26 @@ def reports_of(
 
 
 def _evidence_in_check(conn, check_id: str, ev: EvidenceRef) -> bool:
-    rows = conn.execute("select evidence, calculations from content_claim where check_id = %s", (check_id,)).fetchall()
+    rows = conn.execute(
+        "select evidence, calculations from content_claim where check_id = %s", (check_id,)
+    ).fetchall()
     for r in rows:
         for item in r["evidence"] or []:
-            if isinstance(item, dict) and item.get("server") == ev.server and item.get("object_ref") == ev.object_ref:
+            if (
+                isinstance(item, dict)
+                and item.get("server") == ev.server
+                and item.get("object_ref") == ev.object_ref
+            ):
                 return True
         for calc in r["calculations"] or []:
             if isinstance(calc, dict):
                 for inp in calc.get("inputs") or []:
                     iev = inp.get("evidence") if isinstance(inp, dict) else None
-                    if isinstance(iev, dict) and iev.get("server") == ev.server and iev.get("object_ref") == ev.object_ref:
+                    if (
+                        isinstance(iev, dict)
+                        and iev.get("server") == ev.server
+                        and iev.get("object_ref") == ev.object_ref
+                    ):
                         return True
     return False
 
@@ -279,7 +299,6 @@ def build_signoff_router(db: Database) -> APIRouter:
             if not is_feature_enabled(conn, "desk_signoff", body.principal_id, space_id=space["space_id"]):
                 raise HTTPException(403, "Feature 'desk_signoff' is disabled")
             if body.subject_kind == "artifact":
-                # Hold the series so a new version or soft-delete can't arrive between the check and the approval.
                 conn.execute(
                     "select 1 from artifact where series_id = %s order by artifact_id for update",
                     (row["series_id"],),
@@ -325,12 +344,22 @@ def build_signoff_router(db: Database) -> APIRouter:
                    values (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
                    on conflict (subject_kind, subject_id, approved_by) where withdrawn_at is null do nothing""",
                 (
-                    new_id("dsk"), body.subject_kind, body.subject_id, row.get("series_id"), space["space_id"], dsk_epoch,
-                    dsk_labels, sha, body.principal_id, note,
+                    new_id("dsk"),
+                    body.subject_kind,
+                    body.subject_id,
+                    row.get("series_id"),
+                    space["space_id"],
+                    dsk_epoch,
+                    dsk_labels,
+                    sha,
+                    body.principal_id,
+                    note,
                 ),
-            )  # fmt: skip
+            )
             return {
-                "approvals": approvals_of(conn, body.subject_kind, body.subject_id, sha, body.principal_id, mine, space=space)
+                "approvals": approvals_of(
+                    conn, body.subject_kind, body.subject_id, sha, body.principal_id, mine, space=space
+                )
             }
 
     @router.post("/v1/desk-approvals/{desk_approval_id}/withdraw")
@@ -378,27 +407,25 @@ def build_signoff_router(db: Database) -> APIRouter:
                 if msg.get("task_id")
                 else None
             )
-            # R5-1: Pass None when there is no check so reports_of evaluates the private-room task-epoch guard!
             can_see_sources = (
                 viewer_can_see_verification_sources(conn, space, check, body.principal_id, task=task_row)
                 if check is not None
                 else None
             )
             if body.claim_n is not None:
-                claim = chk_ok and conn.execute(
-                    "select evidence from content_claim where check_id = %s and n = %s", (check["check_id"], body.claim_n)
-                ).fetchone()
+                claim = (
+                    chk_ok
+                    and conn.execute(
+                        "select evidence from content_claim where check_id = %s and n = %s",
+                        (check["check_id"], body.claim_n),
+                    ).fetchone()
+                )
                 if not claim:
                     raise HTTPException(404, "unknown claim")
                 report_labels.update(check["label_ids"] or [])
-                # R4-N2: Never copy hidden pre-join evidence into a report filed by a viewer who cannot see sources!
                 if ev is None and can_see_sources and claim["evidence"]:
                     ev = EvidenceRef(**claim["evidence"][0])
-            elif (
-                ev is not None
-                and chk_ok
-                and _evidence_in_check(conn, check["check_id"], ev)
-            ):
+            elif ev is not None and chk_ok and _evidence_in_check(conn, check["check_id"], ev):
                 report_labels.update(check["label_ids"] or [])
             from .content_guard import classify_and_check_room_content
             from .viewer_access import effective_thread_visibility
@@ -422,12 +449,23 @@ def build_signoff_router(db: Database) -> APIRouter:
                                                 object_ref, quote, reason, reported_by)
                    values (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)""",
                 (
-                    new_id("rpt"), msg["message_id"], msg["task_id"], msg["space_id"], rpt_epoch, sorted_labels,
-                    body.claim_n, clean(ev.server) if ev else "", clean(ev.object_ref) if ev else "",
-                    clean(ev.quote) if ev else "", reason, body.principal_id,
+                    new_id("rpt"),
+                    msg["message_id"],
+                    msg["task_id"],
+                    msg["space_id"],
+                    rpt_epoch,
+                    sorted_labels,
+                    body.claim_n,
+                    clean(ev.server) if ev else "",
+                    clean(ev.object_ref) if ev else "",
+                    clean(ev.quote) if ev else "",
+                    reason,
+                    body.principal_id,
                 ),
-            )  # fmt: skip
-            asked = conn.execute("select requested_by from task where task_id = %s", (msg["task_id"],)).fetchone()
+            )
+            asked = conn.execute(
+                "select requested_by from task where task_id = %s", (msg["task_id"],)
+            ).fetchone()
             if (
                 asked
                 and asked["requested_by"] != body.principal_id
@@ -439,17 +477,28 @@ def build_signoff_router(db: Database) -> APIRouter:
                 )
             ):
                 notify(
-                    conn, [asked["requested_by"]], kind="citation.reported", title="A citation was reported as wrong",
+                    conn,
+                    [asked["requested_by"]],
+                    kind="citation.reported",
+                    title="A citation was reported as wrong",
                     safe_title="A citation was reported as wrong",
-                    body=reason, link=f"/spaces/{space['space_id']}/messages/{msg['message_id']}",
-                    space_id=space["space_id"], epoch=rpt_epoch, label_ids=sorted_labels,
+                    body=reason,
+                    link=f"/spaces/{space['space_id']}/messages/{msg['message_id']}",
+                    space_id=space["space_id"],
+                    epoch=rpt_epoch,
+                    label_ids=sorted_labels,
                     source={"message_id": msg["message_id"]},
                     group_key=f"citation:{msg['message_id']}",
                     group_title="{n} citations reported as wrong",
                 )
             return {
                 "reports": reports_of(
-                    conn, msg["message_id"], mine, viewer=body.principal_id, space=space, can_see_sources=can_see_sources
+                    conn,
+                    msg["message_id"],
+                    mine,
+                    viewer=body.principal_id,
+                    space=space,
+                    can_see_sources=can_see_sources,
                 )
             }
 

@@ -45,13 +45,12 @@ log = logging.getLogger("conclave.notifications")
 LEASE_SECONDS = 90
 MAX_ATTEMPTS = 6
 STALE_HOURS = 24
-WATCHING_GRACE = 45  # seconds to let somebody who has the room open read it there first
-EMAIL_GATHER = 120  # seconds a non-urgent email waits, so a burst becomes one mail and a quick read cancels it
-GATHER_AT = 4  # this many due at once for one person and channel become a single message
+WATCHING_GRACE = 45
+EMAIL_GATHER = 120
+GATHER_AT = 4
 _NAMES = {c: name for c, name, _ in CATEGORIES}
 
 
-# ---------------------------------------------------------------------------------------------- who, where, when
 @periodic("notification-fanout", seconds=1)
 def fan_out(conn) -> int:
     from .features import is_feature_enabled, is_firm_feature_enabled
@@ -71,14 +70,19 @@ def fan_out(conn) -> int:
         watching = n["space_id"] and any(v["principal_id"] == pid for v in hub.active_presence(n["space_id"]))
         if watching and n["age"] < WATCHING_GRACE and n["read_at"] is None:
             continue
-        conn.execute("update notification set fanned_out_at = now() where notification_id = %s", (n["notification_id"],))
+        conn.execute(
+            "update notification set fanned_out_at = now() where notification_id = %s",
+            (n["notification_id"],),
+        )
         if n["read_at"] or n["cleared_at"] or n["age"] > STALE_HOURS * 3600 or n["kind"] == "brief":
-            continue  # the brief goes out by its own choice of channels, see queue_brief
+            continue
         if not is_feature_enabled(conn, "external_notifications", pid, space_id=n.get("space_id")):
             continue
         pref, reach = preferences(conn, pid), reachable(conn, pid)
         for ch in OUTSIDE:
-            if ch == "teams" and not is_feature_enabled(conn, "microsoft_teams", pid, space_id=n.get("space_id")):
+            if ch == "teams" and not is_feature_enabled(
+                conn, "microsoft_teams", pid, space_id=n.get("space_id")
+            ):
                 continue
             if firm[ch]["usable"] and reach[ch] and _chosen(conn, n, pref, ch):
                 made += _queue(conn, n, ch, _not_before(n, pref, ch))
@@ -87,13 +91,14 @@ def fan_out(conn) -> int:
 
 def _chosen(conn, n: dict, pref: dict, channel: str) -> bool:
     if (n["source"].get("chat") or {}).get("provider") == channel:
-        return True  # they asked from there, so that is where the news goes
+        return True
     category = category_of(n["kind"], n["severity"])
     if not wants(pref, category, channel):
         return False
     if category in ("replies", "other") and n["space_id"]:
         muted = conn.execute(
-            "select muted from space_read where principal_id = %s and space_id = %s", (n["principal_id"], n["space_id"])
+            "select muted from space_read where principal_id = %s and space_id = %s",
+            (n["principal_id"], n["space_id"]),
         ).fetchone()
         return not (muted and muted["muted"])
     return True
@@ -102,7 +107,7 @@ def _chosen(conn, n: dict, pref: dict, channel: str) -> bool:
 def _not_before(n: dict, pref: dict, channel: str) -> datetime:
     now = datetime.now(UTC)
     if (n["source"].get("chat") or {}).get("provider") == channel:
-        return now  # an answer to what they just asked there
+        return now
     urgent = n["severity"] == "alert"
     if not (urgent and pref["urgent_in_quiet"]):
         end = quiet_until(pref, now)
@@ -159,7 +164,6 @@ def queue_brief(conn, notification_id: str, principal_id: str, channels: list[st
             )
 
 
-# ---------------------------------------------------------------------------------------------- claiming
 def frozen(conn) -> bool:
     """The platform's stop switch holds everything that leaves the app, not only what agents send."""
     pc = latest_platform_config(conn)
@@ -168,8 +172,6 @@ def frozen(conn) -> bool:
 
 def claim(conn, channels: list[str], limit: int, prepare_room=None) -> list[dict]:
     """Take due rows and work out exactly what each may say now. The caller sends them after this commits."""
-    # A sender that died mid-send: release the lead and any siblings gathered under it atomically so a recovered
-    # worker sends everything once and never drops or duplicates gathered siblings. A brief is not retried automatically.
     conn.execute(
         """with expired_leads as (
              update notification_delivery
@@ -239,7 +241,9 @@ def _prepare(conn, r: dict, firm: dict, gathered: set[str]) -> tuple[dict | None
     if not person or not person["active"]:
         return None, "inactive"
     n = (
-        conn.execute("select * from notification where notification_id = %s", (r["notification_id"],)).fetchone()
+        conn.execute(
+            "select * from notification where notification_id = %s", (r["notification_id"],)
+        ).fetchone()
         if r["kind"] != "brief" and r.get("notification_id")
         else None
     )
@@ -256,8 +260,11 @@ def _prepare(conn, r: dict, firm: dict, gathered: set[str]) -> tuple[dict | None
         from .brief import build_brief, outside_brief
 
         message = outside_brief(conn, build_brief(conn, pid), firm[ch]["allow_body"])
-        # A brief whose notification is gone (0054 left such deliveries without one) is still named by something.
-        return {**message, "id": r["notification_id"] or r["delivery_id"], "to": _address(conn, person, r)}, ""
+        return {
+            **message,
+            "id": r["notification_id"] or r["delivery_id"],
+            "to": _address(conn, person, r),
+        }, ""
     pref = preferences(conn, pid)
     why = _skip_reason(conn, n, pref, ch)
     if why is not None:
@@ -267,17 +274,21 @@ def _prepare(conn, r: dict, firm: dict, gathered: set[str]) -> tuple[dict | None
         and n["kind"] != "approval.waiting"
         and not (isinstance(n.get("source"), dict) and "chat" in n["source"])
     )
-    message = (_gather(conn, r, pref, gathered) if can_gather else None) or outside_message(conn, n, firm[ch]["allow_body"])
+    message = (_gather(conn, r, pref, gathered) if can_gather else None) or outside_message(
+        conn, n, firm[ch]["allow_body"]
+    )
     return {**message, "id": n["notification_id"], "to": _address(conn, person, r)}, ""
 
 
-APPROVAL_REQUEST_KINDS = frozenset({
-    "approval.waiting",
-    "feature.approval_requested",
-    "calculator.approval_requested",
-    "page.approval_requested",
-    "widget.approval_requested",
-})
+APPROVAL_REQUEST_KINDS = frozenset(
+    {
+        "approval.waiting",
+        "feature.approval_requested",
+        "calculator.approval_requested",
+        "page.approval_requested",
+        "widget.approval_requested",
+    }
+)
 
 
 def _stage_matches(source: dict[str, Any], expected_stage: int) -> bool:
@@ -321,7 +332,9 @@ def approval_notification_visible(
     if cache is not None and cache_key in cache:
         return cache[cache_key]
 
-    result = _eval_approval_notification_visible(conn, kind, ref_id, source, pid, settled, for_delivery=for_delivery)
+    result = _eval_approval_notification_visible(
+        conn, kind, ref_id, source, pid, settled, for_delivery=for_delivery
+    )
     if cache is not None:
         cache[cache_key] = result
     return result
@@ -367,7 +380,11 @@ def _eval_approval_notification_visible(
         if not req:
             return False
         if for_delivery or not settled:
-            if settled or req["status"] != "pending" or not _stage_matches(source, int(req.get("current_stage") or 0) + 1):
+            if (
+                settled
+                or req["status"] != "pending"
+                or not _stage_matches(source, int(req.get("current_stage") or 0) + 1)
+            ):
                 return False
             flag = conn.execute(
                 "select * from feature_flag where feature_key = %s",
@@ -386,7 +403,11 @@ def _eval_approval_notification_visible(
         if not share:
             return False
         if for_delivery or not settled:
-            return not settled and share["status"] == "pending" and can_decide_page_share(conn, dict(share), pid)[0]
+            return (
+                not settled
+                and share["status"] == "pending"
+                and can_decide_page_share(conn, dict(share), pid)[0]
+            )
         return pid in (share["decided_by"], share["requested_by"])
 
     if kind == "widget.approval_requested":
@@ -396,7 +417,11 @@ def _eval_approval_notification_visible(
         if not share:
             return False
         if for_delivery or not settled:
-            return not settled and share["status"] == "pending" and can_decide_widget_share(conn, dict(share), pid)[0]
+            return (
+                not settled
+                and share["status"] == "pending"
+                and can_decide_widget_share(conn, dict(share), pid)[0]
+            )
         return pid in (share["decided_by"], share["requested_by"])
 
     from .calculator_library import can_decide_promotion_stage
@@ -462,8 +487,12 @@ def _restricted(conn, label_ids: list[int]) -> bool:
     """Any label that asks something of its reader. A label we can't find counts as one."""
     if not label_ids:
         return False
-    rows = conn.execute("select all_of, any_of, none_of from label where label_id = any(%s)", (label_ids,)).fetchall()
-    return len(rows) != len(set(label_ids)) or any(x["all_of"] or x["any_of"] or x.get("none_of") for x in rows)
+    rows = conn.execute(
+        "select all_of, any_of, none_of from label where label_id = any(%s)", (label_ids,)
+    ).fetchall()
+    return len(rows) != len(set(label_ids)) or any(
+        x["all_of"] or x["any_of"] or x.get("none_of") for x in rows
+    )
 
 
 def body_may_leave(conn, space_id: str | None, label_ids: list[int], allow_body: bool) -> bool:
@@ -472,7 +501,7 @@ def body_may_leave(conn, space_id: str | None, label_ids: list[int], allow_body:
     if not space_id:
         return True
     s = conn.execute("select kind from space where space_id = %s", (space_id,)).fetchone()
-    return bool(s and s["kind"] == "division")  # private rooms and personal workspaces never
+    return bool(s and s["kind"] == "division")
 
 
 def outside_message(conn, n: dict, allow_body: bool) -> dict[str, Any]:
@@ -480,7 +509,9 @@ def outside_message(conn, n: dict, allow_body: bool) -> dict[str, Any]:
     if full and isinstance(n.get("source"), dict) and n["source"].get("message_id"):
         from .send_gate import message_egress_block
 
-        msg = conn.execute("select * from message where message_id = %s", (n["source"]["message_id"],)).fetchone()
+        msg = conn.execute(
+            "select * from message where message_id = %s", (n["source"]["message_id"],)
+        ).fetchone()
         if msg and message_egress_block(conn, msg):
             full = False
     return {
@@ -539,22 +570,36 @@ def _gather(conn, r: dict, pref: dict, gathered: set[str]) -> dict | None:
     )
     gathered.update(siblings)
     return {
-        "title": f"{len(shown)} new notifications", "body": "", "label": "", "path": "/notifications",
-        "link": public_url("/notifications"), "urgent": False, "kind": "summary", "source": {},
+        "title": f"{len(shown)} new notifications",
+        "body": "",
+        "label": "",
+        "path": "/notifications",
+        "link": public_url("/notifications"),
+        "urgent": False,
+        "kind": "summary",
+        "source": {},
         "items": [
-            {"title": safe_outside_title(conn, n), "link": public_url(n["link"] or "/notifications")} for n in shown[:8]
+            {"title": safe_outside_title(conn, n), "link": public_url(n["link"] or "/notifications")}
+            for n in shown[:8]
         ],
     }
 
 
 def _address(conn, person: dict, r: dict) -> dict[str, Any]:
     if r["channel"] == "push":
-        return conn.execute(
-            "select endpoint, p256dh, auth from push_subscription where subscription_id = %s", (r["target"],)
-        ).fetchone() or {}
+        return (
+            conn.execute(
+                "select endpoint, p256dh, auth from push_subscription where subscription_id = %s",
+                (r["target"],),
+            ).fetchone()
+            or {}
+        )
     if r["channel"] == "email":
         what = "brief" if r["kind"] == "brief" else "email"
-        return {"email": mailer.address_of(person), "unsubscribe": unsubscribe_link(conn, person["principal_id"], what)}
+        return {
+            "email": mailer.address_of(person),
+            "unsubscribe": unsubscribe_link(conn, person["principal_id"], what),
+        }
     return {}
 
 
@@ -568,10 +613,16 @@ def unsubscribe_link(conn, principal_id: str, what: str) -> str:
     return public_url(f"/api/notifications/unsubscribe?t={token}")
 
 
-# ---------------------------------------------------------------------------------------------- results
 def record_result(
-    conn, delivery_id: str, attempt: int, *, ok: bool, error: str = "", retry_after: float | None = None,
-    gone: bool = False, provider_ref: str = "",
+    conn,
+    delivery_id: str,
+    attempt: int,
+    *,
+    ok: bool,
+    error: str = "",
+    retry_after: float | None = None,
+    gone: bool = False,
+    provider_ref: str = "",
 ) -> str | None:
     """Close or reschedule one attempt. A late answer for an attempt somebody else took over is ignored."""
     r = conn.execute(
@@ -623,11 +674,12 @@ def record_result(
         if gone:
             conn.execute("delete from push_subscription where subscription_id = %s", (r["target"],))
         elif ok:
-            conn.execute("update push_subscription set last_ok_at = now() where subscription_id = %s", (r["target"],))
+            conn.execute(
+                "update push_subscription set last_ok_at = now() where subscription_id = %s", (r["target"],)
+            )
     return status
 
 
-# ---------------------------------------------------------------------------------------------- sending push and email
 _db: Database | None = None
 _pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="conclave-send")
 _busy: set[Future] = set()
@@ -699,9 +751,12 @@ def _send(c: dict) -> None:
             outcome = {"ok": False, "gone": True, "error": "this device stopped accepting notifications"}
         except smtplib.SMTPRecipientsRefused:
             outcome = {"ok": False, "gone": True, "error": "the mail server refused the address"}
-        except Exception as exc:  # noqa: BLE001 - retried with back-off; the name only, messages can carry addresses
+        except Exception as exc:
             log.warning("sending %s by %s failed: %s", c["delivery_id"], c["channel"], type(exc).__name__)
-            outcome = {"ok": False, "error": str(exc)[:120] if isinstance(exc, RuntimeError) else type(exc).__name__}
+            outcome = {
+                "ok": False,
+                "error": str(exc)[:120] if isinstance(exc, RuntimeError) else type(exc).__name__,
+            }
         try:
             assert _db is not None
             with _db.tx() as conn:
@@ -716,10 +771,18 @@ def _send_push(c: dict) -> None:
     if not to:
         raise webpush.PushGone
     webpush.send(
-        to["endpoint"], to["p256dh"], to["auth"],
-        {"title": m["title"], "body": m["body"] or (m["items"][0]["title"] if m["items"] else ""), "link": m["path"],
-         "tag": m["id"], "urgent": m["urgent"]},
-        topic=c["delivery_id"].replace("_", "-"), urgent=m["urgent"] or m["kind"] == "approval.waiting",
+        to["endpoint"],
+        to["p256dh"],
+        to["auth"],
+        {
+            "title": m["title"],
+            "body": m["body"] or (m["items"][0]["title"] if m["items"] else ""),
+            "link": m["path"],
+            "tag": m["id"],
+            "urgent": m["urgent"],
+        },
+        topic=c["delivery_id"].replace("_", "-"),
+        urgent=m["urgent"] or m["kind"] == "approval.waiting",
     )
 
 
@@ -728,7 +791,14 @@ def _send_email(c: dict) -> None:
     if not to.get("email"):
         raise RuntimeError("no address")
     text, html = render_email(m, to["unsubscribe"], brief=c["kind"] == "brief")
-    mailer.send(to["email"], m["title"], text, html, message_id=c["delivery_id"], unsubscribe_url=to["unsubscribe"] or None)
+    mailer.send(
+        to["email"],
+        m["title"],
+        text,
+        html,
+        message_id=c["delivery_id"],
+        unsubscribe_url=to["unsubscribe"] or None,
+    )
 
 
 def render_email(m: dict, unsubscribe: str, *, brief: bool = False) -> tuple[str, str]:
@@ -741,7 +811,12 @@ def render_email(m: dict, unsubscribe: str, *, brief: bool = False) -> tuple[str
     for s in m.get("sections") or ([{"title": "", "items": m["items"]}] if m["items"] else []):
         lines += [s["title"]] if s["title"] else []
         lines += [f"- {i['title']}" + (f"\n  {i['link']}" if i["link"] else "") for i in s["items"]] + [""]
-    lines += [f"Open Conclave: {m['link']}", "", f"{stop}: {unsubscribe}", f"Notification settings: {settings}"]
+    lines += [
+        f"Open Conclave: {m['link']}",
+        "",
+        f"{stop}: {unsubscribe}",
+        f"Notification settings: {settings}",
+    ]
     link = 'style="color:#1d4ed8;text-decoration:underline"'
     parts = [f'<h1 style="font-size:18px;line-height:1.35;margin:0 0 12px">{escape(m["title"])}</h1>']
     if m["body"]:
@@ -750,7 +825,8 @@ def render_email(m: dict, unsubscribe: str, *, brief: bool = False) -> tuple[str
         if s["title"]:
             parts.append(f'<h2 style="font-size:14px;margin:18px 0 6px">{escape(s["title"])}</h2>')
         rows = "".join(
-            f'<li style="margin:0 0 6px"><a href="{escape(i["link"])}" {link}>{escape(i["title"])}</a></li>' if i["link"]
+            f'<li style="margin:0 0 6px"><a href="{escape(i["link"])}" {link}>{escape(i["title"])}</a></li>'
+            if i["link"]
             else f'<li style="margin:0 0 6px">{escape(i["title"])}</li>'
             for i in s["items"]
         )
@@ -765,18 +841,15 @@ def render_email(m: dict, unsubscribe: str, *, brief: bool = False) -> tuple[str
         '<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width">'
         f'<title>{escape(m["title"])}</title></head><body style="margin:0;padding:24px;font:15px/1.5 -apple-system,'
         'Segoe UI,Roboto,Helvetica,Arial,sans-serif;color:#1f2933;background:#ffffff"><div style="max-width:560px;margin:0 auto">'
-        + "".join(parts) + "</div></body></html>"
+        + "".join(parts)
+        + "</div></body></html>"
     )
     return "\n".join(lines) + "\n", html
 
 
 @periodic("notification-prune", seconds=3600)
 def prune(conn) -> int:
-    # Unsubscribe links (good for 90 days), requests to link a chat account, and sign-ins to a file source on their way
-    # back. None is of any use once it has run out. They go a day after that, as requests to link always did.
     conn.execute("delete from ephemeral_token where expires_at < now() - interval '1 day'")
-    # Callbacks and chat events already seen, once they are too old to come again.
     conn.execute("delete from replay_guard where expires_at < now()")
-    # Only approvals: a settled question's wake is never dropped for its age (see questions_api.claim_wakes).
     conn.execute("delete from run_wake where kind = 'approval' and created_at < now() - interval '7 days'")
     return conn.execute("delete from notification where updated_at < now() - interval '90 days'").rowcount

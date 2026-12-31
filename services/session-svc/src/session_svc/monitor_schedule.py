@@ -22,7 +22,9 @@ _DAYS = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Satu
 class ScheduleIn(BaseModel):
     every: Literal["none", "hour", "day", "weekday", "week", "month"] = "none"
     time: str = Field(default="08:00", pattern=r"^([01]?\d|2[0-3]):[0-5]\d$")
-    day: int = Field(default=1, ge=0, le=28, description="week: 0 is Sunday; month: day of the month, 1 to 28")
+    day: int = Field(
+        default=1, ge=0, le=28, description="week: 0 is Sunday; month: day of the month, 1 to 28"
+    )
     timezone: str = Field(default="America/New_York", max_length=64)
 
 
@@ -75,4 +77,6 @@ def next_check(schedule: dict[str, Any], after: datetime | None = None) -> datet
 
 def checks_per_month(schedule: dict[str, Any]) -> int:
     """About how many timed checks a month makes, averaged over a year."""
-    return {"none": 0, "hour": 239, "day": 30, "weekday": 22, "week": 4, "month": 1}[schedule.get("every", "none")]
+    return {"none": 0, "hour": 239, "day": 30, "weekday": 22, "week": 4, "month": 1}[
+        schedule.get("every", "none")
+    ]

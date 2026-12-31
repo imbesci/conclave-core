@@ -120,7 +120,6 @@ def _collect_artifact_data(
                     409,
                     "This file could not be fully screened for text and cannot be promoted.",
                 )
-            # L2: Agent-written binary files without any completed text extraction cannot be promoted unread.
             if ft is None:
                 has_chunks = conn.execute(
                     "select 1 from space_file_chunk where artifact_id = %s limit 1", (art["artifact_id"],)
@@ -145,8 +144,6 @@ def _collect_artifact_data(
         root_tid = t["root_task_id"] if t else art["task_id"]
         if t:
             labels |= set(_context_label_set(conn, t))
-        # P1-M / M5: Agent-authored artifacts (including subagent files!) must satisfy the verification gate
-        # of their root task's delivered answer; refuse if verification is required and no verified answer exists.
         src_agent_msg = conn.execute(
             """select * from message
                where space_id = %s and kind = 'agent' and task_id = %s
@@ -166,7 +163,6 @@ def _collect_artifact_data(
     texts: list[str] = [str(art.get("title") or ""), str(art.get("name") or "")]
     if art.get("inline_content"):
         texts.append(str(art["inline_content"]))
-    # P1-H1: Scan ALL chunks with no 200-chunk cap.
     chunks = conn.execute(
         "select heading, text from space_file_chunk where artifact_id = %s order by ord",
         (art["artifact_id"],),
@@ -176,7 +172,6 @@ def _collect_artifact_data(
             texts.append(ch["heading"])
         if ch.get("text"):
             texts.append(ch["text"])
-    # P1-C4: If promoting a diagram, lock its live state, union live vis_labels, and scan ALL live element text!
     live_row: dict | None = None
     if art.get("kind") == "diagram" and art.get("series_id"):
         live = conn.execute(
@@ -192,9 +187,10 @@ def _collect_artifact_data(
     return art, labels, texts, mips, live_row
 
 
-def _promote_artifact_row(conn, art: dict, *, cur_ep: int, labels: list[int], live_row: dict | None = None) -> None:
+def _promote_artifact_row(
+    conn, art: dict, *, cur_ep: int, labels: list[int], live_row: dict | None = None
+) -> None:
     aid = art["artifact_id"]
-    # P1-H3: Monotonic SQL array union so concurrent label additions can never be overwritten.
     conn.execute(
         """update artifact
               set epoch = greatest(epoch, %s),
@@ -220,8 +216,6 @@ def _promote_artifact_row(conn, art: dict, *, cur_ep: int, labels: list[int], li
 def _collect_message_data(
     conn, space: dict, msg: dict, actor: str
 ) -> tuple[dict, set[int], list[str], list[str], list[dict], set[str]]:
-    # M2: Lock referenced attachment artifacts in ascending artifact_id order BEFORE locking `message`
-    # so promote matches reclassify_artifact_content's lock order (artifact -> message) and never deadlocks!
     peek_body = msg.get("body") if isinstance(msg.get("body"), dict) else {}
     peek_aids = sorted(
         {
@@ -235,7 +229,6 @@ def _collect_message_data(
             "select artifact_id from artifact where artifact_id = any(%s) and space_id = %s order by artifact_id for update",
             (peek_aids, space["space_id"]),
         ).fetchall()
-    # P1-H3: Lock and re-read message row after space & artifact locks.
     locked_msg = conn.execute(
         "select * from message where message_id = %s for update", (msg["message_id"],)
     ).fetchone()
@@ -268,7 +261,6 @@ def _collect_message_data(
         t = conn.execute("select * from task where task_id = %s", (msg["task_id"],)).fetchone()
         if t:
             labels |= set(_context_label_set(conn, t))
-    # P1-M: Scan the ENTIRE message body JSON recursively (covers artifacts[].name, sources[].title, prompt, text, etc.).
     texts: list[str] = extract_text_values(body)
     mips: list[str] = []
     attached_arts: list[dict] = []
@@ -282,8 +274,6 @@ def _collect_message_data(
             (aid, space["space_id"]),
         ).fetchone()
         if raw_art and raw_art.get("deleted_at") is not None:
-            # Keep the removed attachment's labels so promotion flow-checking never weakens,
-            # but do not promote the removed artifact and strip its stale card from the promoted message.
             _a_row, a_labels, _a_texts, _a_mips, _live = _collect_artifact_data(
                 conn, dict(raw_art), space_id=space["space_id"], lock=False, check_screened=False
             )
@@ -322,17 +312,13 @@ def _strip_removed_attachments(body: Any, removed_ids: set[str]) -> dict[str, An
 
 
 def promote_item_in_tx(conn, space_id: str, body: PromoteIn, *, db: Database | None = None) -> dict[str, Any]:
-    # P1-C5: Lock space FOR NO KEY UPDATE (never FOR UPDATE) so concurrent grid/diagram edits never deadlock!
-    space = conn.execute(
-        "select * from space where space_id = %s for no key update", (space_id,)
-    ).fetchone()
+    space = conn.execute("select * from space where space_id = %s for no key update", (space_id,)).fetchone()
     if not space:
         raise HTTPException(404, "unknown space")
     if space["kind"] != "private":
         raise HTTPException(400, "only private rooms have pre-join items to promote")
     if space.get("archived_at") is not None:
         raise HTTPException(409, "this room is closed or archived")
-    # P1-H11: Check room_scope AFTER acquiring the space lock so a concurrently removed member cannot promote!
     _sp_ro, min_ep, mine = room_scope(
         conn, space_id, body.actor, not_member_status=403, not_member_detail="not a member"
     )
@@ -449,8 +435,6 @@ def promote_item_in_tx(conn, space_id: str, body: PromoteIn, *, db: Database | N
         root, root_space, _m = visible_message(conn, body.item_id, body.actor)
         if root_space["space_id"] != space_id or root.get("thread_root_id") is not None:
             raise HTTPException(404, "unknown thread")
-        # R3-M-b: Lock ALL referenced attachment artifacts across the thread in ascending artifact_id
-        # order BEFORE locking message rows, matching reclassify_artifact_content's lock order!
         peek_thread = conn.execute(
             """select message_id, body from message
                where space_id = %s and (message_id = %s or thread_root_id = %s)""",
@@ -495,7 +479,6 @@ def promote_item_in_tx(conn, space_id: str, body: PromoteIn, *, db: Database | N
         removed_by_msg: dict[str, set[str]] = {}
         locked_msgs: list[dict] = []
         for m in all_msgs:
-            # Every message in the thread must be visible to the promoter (never silently leak hidden replies).
             if int(m["epoch"]) < min_ep or not label_set_readable(m["label_ids"], mine):
                 _raise_promote_blocked()
             if m["kind"] in ("chat", "agent", "task"):
@@ -528,7 +511,9 @@ def promote_item_in_tx(conn, space_id: str, body: PromoteIn, *, db: Database | N
                 promoted_ids.append(art["artifact_id"])
         for m in locked_msgs:
             m_labels = sorted(set(m["label_ids"] or []) | set(final_labels))
-            cleaned_body = _strip_removed_attachments(m.get("body"), removed_by_msg.get(m["message_id"], set()))
+            cleaned_body = _strip_removed_attachments(
+                m.get("body"), removed_by_msg.get(m["message_id"], set())
+            )
             if cleaned_body is not None:
                 conn.execute(
                     """update message
@@ -549,8 +534,6 @@ def promote_item_in_tx(conn, space_id: str, body: PromoteIn, *, db: Database | N
             promoted_ids.append(m["message_id"])
 
     elif body.kind == "grid":
-        # M2: Lock referenced grid artifacts in ascending artifact_id order BEFORE locking grid/grid_row
-        # so promote matches reclassify_artifact_content's lock order (artifact -> grid_row) and never deadlocks!
         conn.execute(
             """select artifact_id from artifact
                where space_id = %s and artifact_id in (
@@ -562,9 +545,15 @@ def promote_item_in_tx(conn, space_id: str, body: PromoteIn, *, db: Database | N
         grid, g_space, reader = open_grid(conn, body.item_id, body.actor, lock=True)
         if g_space["space_id"] != space_id:
             raise HTTPException(404, "unknown grid")
-        cols = conn.execute("select * from grid_column where grid_id = %s for update", (grid["grid_id"],)).fetchall()
-        rows = conn.execute("select * from grid_row where grid_id = %s for update", (grid["grid_id"],)).fetchall()
-        cells = conn.execute("select * from grid_cell where grid_id = %s for update", (grid["grid_id"],)).fetchall()
+        cols = conn.execute(
+            "select * from grid_column where grid_id = %s for update", (grid["grid_id"],)
+        ).fetchall()
+        rows = conn.execute(
+            "select * from grid_row where grid_id = %s for update", (grid["grid_id"],)
+        ).fetchall()
+        cells = conn.execute(
+            "select * from grid_cell where grid_id = %s for update", (grid["grid_id"],)
+        ).fetchall()
         all_epochs = [int(grid["epoch"]), *(int(c["epoch"]) for c in cols), *(int(r["epoch"]) for r in rows)]
         from_epoch = min(all_epochs)
         if from_epoch >= cur_ep and from_epoch >= room_floor:
@@ -612,10 +601,7 @@ def promote_item_in_tx(conn, space_id: str, body: PromoteIn, *, db: Database | N
             combined_mips.extend(a_mips)
             row_arts.append(locked_art)
         active_ans_ids = {
-            aid
-            for ce in cells
-            for aid in (ce.get("answer_id"), ce.get("correction_id"))
-            if aid
+            aid for ce in cells for aid in (ce.get("answer_id"), ce.get("correction_id")) if aid
         }
         answers_by_id: dict[str, dict] = {}
         if active_ans_ids:
@@ -651,8 +637,6 @@ def promote_item_in_tx(conn, space_id: str, body: PromoteIn, *, db: Database | N
             sensitivity_labels=combined_mips,
             existing_label_ids=combined_labels,
         )
-        # P1-M (grid_runs.py:420): Cancel any in-flight grid runs started in an earlier epoch so they cannot
-        # commit unchecked answers into the promoted grid's new epoch.
         if db is None:
             from .app import db as _app_db
 
@@ -687,8 +671,6 @@ def promote_item_in_tx(conn, space_id: str, body: PromoteIn, *, db: Database | N
                 where grid_id = %s""",
             (cur_ep, final_labels, grid["grid_id"]),
         )
-        # Preserve append-only immutability on grid_answer while keeping original created_at,
-        # standard `gan` ID prefix, and `promoted_from` lineage (P1-M).
         new_ans_id_map: dict[str, str] = {}
         for old_id, a in answers_by_id.items():
             if int(a["epoch"]) >= cur_ep:
@@ -756,8 +738,6 @@ def promote_item_in_tx(conn, space_id: str, body: PromoteIn, *, db: Database | N
         )
 
     elif body.kind == "memory":
-        # R3-M-b: Lock source message (and its attachments) BEFORE locking memory, matching reclassify's
-        # exact lock order (artifact -> message -> memory) so promote and screening never deadlock!
         peek_mem = conn.execute(
             "select source_message_id from memory where memory_id = %s and space_id = %s",
             (body.item_id, space_id),
@@ -808,7 +788,6 @@ def promote_item_in_tx(conn, space_id: str, body: PromoteIn, *, db: Database | N
                         "reason": "Compliance-released items cannot be promoted to new members.",
                     },
                 )
-            # P1-M: Re-check source message's current labels and verification state!
             mem_labels |= set(src_m.get("label_ids") or [])
             if src_m.get("kind") == "agent":
                 require_verified_message(conn, src_m, target_space_id=space_id)
@@ -846,7 +825,6 @@ def promote_item_in_tx(conn, space_id: str, body: PromoteIn, *, db: Database | N
             space_id, "memory", epoch=cur_ep, vis_epoch=cur_ep, vis_labels=final_labels, conn=conn
         )
 
-    # WORM audit event + system notice in the room's current epoch.
     conn.execute(
         """insert into audit_event (stream, record_id, op, record)
            values ('room_promote', %s, 'promote', %s)""",

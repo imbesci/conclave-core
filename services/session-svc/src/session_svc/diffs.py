@@ -182,7 +182,9 @@ def _build_hunks(
                     "left_start": first_l,
                     "right_start": first_r,
                     "left_page": left_lines[group[0][1]]["page"] if group[0][1] < len(left_lines) else None,
-                    "right_page": right_lines[group[0][3]]["page"] if group[0][3] < len(right_lines) else None,
+                    "right_page": right_lines[group[0][3]]["page"]
+                    if group[0][3] < len(right_lines)
+                    else None,
                     "rows": rows,
                 }
             )
@@ -238,9 +240,7 @@ def build_diffs_router(db, _space_fn) -> APIRouter:
 
     @router.get("/v1/spaces/{space_id}/diff/files")
     @router.get("/v1/spaces/{space_id}/diff/artifacts")
-    def diff_space_files(
-        space_id: str, left_id: str, right_id: str, viewer: str, _=EdgeOrCoreCaller
-    ) -> dict:
+    def diff_space_files(space_id: str, left_id: str, right_id: str, viewer: str, _=EdgeOrCoreCaller) -> dict:
         """Compare two uploaded files in a room with numeric metric deltas & page-linked diff hunks."""
         with db.tx() as conn:
             from .viewer_access import room_scope, visible_artifact

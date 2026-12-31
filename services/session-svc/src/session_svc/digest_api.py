@@ -74,7 +74,6 @@ def build_digest_router(db: Database) -> APIRouter:
             if not label_set_readable(label_ids, set(ep["permitted_label_ids"])):
                 raise HTTPException(403, "digest item labels exceed epoch scope")
             wf = workflow_for_task(conn, task)
-            # M9: Never publish personal user_oauth data into a shared room's digest feed.
             if space["kind"] != "personal":
                 read_oauth = conn.execute(
                     """select 1 from read_log rl
@@ -187,7 +186,6 @@ def build_digest_router(db: Database) -> APIRouter:
             is_service = bool(req_p and req_p.get("is_service"))
 
             if is_service:
-                # Service workflows receive anonymous aggregated tag/source preference counts only — never individual members' choices!
                 rows = conn.execute(
                     """
                     select d.tags, d.source_name, d.epoch, d.label_ids, us.status as feedback_status
@@ -225,7 +223,6 @@ def build_digest_router(db: Database) -> APIRouter:
                     },
                 }
 
-            # Human-owned workflow: strictly scoped to the requester's OWN digest_user_state!
             rows = conn.execute(
                 """
                 select d.item_id, d.title, d.source_name, d.tags, d.relevance_score, d.epoch, d.label_ids,

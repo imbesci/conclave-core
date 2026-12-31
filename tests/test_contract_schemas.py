@@ -12,5 +12,7 @@ SCHEMAS = Path(__file__).resolve().parent.parent / "packages/conclave-contracts/
 
 def test_the_task_schema_is_that_of_the_model():
     written = json.loads((SCHEMAS / "TaskRecord.schema.json").read_text())
-    assert written == TaskRecord.model_json_schema(), "run packages/conclave-contracts/scripts/export_schemas.py"
+    assert written == TaskRecord.model_json_schema(), (
+        "run packages/conclave-contracts/scripts/export_schemas.py"
+    )
     assert {"title", "ended_at"} <= written["properties"].keys()

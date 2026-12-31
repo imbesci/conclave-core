@@ -93,9 +93,12 @@ def _separate(conn, a: str, b: str) -> list[dict]:
             if has_active_wall_crossing(conn, pid, space["space_id"]):
                 continue
             got = _remove_wall_crossed_member(
-                conn, space["space_id"], pid, "An ethical wall now applies here · some people were removed and agents restarted",
+                conn,
+                space["space_id"],
+                pid,
+                "An ethical wall now applies here · some people were removed and agents restarted",
                 kind_detail="ethical_wall",
-            )  # fmt: skip
+            )
             gone += bool(got["removed"])
         if gone and space["kind"] == "division":
             changed.append({"space_id": space["space_id"], "name": space["name"], "removed": gone})
@@ -121,7 +124,7 @@ def _remove_wall_crossed_member(
     if not space:
         return {"space_id": space_id, "removed": False}
     if may_stay(conn, principal_id, space):
-        return {"space_id": space_id, "removed": False}  # they belong here without the crossing
+        return {"space_id": space_id, "removed": False}
     deleted = conn.execute(
         "delete from space_member where space_id = %s and principal_id = %s returning principal_id",
         (space_id, principal_id),
@@ -156,8 +159,6 @@ def expire_wall_crossings(
         clauses.append("principal_id = %s")
         params.append(principal_id)
     where = " and ".join(clauses)
-    # Fast read-only probe against wall_crossing_active_idx / wall_crossing_expiry_idx so normal page loads
-    # never acquire write locks or allocate a transaction XID when nothing is overdue.
     if not conn.execute(f"select 1 from wall_crossing where {where} limit 1", params).fetchone():
         return []
     overdue = conn.execute(
@@ -168,7 +169,14 @@ def expire_wall_crossings(
     out: list[dict] = []
     for row in sorted(overdue, key=lambda r: (r["space_id"], r["principal_id"])):
         if has_active_wall_crossing(conn, row["principal_id"], row["space_id"]):
-            out.append({"crossing_id": row["crossing_id"], "principal_id": row["principal_id"], "space_id": row["space_id"], "removed": False})
+            out.append(
+                {
+                    "crossing_id": row["crossing_id"],
+                    "principal_id": row["principal_id"],
+                    "space_id": row["space_id"],
+                    "removed": False,
+                }
+            )
             continue
         effect = _remove_wall_crossed_member(
             conn,
@@ -245,8 +253,6 @@ def never_released_groups(conn, label_ids: list[int]) -> list[str]:
 
 def build_compliance_router(db: Database) -> APIRouter:
     router = APIRouter()
-
-    # ------------------------------------------------------------ wall-crossings
 
     @router.post("/v1/wall-crossings")
     def request_wall_crossing(body: WallCrossingIn, _=EdgeOrCoreCaller) -> dict:
@@ -336,7 +342,6 @@ def build_compliance_router(db: Database) -> APIRouter:
             ).fetchone()
             if not wc:
                 raise HTTPException(404, "unknown wall-crossing")
-            # Separation of duties: compliance approver cannot be the requester or the wall-crossed subject.
             if body.approver in (wc["requested_by"], wc["principal_id"]):
                 raise HTTPException(
                     403, "separation of duties: compliance approver cannot be the requester or subject"
@@ -370,7 +375,6 @@ def build_compliance_router(db: Database) -> APIRouter:
 
                     from .epochs import settle_entitlements
 
-                    # B3: Settle entitlements BEFORE reading principal/groups/barriers so concurrent revocations cannot race!
                     settle_entitlements(conn, [wc["principal_id"]])
                     person = conn.execute(
                         "select * from principal where principal_id = %s", (wc["principal_id"],)
@@ -383,7 +387,9 @@ def build_compliance_router(db: Database) -> APIRouter:
                     if space["kind"] == "division":
                         qualifies = meets_admission(groups_of(conn, wc["principal_id"]), admission)
                     else:
-                        qualifies = (not admission) or meets_admission(groups_of(conn, wc["principal_id"]), admission)
+                        qualifies = (not admission) or meets_admission(
+                            groups_of(conn, wc["principal_id"]), admission
+                        )
                     from .config_common import barrier_conflicts
 
                     if authorize_join(
@@ -445,8 +451,6 @@ def build_compliance_router(db: Database) -> APIRouter:
             expired = expire_wall_crossings(conn)
         return {"expired": expired}
 
-    # ------------------------------------------------------------ controlled releases / redaction
-
     @router.post("/v1/releases")
     def request_release(body: ReleaseIn, _=EdgeOrCoreCaller) -> dict:
         """Request compliance-approved release of a redacted/aggregated draft into a wider space.
@@ -459,8 +463,14 @@ def build_compliance_router(db: Database) -> APIRouter:
             from .viewer_access import effective_thread_visibility, room_scope, visible_message
 
             src, src_space, _mine = visible_message(conn, body.source_message_id, body.requested_by)
-            if not is_feature_enabled(conn, "redacted_releases", body.requested_by, space_id=src["space_id"]) or not is_feature_enabled(conn, "redacted_releases", body.requested_by, space_id=body.target_space_id):
-                raise HTTPException(403, "Controlled declassification releases are disabled by feature flag policy.")
+            if not is_feature_enabled(
+                conn, "redacted_releases", body.requested_by, space_id=src["space_id"]
+            ) or not is_feature_enabled(
+                conn, "redacted_releases", body.requested_by, space_id=body.target_space_id
+            ):
+                raise HTTPException(
+                    403, "Controlled declassification releases are disabled by feature flag policy."
+                )
             if src["kind"] != "agent" or src["body"].get("released"):
                 raise HTTPException(404, "unknown message")
             room_scope(conn, body.target_space_id, body.requested_by)
@@ -515,7 +525,9 @@ def build_compliance_router(db: Database) -> APIRouter:
             is_officer = can(conn, viewer, "approvals.compliance")
             if is_officer:
                 if not is_firm_feature_enabled(conn, "redacted_releases"):
-                    raise HTTPException(403, "Controlled declassification releases are disabled by feature flag policy.")
+                    raise HTTPException(
+                        403, "Controlled declassification releases are disabled by feature flag policy."
+                    )
                 rows = conn.execute(
                     """
                     select rr.*, concat_ws(E'\n\n', m.body->>'text', nullif(m.body->>'figure_notes', '')) as original_text, m.body->'sources' as original_sources,
@@ -536,7 +548,9 @@ def build_compliance_router(db: Database) -> APIRouter:
                     for r in rows
                     if viewer_on
                     or is_feature_enabled(conn, "redacted_releases", viewer, space_id=r["source_space_id"])
-                    or is_feature_enabled(conn, "redacted_releases", r["requested_by"], space_id=r["source_space_id"])
+                    or is_feature_enabled(
+                        conn, "redacted_releases", r["requested_by"], space_id=r["source_space_id"]
+                    )
                 ]
                 for r in rows:
                     if r["original_label_ids"]:
@@ -548,7 +562,9 @@ def build_compliance_router(db: Database) -> APIRouter:
                         r["label_details"] = []
             else:
                 if not is_firm_feature_enabled(conn, "redacted_releases"):
-                    raise HTTPException(403, "Controlled declassification releases are disabled by feature flag policy.")
+                    raise HTTPException(
+                        403, "Controlled declassification releases are disabled by feature flag policy."
+                    )
                 rows = conn.execute(
                     """
                     select rr.release_id, rr.source_message_id, rr.source_space_id, rr.target_space_id,
@@ -567,7 +583,8 @@ def build_compliance_router(db: Database) -> APIRouter:
                 rows = [
                     r
                     for r in rows
-                    if viewer_on or is_feature_enabled(conn, "redacted_releases", viewer, space_id=r["source_space_id"])
+                    if viewer_on
+                    or is_feature_enabled(conn, "redacted_releases", viewer, space_id=r["source_space_id"])
                 ]
         return rows
 
@@ -584,9 +601,13 @@ def build_compliance_router(db: Database) -> APIRouter:
                 raise HTTPException(404, "unknown release request")
             if body.allow and not (
                 is_feature_enabled(conn, "redacted_releases", body.approver, space_id=rr["source_space_id"])
-                or is_feature_enabled(conn, "redacted_releases", rr["requested_by"], space_id=rr["source_space_id"])
+                or is_feature_enabled(
+                    conn, "redacted_releases", rr["requested_by"], space_id=rr["source_space_id"]
+                )
             ):
-                raise HTTPException(403, "Controlled declassification releases are disabled by feature flag policy.")
+                raise HTTPException(
+                    403, "Controlled declassification releases are disabled by feature flag policy."
+                )
             if body.approver == rr["requested_by"]:
                 raise HTTPException(
                     403, "separation of duties: compliance approver cannot approve own release"
@@ -599,7 +620,6 @@ def build_compliance_router(db: Database) -> APIRouter:
                        where release_id = %s returning *""",
                     (body.approver, release_id),
                 ).fetchone()
-            # Re-verify requester still has access to source labels & target membership, and groups remain releasable.
             if never_released_groups(conn, rr["original_label_ids"]):
                 raise HTTPException(
                     403,
@@ -626,7 +646,7 @@ def build_compliance_router(db: Database) -> APIRouter:
             msg_body = {
                 "text": rr["redacted_text"],
                 "released": True,
-                "no_reshare": True,  # approved ONLY for this target room; cannot be re-shared wider without new review
+                "no_reshare": True,
                 "release_id": release_id,
                 "approved_by": body.approver,
                 "approved_by_name": approver["display_name"],
@@ -641,7 +661,9 @@ def build_compliance_router(db: Database) -> APIRouter:
                    values (%s, %s, %s, 'agent:release', 'agent', %s, '{}')""",
                 (msg_id, target["space_id"], target["current_epoch"], json.dumps(msg_body)),
             )
-            hub.publish_space_event(target["space_id"], "message", epoch=int(target["current_epoch"]), conn=conn)
+            hub.publish_space_event(
+                target["space_id"], "message", epoch=int(target["current_epoch"]), conn=conn
+            )
             updated = conn.execute(
                 """update release_request
                    set status = 'approved', approver = %s, decided_at = now(), released_message_id = %s
@@ -649,8 +671,6 @@ def build_compliance_router(db: Database) -> APIRouter:
                 (body.approver, msg_id, release_id),
             ).fetchone()
         return updated
-
-    # ------------------------------------------------------------ provenance & lineage DAG
 
     @router.get("/v1/lineage")
     def lineage(
@@ -697,7 +717,8 @@ def build_compliance_router(db: Database) -> APIRouter:
                 target_thread_root_id = msg.get("thread_root_id")
                 if msg["task_id"]:
                     t = conn.execute(
-                        "select root_task_id, space_id, thread_root_id from task where task_id = %s", (msg["task_id"],)
+                        "select root_task_id, space_id, thread_root_id from task where task_id = %s",
+                        (msg["task_id"],),
                     ).fetchone()
                     if t and t["space_id"] == space_id:
                         root_task_id = t["root_task_id"]
@@ -763,11 +784,14 @@ def build_compliance_router(db: Database) -> APIRouter:
                 if allow_comp_lineage:
                     return rows
                 here = [r for r in rows if r["space_id"] == space_id and r["epoch"] >= min_ep]
-                hidden = hidden_thread_roots(conn, space, min_ep, mine, {r.get("thread_root_id") for r in here})
+                hidden = hidden_thread_roots(
+                    conn, space, min_ep, mine, {r.get("thread_root_id") for r in here}
+                )
                 return [
                     r
                     for r in here
-                    if r.get("thread_root_id") not in hidden and label_set_readable(r.get("label_ids") or [], mine)
+                    if r.get("thread_root_id") not in hidden
+                    and label_set_readable(r.get("label_ids") or [], mine)
                 ]
 
             if not allow_comp_lineage:
@@ -778,7 +802,6 @@ def build_compliance_router(db: Database) -> APIRouter:
                 if not thread_root_visible(conn, space, min_ep, mine, target_thread_root_id):
                     raise HTTPException(404, "not found")
             else:
-                # Only authorized Compliance oversight may traverse cross-space task/release provenance.
                 if msg and not root_task_id:
                     if msg["task_id"]:
                         t = conn.execute(
@@ -786,7 +809,9 @@ def build_compliance_router(db: Database) -> APIRouter:
                         ).fetchone()
                         root_task_id = t["root_task_id"] if t else None
                     if not root_task_id:
-                        orig_id = msg["body"].get("source_message_id") or msg["body"].get("shared_from_message_id")
+                        orig_id = msg["body"].get("source_message_id") or msg["body"].get(
+                            "shared_from_message_id"
+                        )
                         if orig_id:
                             orig = conn.execute(
                                 "select task_id from message where message_id = %s", (orig_id,)
@@ -801,7 +826,6 @@ def build_compliance_router(db: Database) -> APIRouter:
                         "select root_task_id from task where task_id = %s", (art["task_id"],)
                     ).fetchone()
                     root_task_id = t["root_task_id"] if t else None
-                # Audit every Compliance lineage inspection in the WORM audit_event stream.
                 conn.execute(
                     "insert into audit_event (stream, record_id, op, record) values ('lineage_access', %s, 'read', %s)",
                     (
@@ -844,7 +868,8 @@ def build_compliance_router(db: Database) -> APIRouter:
             label_map: dict[int, dict] = {}
             if comp_view and target_labels:
                 for lr in conn.execute(
-                    "select label_id, all_of, any_of, none_of from label where label_id = any(%s)", (target_labels,)
+                    "select label_id, all_of, any_of, none_of from label where label_id = any(%s)",
+                    (target_labels,),
                 ).fetchall():
                     label_map[lr["label_id"]] = {
                         "all_of": lr["all_of"],
@@ -858,7 +883,6 @@ def build_compliance_router(db: Database) -> APIRouter:
                 ).fetchall()
                 tasks = visible_here(tasks)
                 tids = [t["task_id"] for t in tasks]
-                # A lead words a title from what it has read, so it is for those who may read all of that.
                 context_labels = [
                     r["label_id"]
                     for r in conn.execute(
@@ -900,7 +924,8 @@ def build_compliance_router(db: Database) -> APIRouter:
                     all_lids = sorted({r["label_id"] for r in reads})
                     if all_lids:
                         for lr in conn.execute(
-                            "select label_id, all_of, any_of, none_of from label where label_id = any(%s)", (all_lids,)
+                            "select label_id, all_of, any_of, none_of from label where label_id = any(%s)",
+                            (all_lids,),
                         ).fetchall():
                             label_map[lr["label_id"]] = {
                                 "all_of": lr["all_of"],
@@ -934,7 +959,6 @@ def build_compliance_router(db: Database) -> APIRouter:
                     )
                     edges.append({"from": f"task:{a['task_id']}", "to": aid, "relation": "exported"})
 
-                # The Python sessions these tasks worked in and the sandboxes that ran them: ids only.
                 linked: set[tuple[str, str, str]] = set()
 
                 def link(source: str, target: str, relation: str) -> None:
@@ -945,7 +969,14 @@ def build_compliance_router(db: Database) -> APIRouter:
                 def add_session(session_id: str, session_kind: str | None, **meta: Any) -> str:
                     nid = f"session:{session_id}"
                     title = f"Python session ({session_kind})" if session_kind else "Python session"
-                    add_node(nid, "sandbox_session", title, session_id=session_id, session_kind=session_kind, **meta)
+                    add_node(
+                        nid,
+                        "sandbox_session",
+                        title,
+                        session_id=session_id,
+                        session_kind=session_kind,
+                        **meta,
+                    )
                     return nid
 
                 sandbox_events = conn.execute(
@@ -954,10 +985,12 @@ def build_compliance_router(db: Database) -> APIRouter:
                        order by occurred_at, source_event_id nulls last, created_at, event_id""",
                     (tids,),
                 ).fetchall()
-                # The first event of each says since when it was there.
                 for ev in sandbox_events:
                     add_session(
-                        ev["session_id"], ev["session_kind"], occurred_at=ev["occurred_at"], created_at=ev["created_at"]
+                        ev["session_id"],
+                        ev["session_kind"],
+                        occurred_at=ev["occurred_at"],
+                        created_at=ev["created_at"],
                     )
                 for ev in sandbox_events:
                     task_node, session_node = f"task:{ev['task_id']}", f"session:{ev['session_id']}"
@@ -965,9 +998,13 @@ def build_compliance_router(db: Database) -> APIRouter:
                     if ev["sandbox_id"]:
                         sandbox_node = f"sandbox:{ev['sandbox_id']}"
                         add_node(
-                            sandbox_node, "sandbox", "Sandbox", sandbox_id=ev["sandbox_id"], occurred_at=ev["occurred_at"],
+                            sandbox_node,
+                            "sandbox",
+                            "Sandbox",
+                            sandbox_id=ev["sandbox_id"],
+                            occurred_at=ev["occurred_at"],
                             created_at=ev["created_at"],
-                        )  # fmt: skip
+                        )
                         link(task_node, sandbox_node, "ran_in")
                     if ev["parent_session_id"]:
                         link(add_session(ev["parent_session_id"], None), session_node, "seeded")
@@ -1084,8 +1121,6 @@ def build_compliance_router(db: Database) -> APIRouter:
             "labels": list(label_map.values()) if comp_view else None,
         }
 
-    # ------------------------------------------------- multi-compartment ethical walls
-
     @router.get("/v1/barriers/conflicts")
     def list_barrier_conflicts(viewer: str | None = None, _=EdgeOrCoreCaller) -> list[dict]:
         with db.tx() as conn:
@@ -1122,7 +1157,6 @@ def build_compliance_router(db: Database) -> APIRouter:
                 (a, b, body.description.strip(), body.actor),
             ).fetchone()
             changed = _separate(conn, a, b)
-            # M4: Report any principals who currently hold both conflicting barriers so compliance can remediate them.
             holders = [
                 r["principal_id"]
                 for r in conn.execute(

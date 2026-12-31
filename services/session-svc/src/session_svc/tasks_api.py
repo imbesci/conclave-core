@@ -65,7 +65,6 @@ _AGENTS_WORKER_OR_CORE = require_caller_roles("agents:conclave-agents-worker", "
 _AGENTS = require_caller_roles("agents:conclave-agents-worker", "agents:conclave-agents-api")
 _AUTO_TITLE_THINK_CLOSED_RE = re.compile(r"<think>[\s\S]*?</think>", re.IGNORECASE)
 _AUTO_TITLE_THINK_UNCLOSED_RE = re.compile(r"<think>[\s\S]*$", re.IGNORECASE)
-# Strip control, bidi, zero-width (preserving ZWNJ \u200c and ZWJ \u200d), invisible filler, and tag chars.
 _AUTO_TITLE_CTRL_RE = re.compile(
     r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\u0085\u061c\u115f\u1160\u200b\u200e\u200f\u2028-\u202e\u2060-\u2069\u2800\u3164\ufeff\uffa0\U000e0000-\U000e007f]"
 )
@@ -79,7 +78,9 @@ _AUTO_TITLE_REFUSAL_RE = re.compile(
     r"^(?:i\s+(?:can(?:not|'t)|am\s+unable|apologize|sorry)|sorry,?\s+i\b|as\s+an\s+ai\b)",
     re.IGNORECASE,
 )
-_AUTO_TITLE_GENERIC = frozenset({"new session", "new chat", "untitled", "untitled session", "session", "chat"})
+_AUTO_TITLE_GENERIC = frozenset(
+    {"new session", "new chat", "untitled", "untitled session", "session", "chat"}
+)
 _AUTO_TITLE_TRAIL_PERIOD_RE = re.compile(r"(?<![A-Za-z]\.[A-Za-z])\.+$")
 _AUTO_TITLE_ALNUM_RE = re.compile(r"[^\W_]", re.UNICODE)
 
@@ -97,13 +98,9 @@ def _strip_auto_title_trailing(text: str) -> str:
 def _sanitize_auto_title(raw: str) -> str:
     if "\x00" in raw:
         raise HTTPException(400, "title can't contain NUL characters")
-    without_think = _AUTO_TITLE_THINK_UNCLOSED_RE.sub(
-        " ", _AUTO_TITLE_THINK_CLOSED_RE.sub(" ", raw)
-    )
+    without_think = _AUTO_TITLE_THINK_UNCLOSED_RE.sub(" ", _AUTO_TITLE_THINK_CLOSED_RE.sub(" ", raw))
     cleaned_lines = [
-        ln
-        for ln in (_AUTO_TITLE_CTRL_RE.sub(" ", line).strip() for line in without_think.splitlines())
-        if ln
+        ln for ln in (_AUTO_TITLE_CTRL_RE.sub(" ", line).strip() for line in without_think.splitlines()) if ln
     ]
     if not cleaned_lines:
         raise HTTPException(400, "title cannot be empty")
@@ -149,14 +146,22 @@ class TaskIn(BaseModel):
     requested_by: str | None = None
     agent_role: str
     parent_task_id: str | None = None
-    title: str | None = Field(default=None, max_length=120, description="What a lead calls the work it hands over")
-    prompt: str | None = Field(default=None, max_length=120_000, description="Optional prompt text to screen & taint before launch")
+    title: str | None = Field(
+        default=None, max_length=120, description="What a lead calls the work it hands over"
+    )
+    prompt: str | None = Field(
+        default=None, max_length=120_000, description="Optional prompt text to screen & taint before launch"
+    )
     thread_root_id: str | None = None
     allowed_tools: list[str] | None = None
     source_artifact_ids: list[str] = Field(default_factory=list, max_length=MAX_ATTACHED_ARTIFACTS)
     source_taint_label_ids: list[int] = Field(default_factory=list, max_length=200)
-    check_answer: bool = Field(default=False, description="Check the answer's figures against its sources when it lands")
-    can_ask: bool = Field(default=False, description="Somebody is in the conversation, in an app that can show a question")
+    check_answer: bool = Field(
+        default=False, description="Check the answer's figures against its sources when it lands"
+    )
+    can_ask: bool = Field(
+        default=False, description="Somebody is in the conversation, in an app that can show a question"
+    )
 
 
 class SteerScreenIn(BaseModel):
@@ -166,13 +171,44 @@ class SteerScreenIn(BaseModel):
     steer_id: str | None = Field(default=None, max_length=80)
 
 
-_INTERNAL_READ_SERVERS = frozenset({
-    "store1", "docs", "crm", "actions", "sandbox", "conclave", "monitors", "event_bus",
-    "room_files", "memory", "history", "artifacts", "diagrams", "scenarios", "grids", "skills",
-    "workflow_state", "digest", "events", "prompt", "steer",
-    "question_sets", "calculators", "workflows", "playbooks", "diffs", "comments", "reviews",
-    "verification", "signoff", "file_sources", "notifications", "admin", "compliance",
-})
+_INTERNAL_READ_SERVERS = frozenset(
+    {
+        "store1",
+        "docs",
+        "crm",
+        "actions",
+        "sandbox",
+        "conclave",
+        "monitors",
+        "event_bus",
+        "room_files",
+        "memory",
+        "history",
+        "artifacts",
+        "diagrams",
+        "scenarios",
+        "grids",
+        "skills",
+        "workflow_state",
+        "digest",
+        "events",
+        "prompt",
+        "steer",
+        "question_sets",
+        "calculators",
+        "workflows",
+        "playbooks",
+        "diffs",
+        "comments",
+        "reviews",
+        "verification",
+        "signoff",
+        "file_sources",
+        "notifications",
+        "admin",
+        "compliance",
+    }
+)
 
 
 def _create_task_in_tx(
@@ -202,11 +238,9 @@ def _create_task_in_tx(
     ).fetchone()
     if not definition:
         raise HTTPException(400, f"no agent definition for role {agent_role}")
-    # "*" means whatever the parent has. Without a parent there is nothing to narrow it to.
     if not parent_task_id and (agent_role == "subagent" or "*" in definition["tools"]):
         raise HTTPException(400, "subagent tasks require a parent_task_id")
     if parent_task_id:
-        # Held until the child is in, so a parent that ends meanwhile either refuses it or closes it with the rest.
         parent = conn.execute("select * from task where task_id = %s for share", (parent_task_id,)).fetchone()
         if not parent:
             raise HTTPException(404, "unknown task")
@@ -216,13 +250,14 @@ def _create_task_in_tx(
             raise HTTPException(409, "parent task is not running")
         from .features import is_feature_enabled
 
-        if not is_feature_enabled(conn, "parallel_subagents", parent["requested_by"], space_id=parent["space_id"]):
+        if not is_feature_enabled(
+            conn, "parallel_subagents", parent["requested_by"], space_id=parent["space_id"]
+        ):
             raise HTTPException(403, "parallel subagents are disabled by feature flag policy")
         space_id, epoch, requested_by = parent["space_id"], parent["epoch"], parent["requested_by"]
         scope = intersect_scope(definition["tools"], parent["scope"])
-        if allowed_tools is not None:  # an empty list means no tools, not no limit
+        if allowed_tools is not None:
             scope = intersect_scope(allowed_tools, scope)
-        # `sandbox.*` can't be written without these two, so the broker and the tool policy refuse them to children too.
         scope = [t for t in scope if t not in CHILD_DENIED_TOOLS]
         root = parent["root_task_id"]
         thread_root_id = parent.get("thread_root_id")
@@ -235,7 +270,12 @@ def _create_task_in_tx(
             raise HTTPException(403, "account is inactive")
         space = _space(conn, space_id, for_update=True)
         if space.get("archived_at") is not None:
-            raise HTTPException(409, "this room is closed" if space.get("closed_by") else "this session is archived; unarchive it to start new tasks")
+            raise HTTPException(
+                409,
+                "this room is closed"
+                if space.get("closed_by")
+                else "this session is archived; unarchive it to start new tasks",
+            )
         if requester.get("is_service"):
             if not allow_service_requester:
                 raise HTTPException(403, "service principals may only be triggered via scheduled playbooks")
@@ -253,7 +293,6 @@ def _create_task_in_tx(
                 raise HTTPException(403, "service principal does not match target division space")
         elif requested_by not in members(conn, space_id):
             raise HTTPException(403, "requester is not in this space")
-        # Enforce per-room concurrency ceiling (min of platform and division limits).
         pc = latest_platform_config(conn)
         cap = int(pc["max_concurrent_tasks_per_room"])
         if space.get("division_id"):
@@ -268,7 +307,6 @@ def _create_task_in_tx(
                where space_id = %s and parent_task_id is null and status = 'running' and purpose = 'chat'""",
             (space_id,),
         ).fetchone()["n"]
-        # Background runs have their own limits (see launches) and never use up a room's chat slots.
         if purpose == "chat" and active_count >= cap:
             raise HTTPException(429, f"room concurrency limit ({cap} running tasks) reached")
         if thread_root_id:
@@ -276,11 +314,11 @@ def _create_task_in_tx(
         require_budget(conn, space.get("division_id"))
         epoch = space["current_epoch"]
         scope_set = set(definition["tools"])
-        # Dynamically include enabled custom MCP connectors permitted for this space/division on lead runs
-        # so admins can register new remote MCP servers without code edits or restarts.
         from .features import is_feature_enabled
 
-        if agent_role == "lead" and is_feature_enabled(conn, "custom_connectors", requested_by, space_id=space_id):
+        if agent_role == "lead" and is_feature_enabled(
+            conn, "custom_connectors", requested_by, space_id=space_id
+        ):
             disabled_servers = set(pc.get("disabled_servers") or [])
             div_id = space.get("division_id")
             div_ceiling: list[str] = []
@@ -302,8 +340,11 @@ def _create_task_in_tx(
                     p == f"{sid}.*" or p == "*" or p.startswith(f"{sid}.") for p in div_ceiling
                 ):
                     continue
-                # P2-C4 / P2-N11: Unclassified non-OAuth custom connectors (including broker_jwt) fail closed!
-                if cc.get("auth_type") != "user_oauth" and not cc.get("label_groups") and not cc.get("is_public_data"):
+                if (
+                    cc.get("auth_type") != "user_oauth"
+                    and not cc.get("label_groups")
+                    and not cc.get("is_public_data")
+                ):
                     continue
                 if cc.get("label_groups"):
                     conn_lid = intern_label(conn, Label.of(all_of=sorted(cc["label_groups"])))
@@ -326,8 +367,6 @@ def _create_task_in_tx(
                         ):
                             continue
                 scope_set.add(f"{sid}.*")
-        # RBAC dynamic scoping: expand/filter admin.* and compliance.* strictly to tools this human
-        # holds permissions for, and ONLY inside their private personal session.
         from .permissions import permission_scopes
         from .tool_approvals import TOOL_REQUIRED_PERMISSIONS
 
@@ -356,8 +395,6 @@ def _create_task_in_tx(
                     scope.append(wf_tool)
             scope.sort()
         root = None
-    # P1-C3 / P2-H1: Screen prompt & title BEFORE creating the task (zero leak window before launch!)
-    # and collect prompt + room admission labels to seed into read_log right after insert.
     prompt_taint_labels: list[int] = []
     if not parent_task_id:
         from .content_guard import classify_and_check_room_content, space_admission_labels
@@ -407,20 +444,23 @@ def _create_task_in_tx(
         ),
     )
     if prompt_taint_labels and not parent_task_id:
-        log_reads(conn, {"task_id": task_id, "root_task_id": task_id}, "prompt", [("prompt", prompt_taint_labels, {})])
-    # C1 & C2: Atomically validate and record read_log taint for any attached/referenced source artifacts
-    # (and their visible open comments) INSIDE the task-creation transaction so there is zero race window
-    # and zero label laundering!
+        log_reads(
+            conn,
+            {"task_id": task_id, "root_task_id": task_id},
+            "prompt",
+            [("prompt", prompt_taint_labels, {})],
+        )
     extra_taint_lids = sorted({int(x) for x in (source_taint_label_ids or [])})
     valid_source_aids = [aid for aid in (source_artifact_ids or [])[:MAX_ATTACHED_ARTIFACTS] if aid]
     if extra_taint_lids and parent_task_id:
         raise HTTPException(422, "source_taint_label_ids is only valid on root tasks")
     if extra_taint_lids and not valid_source_aids:
-        # What it starts with doesn't come from a file, such as a skill that an agent wrote.
         start = epoch_info(conn, space_id, int(epoch))
         if not start or not label_set_readable(extra_taint_lids, set(start["permitted_label_ids"])):
             raise HTTPException(403, "what this starts from includes information that this room may not see")
-        log_reads(conn, {"task_id": task_id, "root_task_id": task_id}, "history", [("start", extra_taint_lids, {})])
+        log_reads(
+            conn, {"task_id": task_id, "root_task_id": task_id}, "history", [("start", extra_taint_lids, {})]
+        )
     if valid_source_aids and not parent_task_id:
         from .uploads import _room_file_min_epoch
 
@@ -430,8 +470,6 @@ def _create_task_in_tx(
             raise HTTPException(409, "space epoch unavailable")
         permitted = set(ep_row["permitted_label_ids"])
         min_ep = _room_file_min_epoch(conn, sp_row)
-        # C4: If preflight (revise-check) injected dirty live diagram state into the prompt, stamp its
-        # taint_label_ids verbatim even if the canvas was saved/discarded between revise-check and create_task.
         if extra_taint_lids and not label_set_readable(extra_taint_lids, permitted):
             raise HTTPException(403, "preflight source labels exceed current room epoch")
         seen_aids: set[str] = set()
@@ -457,8 +495,6 @@ def _create_task_in_tx(
             if not stamped_extra and extra_taint_lids:
                 taint_lids |= set(extra_taint_lids)
                 stamped_extra = True
-            # If this is a collaborative diagram with readable unsaved live edits (injected on Turn 1 of revision),
-            # stamp live_state.vis_labels atomically on task creation so zero label-laundering window exists.
             if art.get("kind") == "diagram" and art.get("series_id"):
                 lr = conn.execute(
                     """
@@ -477,8 +513,6 @@ def _create_task_in_tx(
                     and (sp_row["kind"] != "private" or min_ep <= int(lr["vis_epoch"]) <= int(epoch))
                 ):
                     taint_lids |= set(lr["vis_labels"] or [])
-            # L20: Stamp ALL visible comments in the series (open or recently resolved) so a race between
-            # revise-check and task creation can never leave a comment's labels unstamped!
             cmt_rows = conn.execute(
                 """
                 select c.label_ids, pa.label_ids as parent_label_ids
@@ -560,9 +594,13 @@ def _post_task_message_in_tx(
         include_space_admission=include_priv_adm,
     )
     if seed_read_log:
-        t_row = conn.execute("select task_id, root_task_id from task where task_id = %s", (task_id,)).fetchone()
+        t_row = conn.execute(
+            "select task_id, root_task_id from task where task_id = %s", (task_id,)
+        ).fetchone()
         if t_row:
-            taint = set(classified) | (set(space_admission_labels(conn, sp_row)) if include_priv_adm else set())
+            taint = set(classified) | (
+                set(space_admission_labels(conn, sp_row)) if include_priv_adm else set()
+            )
             if taint:
                 already = {
                     int(r["label_id"])
@@ -580,22 +618,33 @@ def _post_task_message_in_tx(
            values (%s, %s, %s, %s, 'task', %s, %s, %s)""",
         (message_id, space_id, epoch, author, json.dumps(body), task_id, classified),
     )
-    hub.publish_space_event(space_id, "message", epoch=epoch, task_id=task_id, vis_labels=classified or None, conn=conn)
+    hub.publish_space_event(
+        space_id, "message", epoch=epoch, task_id=task_id, vis_labels=classified or None, conn=conn
+    )
     return message_id
 
 
 def start_chat_run(
-    conn, space_id: str, person: str, prompt: str, about: dict[str, Any], *, label_ids: list[int] | None = None
+    conn,
+    space_id: str,
+    person: str,
+    prompt: str,
+    about: dict[str, Any],
+    *,
+    label_ids: list[int] | None = None,
 ) -> dict:
     """Start the lead on ``prompt`` as if ``person`` had asked it in the room, for a request that didn't come from the web app."""
     task = _create_task_in_tx(conn, agent_role="lead", space_id=space_id, requested_by=person, prompt=prompt)
     message_id = _post_task_message_in_tx(
-        conn, space_id=space_id, epoch=task["epoch"], author=person, task_id=task["task_id"], label_ids=label_ids,
+        conn,
+        space_id=space_id,
+        epoch=task["epoch"],
+        author=person,
+        task_id=task["task_id"],
+        label_ids=label_ids,
         body={"prompt": prompt, "role": "lead", **about},
         seed_read_log=not bool(about.get("by_agent")),
-    )  # fmt: skip
-    # The agents service picks this up with the features' queued runs. The task exists already, so the row starts out
-    # claimed long ago: the next claim hands it over at once, and a failed start is reported instead of tried again.
+    )
     conn.execute(
         """insert into agent_launch (launch_id, space_id, requested_by, role, prompt, purpose, purpose_ref, spec, group_key,
                                      status, task_id, attempts, claimed_at)
@@ -650,9 +699,10 @@ def _cap_evidence(ev: dict[str, Any]) -> str:
     if len(raw2) <= 16_000:
         return raw2
     least = {"kind": ev.get("kind"), "title": str(ev.get("title", ""))[:200]}
-    # A long answer still says what was asked, so it can be asked again.
     with_query = json.dumps({**least, "query": ev.get("query")}, default=str)
-    return with_query if isinstance(ev.get("query"), dict) and len(with_query) <= 16_000 else json.dumps(least)
+    return (
+        with_query if isinstance(ev.get("query"), dict) and len(with_query) <= 16_000 else json.dumps(least)
+    )
 
 
 class DeliverIn(BaseModel):
@@ -668,8 +718,6 @@ def end_run(conn, task_id: str, status: str, usage: dict[str, Any] | None = None
     Only the end of the whole run tells the open pages and closes its playbook or workflow run. A subagent that ends
     leaves its lead at work, whose live answer must go on.
     """
-    # Locked before looking for its subagents: one that is just being started holds this row until it is in, so it is
-    # either found below or refused because its parent is over. Also before playbook_run, in the same order as deliver().
     conn.execute("select 1 from task where task_id = %s for update", (task_id,))
     tree_rows = conn.execute(
         """
@@ -693,7 +741,6 @@ def end_run(conn, task_id: str, status: str, usage: dict[str, Any] | None = None
                 (json.dumps(usage, default=str), task_id),
             )
         is_root = any(r["task_id"] == task_id and r["root_task_id"] == task_id for r in tree_rows)
-        # An approval of the root's own outlives a run that ends well; nobody is left to use a subagent's.
         withdrawn = [t for t in tree_ids if not is_root or t != task_id or status in ("cancelled", "failed")]
         if withdrawn:
             conn.execute(
@@ -710,9 +757,10 @@ def end_run(conn, task_id: str, status: str, usage: dict[str, Any] | None = None
             else (int(ended["epoch"]), [], ended.get("thread_root_id"))
         )
         if not is_root:
-            # Only for those who may see its steps too.
             vis_labels = sorted({*eff_labels, *_context_label_set(conn, ended)})
-            ended_at = conn.execute("select ended_at from task where task_id = %s", (task_id,)).fetchone()["ended_at"]
+            ended_at = conn.execute("select ended_at from task where task_id = %s", (task_id,)).fetchone()[
+                "ended_at"
+            ]
             hub.update_subagent_status(
                 ended["space_id"],
                 ended["root_task_id"],
@@ -750,7 +798,6 @@ def end_run(conn, task_id: str, status: str, usage: dict[str, Any] | None = None
             finalize_playbook_run(conn, task_id, status=status)
             finalize_workflow_run(conn, task_id, status=status)
             if sp_row and sp_row["kind"] == "personal":
-                # SKIP LOCKED avoids lock-order inversion with archive (which locks space then task and resets pending itself).
                 unlocked = conn.execute(
                     """select 1 from space
                        where space_id = %s and not title_customized and title_source = 'pending'
@@ -764,12 +811,10 @@ def end_run(conn, task_id: str, status: str, usage: dict[str, Any] | None = None
                     )
 
 
-# A run is left "running" for good when its worker or workflow is lost. The margin covers waiting for a sandbox or a retry.
 LOST_MARGIN_SECONDS = 3600
 LOST_CHAT_SECONDS = 24 * 3600
 
 
-# How old a run is before the agents service may look for its workflow: starting one takes a moment.
 UNSTARTED_SECONDS = 600
 
 
@@ -812,7 +857,6 @@ def end_lost_runs(conn) -> int:
     ).fetchall()
     for r in lost:
         _end_lost(conn, r["task_id"])
-    # From the few that are still running or pending, each with an index of its own, to the runs they belong to.
     left_running = conn.execute(
         """select distinct c.root_task_id from task c join task r on r.task_id = c.root_task_id
            where c.parent_task_id is not null and c.status = 'running' and r.status <> 'running'
@@ -891,7 +935,6 @@ def build_tasks_router(db: Database) -> APIRouter:
             )
             taint = sorted(set(labels) | set(space_admission_labels(conn, space)))
             is_untrusted = body.author != task["requested_by"]
-            # L3: Deduplicate retries on steer_id so duplicate steer rows are never created.
             existing_steer = (
                 conn.execute(
                     """select message_id from message
@@ -949,14 +992,12 @@ def build_tasks_router(db: Database) -> APIRouter:
                 )
             return {"allowed": True, "label_ids": taint, "message_id": msg_id, "untrusted": is_untrusted}
 
-
     @router.get("/v1/tasks/{task_id}", response_model=TaskRecord)
     def get_task(task_id: str, viewer: str | None = None, caller: ServiceIdentity = ServiceCaller) -> Any:
         if viewer:
             require_app_caller(caller)
         with db.tx() as conn:
             t = _task(conn, task_id)
-            # Real-time wall-crossing expiry check for ANY member of this space (not only task requester — M9).
             if t["status"] == "running":
                 expired = expire_wall_crossings(conn, space_id=t["space_id"])
                 if expired:
@@ -994,7 +1035,6 @@ def build_tasks_router(db: Database) -> APIRouter:
                 **t,
                 "can_ask": questions_allowed(conn, t),
                 "disabled_feature_tools": disabled_tools_for_task(conn, t, space),
-                # A scheduled playbook runs in the name of the room and otherwise looks like a run from the conversation.
                 "unattended": bool(_principal(conn, t["requested_by"]).get("is_service")),
                 "token_budget": token_budget,
                 **wf_extra,
@@ -1021,7 +1061,7 @@ def build_tasks_router(db: Database) -> APIRouter:
             ]
             label_ids = _context_label_set(conn, task)
             can_read_context = label_set_readable(label_ids, mine)
-            if not can_read_context:  # a lead words the titles from what it has read
+            if not can_read_context:
                 for t in (task, *children):
                     t["title"] = None
             from .viewer_access import compliance_may_see_space_item, viewer_may_read_approval
@@ -1030,11 +1070,11 @@ def build_tasks_router(db: Database) -> APIRouter:
                 "select approval_id, task_id, approver, tool, summary, status, policy_id, stages, current_stage, expires_at, decision_reason, created_at, decided_at from approval where task_id = any(%s) order by created_at",
                 ([c["task_id"] for c in children],),
             ).fetchall()
-            # C1 + single Compliance rule: strip full draft `body` unless viewer is authorized via
-            # viewer_may_read_approval; only show context-restricted approvals when Compliance oversight applies.
             approvals = []
             for ap in all_task_approvals:
-                if not can_read_context and not compliance_may_see_space_item(conn, space, viewer, approval=ap):
+                if not can_read_context and not compliance_may_see_space_item(
+                    conn, space, viewer, approval=ap
+                ):
                     continue
                 summary = dict(ap["summary"]) if isinstance(ap["summary"], dict) else {}
                 if not viewer_may_read_approval(conn, ap, viewer):
@@ -1048,9 +1088,8 @@ def build_tasks_router(db: Database) -> APIRouter:
                 (task["root_task_id"],),
             ).fetchone()
             if prompt_msg and not label_set_readable(prompt_msg["label_ids"], mine):
-                prompt_msg = None  # the message itself is hidden from them in the conversation too
+                prompt_msg = None
             ep = epoch_info(conn, task["space_id"], task["epoch"])
-            # Only expose sources if the viewer can read the task's entire label set.
             sources = _task_sources(conn, task["root_task_id"]) if can_read_context else []
             token_mints = conn.execute(
                 """select jti, task_id, audience, tool, decision, reason, created_at
@@ -1085,7 +1124,6 @@ def build_tasks_router(db: Database) -> APIRouter:
             "usage": task.get("usage") or {},
         }
 
-
     @router.get("/v1/spaces/{space_id}/tasks")
     def list_space_tasks(space_id: str, viewer: str, limit: int = 25, _=EdgeOrCoreCaller) -> list[dict]:
         with db.tx() as conn:
@@ -1107,14 +1145,18 @@ def build_tasks_router(db: Database) -> APIRouter:
                 """,
                 (sorted(mine), space_id, min_epoch, cap * 3),
             ).fetchall()
-            hidden = hidden_thread_roots(conn, space, min_epoch, mine, (r.get("thread_root_id") for r in rows))
+            hidden = hidden_thread_roots(
+                conn, space, min_epoch, mine, (r.get("thread_root_id") for r in rows)
+            )
             return [r for r in rows if not r.get("thread_root_id") or r["thread_root_id"] not in hidden][:cap]
 
     @router.post("/v1/tasks/{task_id}/status")
     def set_status(task_id: str, body: StatusIn, _=AppCaller) -> dict:
         with db.tx() as conn:
             if body.status == "done":
-                t = conn.execute("select purpose, parent_task_id from task where task_id = %s", (task_id,)).fetchone()
+                t = conn.execute(
+                    "select purpose, parent_task_id from task where task_id = %s", (task_id,)
+                ).fetchone()
                 if t and t["purpose"] not in ("chat", "workflow") and t["parent_task_id"] is None:
                     raise HTTPException(409, "a background run ends with a result")
             end_run(conn, task_id, body.status, body.usage)
@@ -1166,7 +1208,6 @@ def build_tasks_router(db: Database) -> APIRouter:
             task = _task(conn, task_id)
             if task["parent_task_id"] is None:
                 raise HTTPException(400, "only a subagent can be put back to work")
-            # Held until this is in, so a run that ends meanwhile either refuses it or closes it with the rest.
             parent = conn.execute(
                 "select status from task where task_id = %s for share", (task["parent_task_id"],)
             ).fetchone()
@@ -1192,9 +1233,12 @@ def build_tasks_router(db: Database) -> APIRouter:
             space = _space(conn, task["space_id"], for_update=True)
             if space["kind"] != "personal" or space["space_id"] == f"personal_{space['created_by']}":
                 raise HTTPException(400, "auto-title only applies to personal sessions")
-            if task["status"] == "cancelled" and not conn.execute(
-                "select 1 from message where task_id = %s limit 1", (task_id,)
-            ).fetchone():
+            if (
+                task["status"] == "cancelled"
+                and not conn.execute(
+                    "select 1 from message where task_id = %s limit 1", (task_id,)
+                ).fetchone()
+            ):
                 return {"updated": False, "space_id": space["space_id"], "name": space["name"]}
             row = conn.execute(
                 """update space
@@ -1224,21 +1268,30 @@ def build_tasks_router(db: Database) -> APIRouter:
             ).fetchone()
             is_custom_server = body.server not in _INTERNAL_READ_SERVERS
             if is_custom_server:
-                # P2-M12 & P2-C4: Fail closed if connector was deleted/disabled mid-run OR lacks explicit classification!
                 if not cc or not cc.get("enabled"):
                     raise HTTPException(403, "connector is no longer available")
-                if cc.get("auth_type") != "user_oauth" and not cc.get("label_groups") and not cc.get("is_public_data"):
+                if (
+                    cc.get("auth_type") != "user_oauth"
+                    and not cc.get("label_groups")
+                    and not cc.get("is_public_data")
+                ):
                     raise HTTPException(403, "connector data classification is required")
             connector_lids: list[int] = []
             if cc and cc.get("label_groups"):
                 connector_lids.append(int(intern_label(conn, Label.of(all_of=sorted(cc["label_groups"])))))
             if cc and cc.get("auth_type") == "user_oauth":
-                sp_row = conn.execute("select kind from space where space_id = %s", (task["space_id"],)).fetchone()
+                sp_row = conn.execute(
+                    "select kind from space where space_id = %s", (task["space_id"],)
+                ).fetchone()
                 if sp_row and sp_row["kind"] == "division":
                     raise HTTPException(403, "per-user OAuth connectors cannot be used in division spaces")
                 if sp_row and sp_row["kind"] in ("personal", "private"):
                     ep = epoch_info(conn, task["space_id"], int(task["epoch"]))
-                    parts = sorted(set(ep["participants"])) if (ep and ep.get("participants")) else [task["requested_by"]]
+                    parts = (
+                        sorted(set(ep["participants"]))
+                        if (ep and ep.get("participants"))
+                        else [task["requested_by"]]
+                    )
                     user_groups = [f"user:{p}" for p in parts if not str(p).startswith("svc:")]
                     if user_groups:
                         connector_lids.append(int(intern_label(conn, Label.of(any_of=user_groups))))
@@ -1296,10 +1349,12 @@ def build_tasks_router(db: Database) -> APIRouter:
         blocked_exc: HTTPException | None = None
         result: dict | None = None
         final_task_status = "failed" if payload.failed else "done"
-        checked = Checked() if payload.failed else check_for_delivery(db, task_id, str(payload.body.get("text") or ""))
+        checked = (
+            Checked()
+            if payload.failed
+            else check_for_delivery(db, task_id, str(payload.body.get("text") or ""))
+        )
         with db.tx() as conn:
-            # The space, then the task, then playbook_run: the order of every path that takes access away, so an answer
-            # that lands meanwhile waits instead of deadlocking with it.
             at = conn.execute("select space_id from task where task_id = %s", (task_id,)).fetchone()
             if not at:
                 raise HTTPException(404, "unknown task")
@@ -1326,8 +1381,9 @@ def build_tasks_router(db: Database) -> APIRouter:
                 }
             root = _task(conn, task["root_task_id"])
             if root["purpose"] not in ("chat", "workflow"):
-                # The feature that asked is waiting for it at /result; nobody in the room asked for a message.
-                raise HTTPException(409, {"error": "task_not_deliverable", "reason": "a background run ends with a result"})
+                raise HTTPException(
+                    409, {"error": "task_not_deliverable", "reason": "a background run ends with a result"}
+                )
             wf = workflow_for_task(conn, root) if root["purpose"] == "workflow" else None
             info = epoch_info(conn, space["space_id"], task["epoch"])
             if task["status"] != "running" or (info and info["end_reason"] == "revocation"):
@@ -1335,8 +1391,6 @@ def build_tasks_router(db: Database) -> APIRouter:
                     409, {"error": "task_not_deliverable", "reason": "task was cancelled or revoked"}
                 )
             label_ids = _context_label_set(conn, task)
-            # P1-C3: Union prompt message labels, deal-room admission labels, and any DLP-matched labels on the answer
-            # itself into read_log and label_ids BEFORE delivery flow checks!
             from .content_guard import (
                 classify_and_check_room_content,
                 extract_text_values,
@@ -1371,8 +1425,6 @@ def build_tasks_router(db: Database) -> APIRouter:
             )
             sources = _task_sources(conn, task["root_task_id"])
             enriched_body = {**payload.body}
-            # C3 / L2: Strip personal/session memory titles from correction_warnings before persisting
-            # into WORM-audited `message.body` (keep only memory_id + fixed non-PII notice).
             if isinstance(enriched_body.get("correction_warnings"), list):
                 sanitized_cw: list[dict[str, str]] = []
                 for cw in enriched_body["correction_warnings"][:6]:
@@ -1402,10 +1454,8 @@ def build_tasks_router(db: Database) -> APIRouter:
                 enriched_body["workflow_run_id"] = wf["workflow_run_id"]
             same_epoch = space["current_epoch"] == task["epoch"]
             permitted = set(info["permitted_label_ids"]) if info else set()
-            # What the figures rest on, and which pages were published, is for core to say, never for the answer itself.
             for claimed in ("calculations", "calculations_more", "house_figures", "figure_notes", "pages"):
                 enriched_body.pop(claimed, None)
-            # Only ids: whoever reads the answer is asked about each page again, and not everyone may open it.
             if pages := published_in_run(conn, task["root_task_id"]):
                 enriched_body["pages"] = pages
             plain_text = str(enriched_body.get("text") or "")
@@ -1419,7 +1469,6 @@ def build_tasks_router(db: Database) -> APIRouter:
                 if checked.missing:
                     enriched_body["house_figures"] = checked.missing
                     enriched_body["figure_notes"] = checked.note()
-                    # Digests, emails and channel posts show only text, and often only the start of it.
                     plain_text = f"{checked.note()}\n\n{plain_text}"
             if same_epoch:
                 if not label_set_readable(label_ids, permitted):
@@ -1442,7 +1491,6 @@ def build_tasks_router(db: Database) -> APIRouter:
                         403, {"error": "delivery_blocked", "reason": "read log exceeds epoch scope"}
                     )
                 elif wf and wf.get("output_mode") in ("digest", "inbox") and not payload.failed:
-                    # Quiet workflow delivery: items go to Daily Digest or Inbox without flooding the room feed.
                     summary_txt = plain_text
                     finalize_workflow_run(
                         conn,
@@ -1465,7 +1513,9 @@ def build_tasks_router(db: Database) -> APIRouter:
                             ]
                         )
                         readable_recipients = [
-                            pid for pid in recipients if label_set_readable(eff_labels, viewer_permitted(conn, pid))
+                            pid
+                            for pid in recipients
+                            if label_set_readable(eff_labels, viewer_permitted(conn, pid))
                         ]
                         if readable_recipients:
                             notify(
@@ -1513,7 +1563,10 @@ def build_tasks_router(db: Database) -> APIRouter:
                         )
                         if wf:
                             finalize_workflow_run(
-                                conn, task_id, status="failed", error=str(enriched_body.get("text") or "failed")[:500]
+                                conn,
+                                task_id,
+                                status="failed",
+                                error=str(enriched_body.get("text") or "failed")[:500],
                             )
                     else:
                         pb_run = finalize_playbook_run(
@@ -1535,7 +1588,6 @@ def build_tasks_router(db: Database) -> APIRouter:
                                 label_ids=eff_labels,
                                 epoch=eff_epoch,
                             )
-                        # M9: Never bridge answers into external Teams channels if personal user_oauth data was read in a shared room.
                         read_user_oauth_shared = space["kind"] != "personal" and bool(
                             conn.execute(
                                 """select 1 from read_log rl
@@ -1562,7 +1614,10 @@ def build_tasks_router(db: Database) -> APIRouter:
                         "message_id": message_id,
                         "label_ids": eff_labels,
                         **(
-                            {"playbook_run_id": pb_run["run_id"], "material_change": pb_run["material_change"]}
+                            {
+                                "playbook_run_id": pb_run["run_id"],
+                                "material_change": pb_run["material_change"],
+                            }
                             if pb_run
                             else {}
                         ),
@@ -1578,13 +1633,18 @@ def build_tasks_router(db: Database) -> APIRouter:
                     finalize_playbook_run(conn, task_id, status="cancelled", epoch=task["epoch"])
                     if wf:
                         finalize_workflow_run(
-                            conn, task_id, status="cancelled", error="division policy changed during workflow run"
+                            conn,
+                            task_id,
+                            status="cancelled",
+                            error="division policy changed during workflow run",
                         )
                     blocked_exc = HTTPException(
                         409,
-                        {"error": "task_not_deliverable", "reason": "division policy changed during scheduled brief"},
+                        {
+                            "error": "task_not_deliverable",
+                            "reason": "division policy changed during scheduled brief",
+                        },
                     )
-                # Verify the requester can still read every source (and thread root) before delivering privately.
                 elif not label_set_readable(eff_labels, viewer_permitted(conn, root["requested_by"])):
                     log.critical(
                         "SECURITY_ALERT private_delivery_label_mismatch task=%s requester=%s",
@@ -1597,11 +1657,17 @@ def build_tasks_router(db: Database) -> APIRouter:
                     )
                     if wf:
                         finalize_workflow_run(
-                            conn, task_id, status="cancelled", error="requester can no longer read task sources"
+                            conn,
+                            task_id,
+                            status="cancelled",
+                            error="requester can no longer read task sources",
                         )
                     blocked_exc = HTTPException(
                         409,
-                        {"error": "task_not_deliverable", "reason": "requester can no longer read task sources"},
+                        {
+                            "error": "task_not_deliverable",
+                            "reason": "requester can no longer read task sources",
+                        },
                     )
                 else:
                     active_personal = conn.execute(
@@ -1619,7 +1685,9 @@ def build_tasks_router(db: Database) -> APIRouter:
                         personal_epoch = {"current_epoch": active_personal["current_epoch"]}
                     else:
                         target_space = _ensure_personal_space(conn, root["requested_by"])
-                        conn.execute("update space set archived_at = null where space_id = %s", (target_space,))
+                        conn.execute(
+                            "update space set archived_at = null where space_id = %s", (target_space,)
+                        )
                         personal_epoch = conn.execute(
                             "select current_epoch from space where space_id = %s", (target_space,)
                         ).fetchone()
@@ -1649,13 +1717,10 @@ def build_tasks_router(db: Database) -> APIRouter:
                             task_id,
                         ),
                     )
-                    # Finalize playbook_run as cancelled (not delivered to target division/private room) so it never stays 'running'.
                     finalize_playbook_run(
                         conn, task_id, status="failed" if payload.failed else "cancelled", epoch=task["epoch"]
                     )
                     if wf:
-                        # H4: Cross-epoch answer was delivered privately to requester — do NOT store summary on the
-                        # shared workflow_run or emit workflow.completed into the room's bus!
                         finalize_workflow_run(
                             conn,
                             task_id,
@@ -1665,7 +1730,6 @@ def build_tasks_router(db: Database) -> APIRouter:
                             store_summary=False,
                             emit_event=False,
                         )
-                    # Never include the pre-join prompt or task_id in the new-epoch room event (M1).
                     _event(
                         conn,
                         space["space_id"],
@@ -1681,7 +1745,6 @@ def build_tasks_router(db: Database) -> APIRouter:
                         "message_id": message_id,
                         "label_ids": eff_labels,
                     }
-            # Every way here ends the run, so its subagents end with it.
             _close_children(conn, task_id)
             if blocked_exc is None:
                 if payload.usage:
@@ -1717,10 +1780,10 @@ def build_tasks_router(db: Database) -> APIRouter:
                         conn=conn,
                     )
                 if result and result.get("space_id") != space["space_id"]:
-                    # Never include pre-join task_id in the current-epoch room event (L6).
-                    hub.publish_space_event(space["space_id"], "message", epoch=space["current_epoch"], conn=conn)
+                    hub.publish_space_event(
+                        space["space_id"], "message", epoch=space["current_epoch"], conn=conn
+                    )
             else:
-                # Always clear active streaming drafts even when delivery is blocked (M9).
                 hub.clear_task(
                     space["space_id"],
                     task_id,

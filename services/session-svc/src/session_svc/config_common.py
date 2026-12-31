@@ -66,7 +66,9 @@ _RESERVED_CONNECTOR_IDS = frozenset(
         "events",
     }
 )
-_BLOCKED_METADATA_HOSTS = frozenset({"metadata.google.internal", "metadata.goog", "169.254.169.254", "fd00:ec2::254"})
+_BLOCKED_METADATA_HOSTS = frozenset(
+    {"metadata.google.internal", "metadata.goog", "169.254.169.254", "fd00:ec2::254"}
+)
 _OBFUSCATED_IPV4_PART_RE = re.compile(r"^(?:0x[0-9a-f]+|0[0-7]+|[0-9]+)$", re.IGNORECASE)
 
 
@@ -105,11 +107,12 @@ def _reject_obfuscated_ip(host: str, *, allow_loopback: bool) -> None:
         pass
     parts = host.split(".")
     if 1 <= len(parts) <= 4 and all(_OBFUSCATED_IPV4_PART_RE.fullmatch(p) for p in parts):
-        # Any non-canonical numeric/hex/octal IPv4 literal is rejected outright (F6).
         try:
             canonical = socket.inet_ntoa(socket.inet_aton(host))
         except OSError:
-            raise HTTPException(400, f"connector host {host!r} is not a valid hostname or canonical IP") from None
+            raise HTTPException(
+                400, f"connector host {host!r} is not a valid hostname or canonical IP"
+            ) from None
         if canonical != host:
             raise HTTPException(400, f"connector host {host!r} must use canonical IP notation")
         _check_connector_ip(canonical, allow_loopback=allow_loopback)
@@ -135,7 +138,9 @@ def validate_connector_url(raw: str, *, resolve_dns: bool = False) -> str:
     if parsed.scheme not in ("http", "https"):
         raise HTTPException(400, "connector URL must use http:// or https://")
     if parsed.username or parsed.password:
-        raise HTTPException(400, "connector URL must not contain embedded credentials; store a write-only secret instead")
+        raise HTTPException(
+            400, "connector URL must not contain embedded credentials; store a write-only secret instead"
+        )
     if parsed.fragment:
         raise HTTPException(400, "connector URL must not contain a fragment")
     host = (parsed.hostname or "").strip().lower().rstrip(".")
@@ -150,7 +155,9 @@ def validate_connector_url(raw: str, *, resolve_dns: bool = False) -> str:
     allow_loopback = not is_k8s
     _reject_obfuscated_ip(host, allow_loopback=allow_loopback)
     if is_k8s and parsed.scheme != "https" and not (allow_http or is_cluster_dns):
-        raise HTTPException(400, "connector URL must use https:// in production (or internal .svc cluster DNS)")
+        raise HTTPException(
+            400, "connector URL must use https:// in production (or internal .svc cluster DNS)"
+        )
     if resolve_dns:
         resolve_connector_ips(url)
     return url
@@ -189,12 +196,25 @@ def connector_permits_space(cc: dict[str, Any], space_id: str | None, division_i
     if scope == "spaces":
         return bool(space_id and space_id in (cc.get("allowed_spaces") or []))
     return False
+
+
 _DIVISION_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_]{1,48}$")
 _SPACE_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{1,60}$")
 _TOOL_PATTERN_RE = re.compile(r"^[a-z0-9_-]+\.(\*|[a-z0-9_-]+)$")
 _VALID_AGENT_ROLES = {"lead", "subagent", "analyst", "researcher", "reviewer"}
-_PROMPT_ROLES = {"lead", "subagent", "researcher", "reviewer", "analyst", "extractor", "checker", "watcher",
-                 "mode_sandbox", "mode_research", "mode_audit"}  # fmt: skip
+_PROMPT_ROLES = {
+    "lead",
+    "subagent",
+    "researcher",
+    "reviewer",
+    "analyst",
+    "extractor",
+    "checker",
+    "watcher",
+    "mode_sandbox",
+    "mode_research",
+    "mode_audit",
+}
 _MAX_SYSTEM_PROMPT_CHARS = 32_000
 _VALID_BARRIERS = {"public", "private"}
 _BARRIER_RE = re.compile(r"^[a-z0-9][a-z0-9:_-]{0,63}$")
@@ -361,14 +381,11 @@ def _is_branch_start_edge(pattern: str, pos: int) -> bool:
             i = m.start()
             continue
         if pattern[i - 1] == "|":
-            # Reject escaped literal `\|` (R5-4).
             if (i - 1 - len(pattern[: i - 1].rstrip("\\"))) % 2 == 1:
                 return False
-            # Jump out to the enclosing '(' of this alternation using forward character-class-aware scan (R6-2).
             open_idx = _enclosing_open_paren(pattern, i - 1)
             if open_idx < 0:
-                return True  # top-level alternation
-            # Continue verifying from this enclosing '(' / '(?:' so repeating-group check runs on it too (R5-4).
+                return True
             i = open_idx + 3 if pattern[open_idx : open_idx + 3] == "(?:" else open_idx + 1
             continue
         return False
@@ -390,7 +407,6 @@ def _is_branch_end_edge(pattern: str, end_pos: int) -> bool:
             i += 1
             continue
         if ch == "|":
-            # Jump out to the enclosing ')' of this alternation (or end of pattern if top-level).
             depth = 0
             j = i + 1
             in_cls = False
@@ -413,8 +429,8 @@ def _is_branch_end_edge(pattern: str, end_pos: int) -> bool:
                     depth -= 1
                 j += 1
             if j >= n:
-                return True  # top-level alternation
-            i = j  # continue verifying this closing ')' (and no quantifier after it)
+                return True
+            i = j
             continue
         return False
     return True
@@ -455,7 +471,6 @@ def _translate_regex_for_re2(pattern: str) -> str:
                     out.append(ch + nxt)
                 i += 2
                 continue
-            # Outside character class
             if nxt == "s":
                 out.append(f"[{_RE2_UNICODE_SPACE}]")
             elif nxt == "S":
@@ -480,7 +495,9 @@ def _translate_regex_for_re2(pattern: str) -> str:
                 elif at_end:
                     out.append(f"(?:$|[^{_RE2_UNICODE_WORD}])")
                 else:
-                    raise re2.error("mid-pattern \\b is not supported; use \\b only at pattern or alternation edges")
+                    raise re2.error(
+                        "mid-pattern \\b is not supported; use \\b only at pattern or alternation edges"
+                    )
             else:
                 out.append(ch + nxt)
             i += 2
@@ -489,7 +506,7 @@ def _translate_regex_for_re2(pattern: str) -> str:
             if ch == "]" and not class_first:
                 in_class = False
             elif ch == "^" and class_first:
-                pass  # `[^]` still treats the next `]` as literal
+                pass
             else:
                 class_first = False
             out.append(ch)
@@ -550,8 +567,8 @@ def _validate_arg_rules(arg_rules: dict[str, Any]) -> None:
         _validate_regex(v, "arg_rules.subject_regex", max_len=200)
 
 
-from .cron import validate_cron as _validate_cron  # noqa: F401 - re-exported
-from .cron import validate_timezone as _validate_timezone  # noqa: F401 - re-exported
+from .cron import validate_cron as _validate_cron  # noqa: F401
+from .cron import validate_timezone as _validate_timezone  # noqa: F401
 
 
 def can_view_playbook(conn, pb: dict, viewer: str) -> bool:
@@ -576,9 +593,17 @@ def can_view_playbook(conn, pb: dict, viewer: str) -> bool:
             barriers = space_member_barriers(conn, sp["space_id"])
             crossed = has_active_wall_crossing(conn, viewer, sp["space_id"])
             person_b = {**dict(person), "barriers": barriers_of(conn, viewer)}
-            if qualifies and authorize_join(
-                person_b, sp, barriers, qualifies, has_wall_crossing=crossed, conflict_pairs=barrier_conflicts(conn)
-            ).allowed:
+            if (
+                qualifies
+                and authorize_join(
+                    person_b,
+                    sp,
+                    barriers,
+                    qualifies,
+                    has_wall_crossing=crossed,
+                    conflict_pairs=barrier_conflicts(conn),
+                ).allowed
+            ):
                 return True
         return False
     if pb["division_id"]:
@@ -588,7 +613,7 @@ def can_view_playbook(conn, pb: dict, viewer: str) -> bool:
         if not div:
             return False
         return bool(set(div["group_ids"] or []) & groups_of(conn, viewer))
-    return True  # firmwide playbook (no division or space restriction)
+    return True
 
 
 def _effective_policy_tools(tool: str, args: dict[str, Any]) -> list[str]:
@@ -616,7 +641,9 @@ def workflow_for_task(conn, task: dict) -> dict | None:
         return None
     run_id = task.get("purpose_ref")
     if not run_id and task.get("root_task_id") and task["root_task_id"] != task.get("task_id"):
-        root = conn.execute("select purpose, purpose_ref from task where task_id = %s", (task["root_task_id"],)).fetchone()
+        root = conn.execute(
+            "select purpose, purpose_ref from task where task_id = %s", (task["root_task_id"],)
+        ).fetchone()
         if root and root.get("purpose") == "workflow":
             run_id = root.get("purpose_ref")
     if not run_id:
@@ -741,16 +768,15 @@ def check_tool_policy_allowed(
     )
     if cd_denial:
         return cd_denial
-    # Enforce platform export DLP deny regex on outbound arguments sent to external custom connectors (F3, R3-4 RE2).
     if server not in _BUILTIN_MCP_SERVERS and args and (pc.get("export_deny_regex") or "").strip():
         try:
             serialized = json.dumps(args, sort_keys=True, default=str, ensure_ascii=False)
-            if compile_safe_regex(pc["export_deny_regex"], case_sensitive=False, dot_nl=True).search(serialized):
+            if compile_safe_regex(pc["export_deny_regex"], case_sensitive=False, dot_nl=True).search(
+                serialized
+            ):
                 return "arguments matched platform export DLP deny policy"
-        except Exception:  # noqa: BLE001 - fail closed on a malformed stored regex
+        except Exception:
             return "arguments blocked: malformed platform export DLP deny policy"
-    # H-6: Enforce server-side promoted tool approval across ALL core task tool routes (artifacts, room_files,
-    # monitors, diagrams, grids, scenarios, skills, memory, platform tools) — never solely by harness convention.
     if enforce_promoted_approval and not for_approval_gate:
         from .platform_making import MAKERS, ensure_actions_registered
         from .tool_approvals import promoted_tool_approval_denial
@@ -783,7 +809,6 @@ def canonical_tool_args(tool: str, args: dict[str, Any]) -> dict[str, Any]:
             "to": to,
             "subject": str(args.get("subject", "")),
             "body": str(args.get("body", "")),
-            # Part of what is approved and checked, so never drop them from the digest.
             **({"attachments": att} if att else {}),
         }
     if tool == "actions.teams_send":
@@ -796,9 +821,17 @@ def canonical_tool_args(tool: str, args: dict[str, Any]) -> dict[str, Any]:
         return out_t
     if tool == "crm.create_note":
         raw_groups = args.get("groups")
-        groups = sorted({str(g).strip() for g in raw_groups if isinstance(g, str) and g.strip()}) if isinstance(raw_groups, list) else []
+        groups = (
+            sorted({str(g).strip() for g in raw_groups if isinstance(g, str) and g.strip()})
+            if isinstance(raw_groups, list)
+            else []
+        )
         raw_acl = args.get("acl")
-        acl = sorted({str(u).strip() for u in raw_acl if isinstance(u, str) and u.strip()}) if isinstance(raw_acl, list) else []
+        acl = (
+            sorted({str(u).strip() for u in raw_acl if isinstance(u, str) and u.strip()})
+            if isinstance(raw_acl, list)
+            else []
+        )
         date_val = str(args.get("date") or "").strip()
         return {
             "client": str(args.get("client") or "").strip(),
@@ -810,7 +843,11 @@ def canonical_tool_args(tool: str, args: dict[str, Any]) -> dict[str, Any]:
         }
     if tool == "docs.publish":
         raw_groups = args.get("label_groups")
-        groups = sorted({str(g).strip() for g in raw_groups if isinstance(g, str) and g.strip()}) if isinstance(raw_groups, list) else []
+        groups = (
+            sorted({str(g).strip() for g in raw_groups if isinstance(g, str) and g.strip()})
+            if isinstance(raw_groups, list)
+            else []
+        )
         aud = str(args.get("audience") or "").strip().lower()
         return {
             "title": str(args.get("title") or "").strip()[:240],
@@ -858,7 +895,9 @@ def canonical_tool_args(tool: str, args: dict[str, Any]) -> dict[str, Any]:
                 for e in (args["edits"] if isinstance(args["edits"], list) else [])
                 if isinstance(e, dict)
             ]
-            raw_p = json.dumps(norm_edits, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+            raw_p = json.dumps(norm_edits, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode(
+                "utf-8"
+            )
             out_ar["content_sha256"] = "sha256:" + _hl.sha256(raw_p).hexdigest()
             out_ar["size_bytes"] = len(raw_p)
         else:
@@ -915,15 +954,10 @@ def canonical_tool_args(tool: str, args: dict[str, Any]) -> dict[str, Any]:
         try:
             return canonical(tool, args)
         except HTTPException:
-            pass  # incomplete, as when a rule is tried out; the gate refuses these with the reason
+            pass
     return dict(args)
 
 
-# ---------------------------------------------------------------- role helpers
-
-
-# `principal.is_compliance` was a copy of this: a compliance officer is whoever holds the compliance_admin role. The
-# HTTP API still says `is_compliance`. Use it in a query that reads `principal` under its own name.
 IS_COMPLIANCE_SQL = (
     "exists (select 1 from principal_role cr"
     " where cr.principal_id = principal.principal_id and cr.role = 'compliance_admin')"
@@ -977,8 +1011,6 @@ def latest_platform_config(conn) -> dict:
     return row
 
 
-# Firm-wide settings that are kept in `platform_config` but are no part of the platform settings page. Each has its own
-# page and its own permission: closed rooms (rooms.hold), features (features.govern) and spend (spend.manage).
 FOLDED_SETTINGS = ("room_keep_days", "feature_private_room_policy", "firm_monthly_spend_cap_usd")
 
 
@@ -1003,7 +1035,7 @@ def append_platform_config(conn, changes: dict, *, changed_by: str, reason: str)
     if not row:
         conn.execute("insert into platform_config (changed_by, reason) values ('system', 'initial defaults')")
         row = conn.execute(latest).fetchone()
-    cols = [c for c in row if c not in ("version", "created_at")]  # those two are the new version's own
+    cols = [c for c in row if c not in ("version", "created_at")]
     unknown = set(changes) - set(cols)
     if unknown:
         raise ValueError(f"not a platform setting: {', '.join(sorted(unknown))}")

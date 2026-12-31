@@ -56,7 +56,9 @@ async def poll_change_log(
             while True:
                 async with conn.transaction():
                     xmin = (
-                        await (await conn.execute("select pg_snapshot_xmin(pg_current_snapshot())::text as x")).fetchone()
+                        await (
+                            await conn.execute("select pg_snapshot_xmin(pg_current_snapshot())::text as x")
+                        ).fetchone()
                     )["x"]
                     await conn.execute(
                         sql.SQL(
@@ -148,7 +150,7 @@ def start_poll_loop(
                     if prune_fn and time.monotonic() - pruned > prune_seconds:
                         pruned = time.monotonic()
                         await prune_fn()
-                except Exception as exc:  # noqa: BLE001 - retry on next tick
+                except Exception as exc:
                     log.warning("%s poll failed: %s", name, exc)
                 await asyncio.to_thread(stop.wait, interval)
 

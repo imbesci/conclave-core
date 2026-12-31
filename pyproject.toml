@@ -36,3 +36,10 @@ addopts = "-q"
 [tool.ruff]
 line-length = 110
 target-version = "py312"
+
+[tool.ruff.lint]
+extend-ignore = ["BLE001", "SIM114", "SIM905", "TRY004"]
+
+[tool.ruff.lint.per-file-ignores]
+"**/tests/**" = ["F401", "F811"]
+"tests/**" = ["F401", "F811"]

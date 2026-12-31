@@ -62,7 +62,6 @@ def test_amzn_trace_id_fallback_and_w3c_precedence_drops_tracestate_and_baggage(
     assert f"{sc.span_id:016x}" == "1122334455667788"
     assert not sc.trace_state
 
-    # Explicit W3C traceparent always wins over X-Amzn-Trace-Id.
     w3c_tid = "6952be24aabbccddeeff001122334455"
     w3c_tp = f"00-{w3c_tid}-0102030405060708-01"
     ctx2 = extract_trace_context({"traceparent": w3c_tp, "X-Amzn-Trace-Id": amzn, "tracestate": "x=y"})
@@ -102,7 +101,6 @@ def test_middleware_propagation_500_headers_404_cardinality_and_json_logs(caplog
     @app.websocket("/v1/spaces/{space_id}/live")
     async def ws_live(ws: WebSocket, space_id: str):
         await ws.accept()
-        # Inside the long-lived WS handler, connect-time trace must be detached (M5).
         await ws.send_json({"trace_id": current_trace_id()})
         await ws.close()
 
@@ -117,10 +115,11 @@ def test_middleware_propagation_500_headers_404_cardinality_and_json_logs(caplog
         )
         res_500 = client.get("/v1/boom/99", headers={"traceparent": incoming_tp})
         res_404 = client.get("/wp-admin/x/123456", headers={"traceparent": incoming_tp})
-        with client.websocket_connect("/v1/spaces/sp_abcdef123456/live", headers={"traceparent": incoming_tp}) as ws:
+        with client.websocket_connect(
+            "/v1/spaces/sp_abcdef123456/live", headers={"traceparent": incoming_tp}
+        ) as ws:
             ws_msg = ws.receive_json()
 
-    # 200 OK propagation & headers
     assert res.status_code == 200
     assert res.headers["x-trace-id"] == incoming_tid
     assert res.headers["traceparent"].startswith(f"00-{incoming_tid}-")
@@ -129,12 +128,10 @@ def test_middleware_propagation_500_headers_404_cardinality_and_json_logs(caplog
     assert body["headers"]["traceparent"].startswith(f"00-{incoming_tid}-")
     assert "tracestate" not in body["headers"]
 
-    # M1: Unhandled 500 still carries X-Trace-Id and traceparent
     assert res_500.status_code == 500
     assert res_500.headers["x-trace-id"] == incoming_tid
     assert res_500.headers["traceparent"].startswith(f"00-{incoming_tid}-")
 
-    # M5: Long-lived WS loop runs detached from connect trace
     assert ws_msg["trace_id"] is None
 
     spans = exporter.get_finished_spans()
@@ -149,7 +146,6 @@ def test_middleware_propagation_500_headers_404_cardinality_and_json_logs(caplog
     assert ok_span.attributes["conclave.task_id"] == "t_123"
     assert ok_span.attributes["conclave.space_id"] == "sp_abc"
 
-    # M2 & N-H1: Exception recorded ONCE with type-only status (ZERO raw exception message or stacktrace on spans!)
     assert "GET /v1/boom/{item_id}" in by_name
     err_span = by_name["GET /v1/boom/{item_id}"]
     assert err_span.status.status_code == StatusCode.ERROR
@@ -161,13 +157,11 @@ def test_middleware_propagation_500_headers_404_cardinality_and_json_logs(caplog
     assert "exception.message" not in (exc_events[0].attributes or {})
     assert "exception.stacktrace" not in (exc_events[0].attributes or {})
 
-    # M3 & N-M4: Unrouted 404 uses <unrouted> and WS uses fixed WS <connect>
     assert res_404.status_code == 404
     assert "GET <unrouted>" in by_name
     assert all("/wp-admin/" not in s.name for s in matching)
     assert "WS <connect>" in by_name
 
-    # Verify JSON formatter output embeds trace_id, xray_trace_id, preserves token counts, and scrubs secrets.
     formatter = ConclaveJsonFormatter("test-core")
     formatted = [json.loads(formatter.format(r)) for r in caplog.records if r.name == "conclave.test"]
     assert len(formatted) == 1
@@ -208,20 +202,19 @@ def test_start_span_domain_kind_exports_via_real_otlp_and_rejects_bad_span_kind(
         local_provider.add_span_processor(SimpleSpanProcessor(otlp))
         tracer = local_provider.get_tracer("conclave.test.otlp")
 
-        # Verify start_span routes domain `kind="room"` to domain fields (not SpanKind) and encodes cleanly.
-        with tracer.start_as_current_span("outer"), start_span(
-            "notification.send.webhook", kind="room", delivery_id="dlv_1"
+        with (
+            tracer.start_as_current_span("outer"),
+            start_span("notification.send.webhook", kind="room", delivery_id="dlv_1"),
         ):
             pass
-        # Also test direct export via local_provider using start_span with mocked global tracer
         orig_get_tracer = trace.get_tracer
-        trace.get_tracer = local_provider.get_tracer  # type: ignore[assignment]
+        trace.get_tracer = local_provider.get_tracer
         try:
             with start_span("notification.send.webhook", kind="room", delivery_id="dlv_1"):
                 pass
             with start_span("client.op", span_kind=SpanKind.CLIENT, kind="app"):
                 pass
-            with pytest.raises(TypeError), start_span("bad.kind", span_kind="room"):  # type: ignore[arg-type]
+            with pytest.raises(TypeError), start_span("bad.kind", span_kind="room"):
                 pass
         finally:
             trace.get_tracer = orig_get_tracer
@@ -251,13 +244,14 @@ def test_cancelled_error_not_marked_as_span_error_and_scrubber_patterns():
     assert cancel_spans
     assert cancel_spans[-1].status.status_code != StatusCode.ERROR
 
-    # Scrubber coverage: AWS key, DSN password (incl. empty-user redis://:pw@), URL queries, PG DETAIL, token metrics
     assert "[REDACTED]" in scrub_text("aws=AKIAIOSFODNN7EXAMPLE")
     assert "AKIAIOSFODNN7EXAMPLE" not in scrub_text("aws=AKIAIOSFODNN7EXAMPLE")
     assert "postgresql://appuser:[REDACTED]@db.internal:5432/conclave" == scrub_text(
         "postgresql://appuser:s3cr3t!@db.internal:5432/conclave"
     )
-    assert "redis://:[REDACTED]@cache.internal:6379/0" == scrub_text("redis://:myredispass@cache.internal:6379/0")
+    assert "redis://:[REDACTED]@cache.internal:6379/0" == scrub_text(
+        "redis://:myredispass@cache.internal:6379/0"
+    )
     scrubbed_url_err = scrub_text(
         "HTTPStatusError: Client error '403' for url 'https://crm.internal/search?viewer=alice@bank.example&q=PROJECT-FALCON'"
     )
@@ -290,17 +284,25 @@ def test_n_h1_n_m4_n_m5_n_l4_exception_content_cancelled_http_and_normalization(
     provider.add_span_processor(SimpleSpanProcessor(exporter))
     exporter.clear()
 
-    # N-M4: generic prefix IDs & collection-segment normalization
     assert normalize_path("/v1/spaces/zz-arbitrary-room-99/messages") == "/v1/spaces/:id/messages"
     assert normalize_path("/v1/items/ps_0123456789abcdef0123") == "/v1/items/:id"
     assert normalize_path("/v1/items/wc_0123456789abcdef0123") == "/v1/items/:id"
     assert normalize_path("/v1/items/fs_0123456789abcdef0123") == "/v1/items/:id"
 
-    # N-H1 + N-L4: httpx HTTPStatusError inside start_span exports NO query string in span or logs, keeps gen_ai.tool.name
-    req = httpx.Request("GET", "https://crm.internal/api/notes?viewer=p:alice@bank.example&q=PROJECT-FALCON-merger")
+    req = httpx.Request(
+        "GET", "https://crm.internal/api/notes?viewer=p:alice@bank.example&q=PROJECT-FALCON-merger"
+    )
     resp = httpx.Response(403, request=req)
-    with pytest.raises(httpx.HTTPStatusError), start_span(
-        "crm.search", attributes={"gen_ai.tool.name": "crm.search", "gen_ai.prompt": "SECRET PROMPT", "http.target": "/api/notes?q=SECRET"}
+    with (
+        pytest.raises(httpx.HTTPStatusError),
+        start_span(
+            "crm.search",
+            attributes={
+                "gen_ai.tool.name": "crm.search",
+                "gen_ai.prompt": "SECRET PROMPT",
+                "http.target": "/api/notes?q=SECRET",
+            },
+        ),
     ):
         resp.raise_for_status()
 
@@ -316,7 +318,6 @@ def test_n_h1_n_m4_n_m5_n_l4_exception_content_cancelled_http_and_normalization(
     assert sp.attributes.get("http.target") == "/api/notes"
     assert all("exception.message" not in (e.attributes or {}) for e in sp.events)
 
-    # N-M5: Cancelled HTTP request must NOT record 500 or ERROR span/log
     async def _cancel_app(scope, receive, send):
         raise asyncio.CancelledError()
 
@@ -326,7 +327,11 @@ def test_n_h1_n_m4_n_m5_n_l4_exception_content_cancelled_http_and_normalization(
 
     async def _invoke():
         with pytest.raises(asyncio.CancelledError):
-            await mw({"type": "http", "method": "GET", "path": "/v1/slow", "headers": []}, lambda: None, lambda m: None)
+            await mw(
+                {"type": "http", "method": "GET", "path": "/v1/slow", "headers": []},
+                lambda: None,
+                lambda m: None,
+            )
 
     with caplog.at_level(logging.INFO):
         asyncio.run(_invoke())
@@ -341,7 +346,6 @@ def test_n_h1_n_m4_n_m5_n_l4_exception_content_cancelled_http_and_normalization(
     assert http_recs and http_recs[-1].levelname == "INFO"
     assert getattr(http_recs[-1], "event", None) == "http.request.cancelled"
 
-    # Verify P3-L3/L4/L5/L7: escaped DETAIL/Key, hand-built httpx.HTTPError without .request, pydantic ValidationError, static routes
     from conclave_telemetry import safe_error_summary
     from pydantic import BaseModel, ValidationError
 
@@ -356,7 +360,7 @@ def test_n_h1_n_m4_n_m5_n_l4_exception_content_cancelled_http_and_normalization(
         secret_field: int
 
     try:
-        _Model(secret_field="TOP-SECRET-DEAL-TEXT")  # type: ignore[arg-type]
+        _Model(secret_field="TOP-SECRET-DEAL-TEXT")
     except ValidationError as ve:
         ve_summary = safe_error_summary(ve)
         assert "TOP-SECRET-DEAL-TEXT" not in ve_summary
@@ -394,11 +398,11 @@ def test_httpx_withholds_traceparent_on_external_hosts_only():
     port = srv.server_address[1]
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     try:
-        setup_telemetry("test-p3l2", instrument_httpx=True, instrument_psycopg=False, instrument_botocore=False)
+        setup_telemetry(
+            "test-p3l2", instrument_httpx=True, instrument_psycopg=False, instrument_botocore=False
+        )
         with httpx.Client() as client, start_span("parent.p3l2"):
-            # Internal call (127.0.0.1) MUST receive traceparent
             client.get(f"http://127.0.0.1:{port}/internal")
-            # Simulate external host via Host header? Better: temporarily patch _is_internal_url to False
             import conclave_telemetry.tracing as tr_mod
 
             orig_fn = tr_mod._is_internal_url

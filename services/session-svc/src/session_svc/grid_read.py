@@ -63,7 +63,9 @@ def reader_in(conn, space: dict, principal_id: str) -> Reader | None:
 
 
 def can_read(reader: Reader, thing: dict) -> bool:
-    return reader.floor <= thing["epoch"] <= reader.ceiling and label_set_readable(thing["label_ids"], set(reader.labels))
+    return reader.floor <= thing["epoch"] <= reader.ceiling and label_set_readable(
+        thing["label_ids"], set(reader.labels)
+    )
 
 
 def open_grid(conn, grid_id: str, viewer: str, *, lock: bool = False) -> tuple[dict, dict, Reader]:
@@ -71,13 +73,18 @@ def open_grid(conn, grid_id: str, viewer: str, *, lock: bool = False) -> tuple[d
     grid = conn.execute(
         "select * from grid where grid_id = %s" + (" for update" if lock else ""), (grid_id,)
     ).fetchone()
-    # A change waits for a room that is being closed, and a closing waits for a change under way.
-    space = grid and conn.execute(
-        "select * from space where space_id = %s" + (" for key share" if lock else ""), (grid["space_id"],)
-    ).fetchone()
+    space = (
+        grid
+        and conn.execute(
+            "select * from space where space_id = %s" + (" for key share" if lock else ""),
+            (grid["space_id"],),
+        ).fetchone()
+    )
     reader = reader_in(conn, space, viewer) if space else None
     if not reader or not can_read(reader, grid):
-        raise HTTPException(404, "This grid isn't available. It may have been deleted, or you may no longer have access.")
+        raise HTTPException(
+            404, "This grid isn't available. It may have been deleted, or you may no longer have access."
+        )
     from .features import is_feature_enabled
 
     if not is_feature_enabled(conn, "data_rooms", viewer, space_id=space["space_id"]):
@@ -90,7 +97,9 @@ def open_grid(conn, grid_id: str, viewer: str, *, lock: bool = False) -> tuple[d
 
 
 def columns_of(conn, grid_id: str, reader: Reader) -> list[dict]:
-    rows = conn.execute("select * from grid_column where grid_id = %s order by position, created_at", (grid_id,)).fetchall()
+    rows = conn.execute(
+        "select * from grid_column where grid_id = %s order by position, created_at", (grid_id,)
+    ).fetchall()
     return [c for c in rows if can_read(reader, c)]
 
 
@@ -135,9 +144,15 @@ def pages_of(evidence: list[dict]) -> str:
 
 
 def read_rows(
-    conn, grid_id: str, reader: Reader, *, row_ids: list[str] | None = None, changed_since: str | None = None,
-    offset: int = 0, limit: int = MAX_ROWS,
-) -> list[dict[str, Any]]:  # fmt: skip
+    conn,
+    grid_id: str,
+    reader: Reader,
+    *,
+    row_ids: list[str] | None = None,
+    changed_since: str | None = None,
+    offset: int = 0,
+    limit: int = MAX_ROWS,
+) -> list[dict[str, Any]]:
     """Rows with their cells, keeping each cell small: a page of 500 files by 30 questions is 15,000 of them."""
     rows = conn.execute(
         f"""
@@ -156,12 +171,20 @@ def read_rows(
         order by v.raw_pos, v.row_id limit %(limit)s offset %(offset)s
         """,
         reader.args(
-            grid_id, rows=row_ids, since=changed_since, recent=SECONDS_AFTER_READING, limit=limit, offset=offset
+            grid_id,
+            rows=row_ids,
+            since=changed_since,
+            recent=SECONDS_AFTER_READING,
+            limit=limit,
+            offset=offset,
         ),
     ).fetchall()
     out = {
         r["row_id"]: {
-            **{k: r[k] for k in ("row_id", "position", "artifact_id", "name", "kind", "page_count", "text_state")},
+            **{
+                k: r[k]
+                for k in ("row_id", "position", "artifact_id", "name", "kind", "page_count", "text_state")
+            },
             **{k: r[k] for k in ("text_error", "notice", "pages_read") if r[k]},
             "cells": {},
         }

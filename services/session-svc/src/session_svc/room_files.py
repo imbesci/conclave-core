@@ -40,7 +40,7 @@ class RoomFileReadIn(BaseModel):
     page: int | None = Field(default=None, ge=1, le=MAX_PAGES)
     to_page: int | None = Field(default=None, ge=1, le=MAX_PAGES)
     sheet: str | None = Field(default=None, max_length=200)
-    from_section: int | None = Field(default=None, ge=0, le=MAX_SECTIONS)  # carry on where the last read stopped
+    from_section: int | None = Field(default=None, ge=0, le=MAX_SECTIONS)
 
 
 def _only_file(conn, task: dict) -> str | None:
@@ -48,7 +48,8 @@ def _only_file(conn, task: dict) -> str | None:
     if task["purpose"] != "grid.row":
         return None
     row = conn.execute(
-        "select r.artifact_id from grid_run g join grid_row r using (row_id) where g.run_id = %s", (task["purpose_ref"],)
+        "select r.artifact_id from grid_run g join grid_row r using (row_id) where g.run_id = %s",
+        (task["purpose_ref"],),
     ).fetchone()
     return row["artifact_id"] if row else ""
 
@@ -82,8 +83,15 @@ def log_reads(conn, task: dict, server: str, reads: list[tuple[str, list[int], d
             order by n.i
             """,
             (
-                task["task_id"], task["root_task_id"], server, refs, labels, evidence,
-                task["root_task_id"], task["task_id"], server,
+                task["task_id"],
+                task["root_task_id"],
+                server,
+                refs,
+                labels,
+                evidence,
+                task["root_task_id"],
+                task["task_id"],
+                server,
             ),
         )
 
@@ -149,12 +157,16 @@ def build_room_files_router(db) -> APIRouter:
             q = body.query.replace("\x00", "").strip()
             only = _only_file(conn, task)
             args: dict[str, Any] = {
-                "space": space["space_id"], "low": min_epoch, "high": task["epoch"], "permitted": sorted(permitted),
-                "art": only if only is not None else body.artifact_id, "q": q, "k": body.k,
+                "space": space["space_id"],
+                "low": min_epoch,
+                "high": task["epoch"],
+                "permitted": sorted(permitted),
+                "art": only if only is not None else body.artifact_id,
+                "q": q,
+                "k": body.k,
                 "like": f"%{_escape_ilike(q)}%",
-                # Never pass raw user input to to_tsquery() (M2): only safe alphanumeric terms are joined with OR.
                 "any": " | ".join([t for t in re.findall(r"[A-Za-z0-9]+", q) if len(t) >= 2][:12]),
-            }  # fmt: skip
+            }
             base = f"""
                 select c.chunk_id, c.artifact_id, c.page, c.ord, c.heading, c.text,
                        a.name, a.kind, a.label_ids, a.uploaded_by, {{rank}} as rank
@@ -172,8 +184,6 @@ def build_room_files_router(db) -> APIRouter:
                 rows = conn.execute(base.format(rank="0.0", where=""), args).fetchall()
             else:
                 if args["any"]:
-                    # The indexed word search first; reading every section for a literal match is only worth it if that
-                    # doesn't fill the answer.
                     rows = conn.execute(
                         base.format(
                             rank="""(ts_rank_cd(c.tsv, plainto_tsquery('english', %(q)s)) * 2.0
@@ -196,9 +206,13 @@ def build_room_files_router(db) -> APIRouter:
             items: list[dict[str, Any]] = []
             for r in rows:
                 item: dict[str, Any] = {
-                    "id": r["chunk_id"], "artifact_id": r["artifact_id"], "title": r["name"], "kind": r["kind"],
-                    "passage": r["ord"], "text": r["text"],
-                }  # fmt: skip
+                    "id": r["chunk_id"],
+                    "artifact_id": r["artifact_id"],
+                    "title": r["name"],
+                    "kind": r["kind"],
+                    "passage": r["ord"],
+                    "text": r["text"],
+                }
                 if r["page"] is not None:
                     item["page"] = r["page"]
                 if r["heading"]:
@@ -216,7 +230,14 @@ def build_room_files_router(db) -> APIRouter:
                           and a.label_ids <@ %s::int[]
                           {scenario_clause}
                         """,
-                        (args["art"], space["space_id"], min_epoch, task["epoch"], task["requested_by"], sorted(permitted)),
+                        (
+                            args["art"],
+                            space["space_id"],
+                            min_epoch,
+                            task["epoch"],
+                            task["requested_by"],
+                            sorted(permitted),
+                        ),
                     ).fetchone()
                 )
                 if visible_art:
@@ -251,7 +272,9 @@ def build_room_files_router(db) -> APIRouter:
             if art["kind"] == "scenario":
                 from .features import is_feature_enabled
 
-                if not is_feature_enabled(conn, "calculators", task["requested_by"], space_id=space["space_id"]):
+                if not is_feature_enabled(
+                    conn, "calculators", task["requested_by"], space_id=space["space_id"]
+                ):
                     raise HTTPException(404, "no such file in room")
             last_page = max(body.page, body.to_page or body.page) if body.page is not None else None
             sheet = _escape_ilike(body.sheet.strip().replace("\x00", "")) if body.sheet else None
@@ -264,19 +287,27 @@ def build_room_files_router(db) -> APIRouter:
                 order by ord limit %(limit)s
                 """,
                 {
-                    "art": art["artifact_id"], "from": body.from_section or 0, "page": body.page, "last": last_page,
-                    "sheet": f"Sheet: {sheet}%" if sheet else None, "limit": MAX_READ_SECTIONS + 1,
+                    "art": art["artifact_id"],
+                    "from": body.from_section or 0,
+                    "page": body.page,
+                    "last": last_page,
+                    "sheet": f"Sheet: {sheet}%" if sheet else None,
+                    "limit": MAX_READ_SECTIONS + 1,
                 },
             ).fetchall()
             more, chunks = len(chunks) > MAX_READ_SECTIONS, chunks[:MAX_READ_SECTIONS]
-            # HIGH 6: Always record the read of the file itself even when it has no sections (e.g. inline
-            # chart/markdown/html artifacts whose title/meta are returned here), preventing label laundering!
             log_reads(
                 conn,
                 task,
                 "room_files",
                 [_passage(art, ch) for ch in chunks]
-                or [(art["artifact_id"], list(art["label_ids"] or []), {"kind": "artifact", "title": art.get("title") or art["name"]})],
+                or [
+                    (
+                        art["artifact_id"],
+                        list(art["label_ids"] or []),
+                        {"kind": "artifact", "title": art.get("title") or art["name"]},
+                    )
+                ],
             )
             status = text_status(conn, art["artifact_id"])
             return {
@@ -308,8 +339,14 @@ def build_room_files_router(db) -> APIRouter:
         with db.tx() as conn:
             task, space, min_epoch, permitted = active_task(conn, task_id)
             if (
-                check_tool_policy_allowed(conn, task, space, "room_files.search", enforce_promoted_approval=False) is not None
-                and check_tool_policy_allowed(conn, task, space, "room_files.read", enforce_promoted_approval=False) is not None
+                check_tool_policy_allowed(
+                    conn, task, space, "room_files.search", enforce_promoted_approval=False
+                )
+                is not None
+                and check_tool_policy_allowed(
+                    conn, task, space, "room_files.read", enforce_promoted_approval=False
+                )
+                is not None
             ):
                 return []
             rows = conn.execute(
@@ -327,8 +364,12 @@ def build_room_files_router(db) -> APIRouter:
                 limit %(limit)s
                 """,
                 {
-                    "space": space["space_id"], "low": min_epoch, "high": task["epoch"], "permitted": sorted(permitted),
-                    "only": _only_file(conn, task), "limit": MAX_FILES_IN_CONTEXT,
+                    "space": space["space_id"],
+                    "low": min_epoch,
+                    "high": task["epoch"],
+                    "permitted": sorted(permitted),
+                    "only": _only_file(conn, task),
+                    "limit": MAX_FILES_IN_CONTEXT,
                 },
             ).fetchall()
             return [{**r, "meta": r["meta"] or {}} for r in rows]

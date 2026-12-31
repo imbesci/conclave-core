@@ -55,10 +55,11 @@ class StopIn(BaseModel):
 def _readable(conn, rows: list[dict], viewer: str) -> tuple[set[str], bool]:
     """The runs this person may read as a member of their room, and whether they have oversight of division rooms."""
     mine = own_rooms_scope(conn, viewer)
-    # Asked again after overdue access was taken away, which may have ended a membership.
     member = {
         r["space_id"]: int(r["joined_epoch"])
-        for r in conn.execute("select space_id, joined_epoch from space_member where principal_id = %s", (viewer,)).fetchall()
+        for r in conn.execute(
+            "select space_id, joined_epoch from space_member where principal_id = %s", (viewer,)
+        ).fetchall()
     }
     oversight = compliance_may_see_space_item(conn, {"kind": "division"}, viewer)
     by_room: dict[str, list[dict]] = {}
@@ -68,7 +69,9 @@ def _readable(conn, rows: list[dict], viewer: str) -> tuple[set[str], bool]:
             by_room.setdefault(r["space_id"], []).append(r)
     for space_id, runs in by_room.items():
         since = member[space_id] if runs[0]["space_kind"] == "private" else 0
-        hidden = hidden_thread_roots(conn, {"space_id": space_id}, since, mine, (r["thread_root_id"] for r in runs))
+        hidden = hidden_thread_roots(
+            conn, {"space_id": space_id}, since, mine, (r["thread_root_id"] for r in runs)
+        )
         out |= {
             r["task_id"]
             for r in runs
@@ -86,15 +89,15 @@ def _view(r: dict, may_open: bool, oversight: bool) -> dict[str, Any]:
     )  # fmt: skip
     overseen = oversight and r["space_kind"] == "division"
     readable = may_open or overseen
-    # A room's name can give away the deal it is about, and not everybody is shown a division's rooms either.
     named = overseen or r["joined_epoch"] is not None
     prompt = " ".join((r["prompt"] or "").split())
     return {
         **{k: r[k] for k in keys},
         "space_name": r["space_name"] if named else None,
-        # The run's own page is for members of its room.
         "can_open": may_open,
-        "prompt": (prompt[:MAX_PROMPT] + ("…" if len(prompt) > MAX_PROMPT else "")) if readable and prompt else None,
+        "prompt": (prompt[:MAX_PROMPT] + ("…" if len(prompt) > MAX_PROMPT else ""))
+        if readable and prompt
+        else None,
     }
 
 
@@ -124,17 +127,20 @@ def build_runs_router(db: Database) -> APIRouter:
                 raise HTTPException(404, "unknown run")
             if task["status"] != "running":
                 raise HTTPException(409, "this run is already over")
-            # Who stopped somebody else's run, and why: the task itself only says that it was cancelled. Nothing but the
-            # audit ledger needs to know, so that is where it is written.
             conn.execute(
                 """insert into audit_event (stream, record_id, op, record)
                    values ('run_stop', %(task)s, 'insert', jsonb_build_object(
                      'task_id', %(task)s::text, 'space_id', %(space)s::text, 'requested_by', %(asked)s::text,
                      'stopped_by', %(by)s::text, 'reason', %(why)s::text, 'stopped_at', now()))""",
-                {"task": task_id, "space": task["space_id"], "asked": task["requested_by"], "by": body.actor, "why": reason},
+                {
+                    "task": task_id,
+                    "space": task["space_id"],
+                    "asked": task["requested_by"],
+                    "by": body.actor,
+                    "why": reason,
+                },
             )
             end_run(conn, task_id, "cancelled")
-            # The feature that started a background run shows this as the reason.
             conn.execute(
                 "update task set result = %s where task_id = %s and result is null",
                 (json.dumps({"error": "an administrator stopped the run"}), task_id),
@@ -146,10 +152,17 @@ def build_runs_router(db: Database) -> APIRouter:
                 ).fetchone()
                 link = f"/spaces/{task['space_id']}" + (f"/messages/{card['message_id']}" if card else "")
                 notify(
-                    conn, [task["requested_by"]], kind="run.stopped", title=f"{admin['display_name']} stopped your agent run",
-                    body=reason, link=link, space_id=task["space_id"], epoch=task["epoch"],
-                    source={"task_id": task_id}, dedupe_key=f"run-stopped:{task_id}",
-                )  # fmt: skip
+                    conn,
+                    [task["requested_by"]],
+                    kind="run.stopped",
+                    title=f"{admin['display_name']} stopped your agent run",
+                    body=reason,
+                    link=link,
+                    space_id=task["space_id"],
+                    epoch=task["epoch"],
+                    source={"task_id": task_id},
+                    dedupe_key=f"run-stopped:{task_id}",
+                )
         return {"task_id": task_id, "status": "cancelled"}
 
     return router

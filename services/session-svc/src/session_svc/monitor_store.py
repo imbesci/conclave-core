@@ -235,7 +235,11 @@ def summaries(conn, monitors: list[dict], scopes: dict[str, Viewer]) -> list[dic
         }
         values = last_values(conn, m["monitor_id"], scope.min_epoch, scope.permitted, ceiling=scope.max_epoch)
         needs_start = any(c.get("since") == "baseline" for c in m["conditions"])
-        starts = first_values(conn, m, scope.min_epoch, scope.permitted, ceiling=scope.max_epoch) if needs_start else {}
+        starts = (
+            first_values(conn, m, scope.min_epoch, scope.permitted, ceiling=scope.max_epoch)
+            if needs_start
+            else {}
+        )
         cells = []
         for s in m["subjects"]:
             for f in m["figures"]:
@@ -247,16 +251,17 @@ def summaries(conn, monitors: list[dict], scopes: dict[str, Viewer]) -> list[dic
                 held = _breached(m, *key, good, starts.get(key))
                 cell = _reading_out(good or seen, held)
                 if good and seen["reading_id"] != good["reading_id"]:
-                    # Keep showing the last confirmed value, and say the newer look didn't confirm one.
                     cell["newer_problem"] = seen["problem"]
                     cell["tried_at"] = seen["created_at"]
                 cells.append(cell)
         checks = [
             c
             for c in conn.execute(
-                "select * from monitor_check where monitor_id = %s order by created_at desc limit 10", (m["monitor_id"],)
+                "select * from monitor_check where monitor_id = %s order by created_at desc limit 10",
+                (m["monitor_id"],),
             ).fetchall()
-            if c["status"] == "running" or scope.may_read({**c, "epoch": 0 if c["epoch"] is None else c["epoch"]})
+            if c["status"] == "running"
+            or scope.may_read({**c, "epoch": 0 if c["epoch"] is None else c["epoch"]})
         ]
         last_alert = conn.execute(
             """select summary, created_at from monitor_alert
@@ -322,12 +327,16 @@ def detail(conn, m: dict, scope: Viewer) -> dict[str, Any]:
         history.setdefault((r["subject_id"], r["figure_id"]), []).append(r)
     out["history"] = [
         {
-            "subject": s["id"], "figure": f["id"],
+            "subject": s["id"],
+            "figure": f["id"],
             "limits": _limits(m, s["id"], f["id"], rules.from_row(points[-1])),
             "points": [
                 {
-                    "at": p["created_at"], "value": float(p["value"]) if p["value"] is not None else None,
-                    "shown": p["shown"], "kind": p["kind"], "as_of": p["as_of"],
+                    "at": p["created_at"],
+                    "value": float(p["value"]) if p["value"] is not None else None,
+                    "shown": p["shown"],
+                    "kind": p["kind"],
+                    "as_of": p["as_of"],
                 }
                 for p in points
             ],
@@ -335,7 +344,7 @@ def detail(conn, m: dict, scope: Viewer) -> dict[str, Any]:
         for s in m["subjects"]
         for f in m["figures"]
         if (points := history.get((s["id"], f["id"])))
-    ]  # fmt: skip
+    ]
     out["alerts"] = conn.execute(
         """select alert_id, subject_id as subject, figure_id as figure, condition_id as condition, summary, evidence,
                   created_at

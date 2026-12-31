@@ -19,7 +19,7 @@ from .epochs import epoch_info
 from .mentions import CHAT_ROLES, decide_audience
 from .viewer_access import room_scope, visible_artifact, visible_thread
 
-MAX_NAMED = 100  # people named one by one; the notice says how many there are in all
+MAX_NAMED = 100
 
 
 class AddressIn(BaseModel):
@@ -68,7 +68,11 @@ def add_thread_summaries(
     compute_counts: bool = False,
 ) -> list[dict]:
     """Give each message with replies its reply count, last reply (who and when), participants, and viewer's read position."""
-    roots = [r["message_id"] for r in rows] if compute_counts else [r["message_id"] for r in rows if r.get("reply_count")]
+    roots = (
+        [r["message_id"] for r in rows]
+        if compute_counts
+        else [r["message_id"] for r in rows if r.get("reply_count")]
+    )
     if not roots:
         return rows
     found = {
@@ -161,7 +165,9 @@ def build_threads_router(db: Database) -> APIRouter:
             space, _min_epoch, _mine = room_scope(conn, space_id, body.author)
             if body.role is not None and body.role not in CHAT_ROLES:
                 raise HTTPException(400, "unknown agent role")
-            root = require_thread(conn, space, body.thread_root_id, body.author) if body.thread_root_id else None
+            root = (
+                require_thread(conn, space, body.thread_root_id, body.author) if body.thread_root_id else None
+            )
             unique_aids = list(dict.fromkeys(body.artifact_ids))
             min_art_epoch: int | None = None
             file_labels_set: set[int] = set()
@@ -202,10 +208,14 @@ def build_threads_router(db: Database) -> APIRouter:
                 )
 
                 thread_epoch_hidden = [
-                    m for m in others if thread_prejoin and thread_epoch is not None and m["joined_epoch"] > thread_epoch
+                    m
+                    for m in others
+                    if thread_prejoin and thread_epoch is not None and m["joined_epoch"] > thread_epoch
                 ]
                 file_epoch_hidden = [
-                    m for m in others if file_prejoin and min_art_epoch is not None and m["joined_epoch"] > min_art_epoch
+                    m
+                    for m in others
+                    if file_prejoin and min_art_epoch is not None and m["joined_epoch"] > min_art_epoch
                 ]
                 thread_label_hidden = [m for m in others if m["principal_id"] in cannot_read_thread]
                 file_label_hidden = [m for m in others if m["principal_id"] in cannot_read_files]
@@ -229,7 +239,9 @@ def build_threads_router(db: Database) -> APIRouter:
                     f_blocked = file_prejoin or file_agent_label_blocked
                     if not has_label_restriction:
                         if thread_hidden and file_hidden:
-                            if [p["principal_id"] for p in thread_hidden] == [p["principal_id"] for p in file_hidden]:
+                            if [p["principal_id"] for p in thread_hidden] == [
+                                p["principal_id"] for p in file_hidden
+                            ]:
                                 who_str = _format_people_names([p["display_name"] for p in hidden_from])
                                 attachment_notice = (
                                     f"The agent can't read the start of this thread or open {file_noun}, "
@@ -251,9 +263,7 @@ def build_threads_router(db: Database) -> APIRouter:
                             )
                         elif file_hidden:
                             who_str = _format_people_names([p["display_name"] for p in file_hidden])
-                            attachment_notice = (
-                                f"The agent can't open this here, because {file_noun_is} from before {who_str} joined."
-                            )
+                            attachment_notice = f"The agent can't open this here, because {file_noun_is} from before {who_str} joined."
                         elif thread_prejoin:
                             attachment_notice = (
                                 "The agent can't read the start of this thread, because room membership changed after it started. "
@@ -270,52 +280,40 @@ def build_threads_router(db: Database) -> APIRouter:
                             "to what it's based on. Include what it needs in your question."
                         )
                     elif f_blocked:
-                        attachment_notice = (
-                            f"The agent can't open {file_noun} here, because not everyone in this room has access to it."
-                        )
+                        attachment_notice = f"The agent can't open {file_noun} here, because not everyone in this room has access to it."
                 else:
                     if not has_label_restriction:
                         if thread_hidden and file_hidden:
-                            if [p["principal_id"] for p in thread_hidden] == [p["principal_id"] for p in file_hidden]:
+                            if [p["principal_id"] for p in thread_hidden] == [
+                                p["principal_id"] for p in file_hidden
+                            ]:
                                 who_str = _format_people_names([p["display_name"] for p in hidden_from])
-                                attachment_notice = (
-                                    f"{who_str} won't see this reply, because this thread and {file_noun} are from before they joined."
-                                )
-                            elif min_art_epoch is not None and thread_epoch is not None and min_art_epoch < thread_epoch:
+                                attachment_notice = f"{who_str} won't see this reply, because this thread and {file_noun} are from before they joined."
+                            elif (
+                                min_art_epoch is not None
+                                and thread_epoch is not None
+                                and min_art_epoch < thread_epoch
+                            ):
                                 who_str = _format_people_names([p["display_name"] for p in file_hidden])
-                                attachment_notice = (
-                                    f"{who_str} won't see this reply, because {file_noun_is} from before they joined."
-                                )
+                                attachment_notice = f"{who_str} won't see this reply, because {file_noun_is} from before they joined."
                             else:
                                 who_str = _format_people_names([p["display_name"] for p in thread_hidden])
-                                attachment_notice = (
-                                    f"{who_str} won't see this reply, because this thread started before they joined."
-                                )
+                                attachment_notice = f"{who_str} won't see this reply, because this thread started before they joined."
                         elif thread_hidden:
                             who_str = _format_people_names([p["display_name"] for p in thread_hidden])
-                            attachment_notice = (
-                                f"{who_str} won't see this reply, because this thread started before they joined."
-                            )
+                            attachment_notice = f"{who_str} won't see this reply, because this thread started before they joined."
                         elif file_hidden:
                             who_str = _format_people_names([p["display_name"] for p in file_hidden])
-                            attachment_notice = (
-                                f"{who_str} won't see this message, because {file_noun_is} from before they joined."
-                            )
+                            attachment_notice = f"{who_str} won't see this message, because {file_noun_is} from before they joined."
                     elif hidden_from:
                         who_str = _format_people_names([p["display_name"] for p in hidden_from])
                         reply_word = "reply" if root is not None else "message"
                         if thread_hidden and file_hidden:
-                            attachment_notice = (
-                                f"{who_str} won't see this {reply_word}, because they don't have access to this thread or {file_noun}."
-                            )
+                            attachment_notice = f"{who_str} won't see this {reply_word}, because they don't have access to this thread or {file_noun}."
                         elif thread_hidden:
-                            attachment_notice = (
-                                f"{who_str} won't see this {reply_word}, because they don't have access to what this thread is based on."
-                            )
+                            attachment_notice = f"{who_str} won't see this {reply_word}, because they don't have access to what this thread is based on."
                         elif file_hidden:
-                            attachment_notice = (
-                                f"{who_str} won't see this {reply_word}, because they don't have access to {file_noun}."
-                            )
+                            attachment_notice = f"{who_str} won't see this {reply_word}, because they don't have access to {file_noun}."
 
             return {
                 **decision,

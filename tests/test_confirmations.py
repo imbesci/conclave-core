@@ -21,20 +21,47 @@ class Desk(World):
     def __init__(self, apps) -> None:
         super().__init__(apps)
         self.role = f"starter{uuid.uuid4().hex[:6]}"
-        # Version 0 of the lead, which starts in the new session, gives way to the one that any other test registers.
-        for role, version, tools in ((self.role, 1, [TOOL, "actions.email_send"]), ("lead", 0, ["store1.search", TOOL])):
-            ok(self.s.post("/v1/agent-definitions", json={"role": role, "version": version, "tools": tools, "description": "t"}))
+        for role, version, tools in (
+            (self.role, 1, [TOOL, "actions.email_send"]),
+            ("lead", 0, ["store1.search", TOOL]),
+        ):
+            ok(
+                self.s.post(
+                    "/v1/agent-definitions",
+                    json={"role": role, "version": version, "tools": tools, "description": "t"},
+                )
+            )
         self.mine = self.f.space(self.id("ivy"), name="Ivy alone", kind="personal")
         self.shared = self.make_room("Shared", "ivy", "joe")
 
     def run(self, room: str | None = None, who: str = "ivy") -> str:
         return self.f.task(room or self.mine, self.id(who), role=self.role)["task_id"]
 
-    def gate(self, task: str, title: str = "Covenant review", brief: str = "Check the reset dates.", call: str = "c1", **kw) -> dict:
-        body = {"task_id": task, "tool": TOOL, "args": {"title": title, "brief": brief}, "call_id": call, **kw}
+    def gate(
+        self,
+        task: str,
+        title: str = "Covenant review",
+        brief: str = "Check the reset dates.",
+        call: str = "c1",
+        **kw,
+    ) -> dict:
+        body = {
+            "task_id": task,
+            "tool": TOOL,
+            "args": {"title": title, "brief": brief},
+            "call_id": call,
+            **kw,
+        }
         return ok(self.s.post("/v1/tasks/check-tool-approval", json=body))
 
-    def start(self, task: str, title: str = "Covenant review", brief: str = "Check the reset dates.", call: str = "c1", status: int = 200):
+    def start(
+        self,
+        task: str,
+        title: str = "Covenant review",
+        brief: str = "Check the reset dates.",
+        call: str = "c1",
+        status: int = 200,
+    ):
         body = {"title": title, "brief": brief, "call_id": call}
         return ok(self.s.post(f"/v1/tasks/{task}/conclave/start-session", json=body), status)
 
@@ -46,10 +73,15 @@ class Desk(World):
         return self.s.get(f"/v1/approvals/{approval}", params={"viewer": self.id(who)})
 
     def inbox(self, who: str) -> set[str]:
-        return {a["approval_id"] for a in ok(self.s.get("/v1/inbox", params={"principal_id": self.id(who)}))["approvals"]}
+        return {
+            a["approval_id"]
+            for a in ok(self.s.get("/v1/inbox", params={"principal_id": self.id(who)}))["approvals"]
+        }
 
     def sessions(self, who: str = "ivy") -> int:
-        return self.f.sql("select count(*) as n from space where created_by = %s and kind = 'personal'", self.id(who))[0]["n"]
+        return self.f.sql(
+            "select count(*) as n from space where created_by = %s and kind = 'personal'", self.id(who)
+        )[0]["n"]
 
     def cards(self, room: str, who: str) -> list[dict]:
         rows = ok(self.s.get(f"/v1/spaces/{room}/messages", params={"viewer": self.id(who)}))
@@ -63,7 +95,6 @@ class Desk(World):
 def d(apps):
     desk = Desk(apps)
     yield desk
-    # What was started here waits for the agents service, which other tests play.
     desk.f.sql("update agent_launch set status = 'cancelled' where requested_by = %s", desk.id("ivy"))
 
 
@@ -73,17 +104,41 @@ def senior(d):
     tag = uuid.uuid4().hex[:6]
     div, other, role = f"div{tag}", f"oth{tag}", f"role_{tag}"
     for x in (div, other):
-        ok(d.s.post("/v1/divisions", json={"actor": "system", "division_id": x, "display_name": x, "group_ids": [d.group]}))
+        ok(
+            d.s.post(
+                "/v1/divisions",
+                json={"actor": "system", "division_id": x, "display_name": x, "group_ids": [d.group]},
+            )
+        )
     d.f.sql("insert into access_role (role_id, name) values (%s, %s)", role, f"Desk head {tag}")
-    room = d.f.space(d.id("ivy"), [d.id("kim")], name=f"Desk {tag}", kind="division", admission=[[d.group]], division_id=div)
+    room = d.f.space(
+        d.id("ivy"),
+        [d.id("kim")],
+        name=f"Desk {tag}",
+        kind="division",
+        admission=[[d.group]],
+        division_id=div,
+    )
 
     class S:
         def give(self, who: str, scope: str = div) -> None:
-            d.f.sql("insert into principal_role (principal_id, role, scope_id, granted_by) values (%s, %s, %s, 'system')", d.id(who), role, scope)
+            d.f.sql(
+                "insert into principal_role (principal_id, role, scope_id, granted_by) values (%s, %s, %s, 'system')",
+                d.id(who),
+                role,
+                scope,
+            )
 
         def rule(self, tool: str = TOOL, stages: list | None = None, status: int = 200, **kw):
-            body = {"actor": "system", "name": f"Rule {tag}", "owner_tier": "division", "division_id": div, "tool_pattern": tool,
-                    "stages": stages or [{"role": "access_role", "role_id": role}], **kw}
+            body = {
+                "actor": "system",
+                "name": f"Rule {tag}",
+                "owner_tier": "division",
+                "division_id": div,
+                "tool_pattern": tool,
+                "stages": stages or [{"role": "access_role", "role_id": role}],
+                **kw,
+            }
             return ok(d.s.post("/v1/approval-policies", json=body), status)
 
     s = S()
@@ -92,8 +147,6 @@ def senior(d):
     d.f.sql("delete from approval_policy where division_id = %s", div)
 
 
-# ---------------------------------------------------------------- starting a session
-
 def test_nothing_happens_until_the_person_confirms_and_then_exactly_once(d):
     before, task = d.sessions(), d.run()
     assert "confirmed" in d.start(task, status=403)["detail"]
@@ -101,7 +154,10 @@ def test_nothing_happens_until_the_person_confirms_and_then_exactly_once(d):
     assert gate["status"] == "approval_required" and [s["role"] for s in gate["stages"]] == ["requester"]
     d.start(task, status=403)
     seen = ok(d.read(gate["approval_id"], "ivy"))["summary"]
-    assert seen["confirm"]["text"] == "Check the reset dates." and ["Title", "Covenant review"] in seen["confirm"]["fields"]
+    assert (
+        seen["confirm"]["text"] == "Check the reset dates."
+        and ["Title", "Covenant review"] in seen["confirm"]["fields"]
+    )
     assert gate["approval_id"] in d.inbox("ivy") and d.sessions() == before
 
     d.decide(gate["approval_id"])
@@ -113,12 +169,22 @@ def test_nothing_happens_until_the_person_confirms_and_then_exactly_once(d):
     space = d.f.sql("select * from space where space_id = %s", new)[0]
     assert (space["kind"], space["name"], space["created_by"]) == ("personal", "Covenant review", d.id("ivy"))
     asked = d.f.sql("select * from message where space_id = %s and kind = 'task'", new)
-    assert len(asked) == 1 and asked[0]["body"] == {"prompt": "Check the reset dates.", "role": "lead", "by_agent": True}
+    assert len(asked) == 1 and asked[0]["body"] == {
+        "prompt": "Check the reset dates.",
+        "role": "lead",
+        "by_agent": True,
+    }
     launch = d.f.sql("select * from agent_launch where task_id = %s", asked[0]["task_id"])
-    assert len(launch) == 1 and launch[0]["prompt"] == "Check the reset dates." and launch[0]["requested_by"] == d.id("ivy")
+    assert (
+        len(launch) == 1
+        and launch[0]["prompt"] == "Check the reset dates."
+        and launch[0]["requested_by"] == d.id("ivy")
+    )
     made = d.f.sql("select * from agent_made where object_id = %s", new)[0]
     assert (made["made_for"], made["approval_id"]) == (d.id("ivy"), gate["approval_id"])
-    logged = d.f.sql("select * from audit_event where stream = 'agent_made' and record_id = %s", made["made_id"])
+    logged = d.f.sql(
+        "select * from audit_event where stream = 'agent_made' and record_id = %s", made["made_id"]
+    )
     assert "through an agent" in json.dumps(logged[0]["record"])
     d.done(task)
 
@@ -149,13 +215,21 @@ def test_the_room_sees_only_that_it_waits_for_somebody(d):
     assert ok(d.read(aid, "ivy"))["summary"]["args"]["brief"] == "Zebra price is 12"
     run = ok(d.s.get(f"/v1/tasks/{task}/details", params={"viewer": d.id("joe")}))
     mine = next(a for a in run["approvals"] if a["approval_id"] == aid)
-    assert mine["tool"] == "" and "zebra" not in json.dumps(run, default=str).lower() and TOOL not in json.dumps(mine, default=str)
+    assert (
+        mine["tool"] == ""
+        and "zebra" not in json.dumps(run, default=str).lower()
+        and TOOL not in json.dumps(mine, default=str)
+    )
     d.decide(aid, "joe", status=403)
     d.decide(aid)
     assert next(c for c in d.cards(d.shared, "joe") if c["approval_id"] == aid)["waiting_for"] is None
     out = d.start(task, title="Zebra exit", brief="Zebra price is 12")
     assert out == d.start(task, title="Zebra exit", brief="Zebra price is 12")
-    assert "title" not in out and "zebra" not in json.dumps(out).lower() and "[your new session](link)" in out["note"]
+    assert (
+        "title" not in out
+        and "zebra" not in json.dumps(out).lower()
+        and "[your new session](link)" in out["note"]
+    )
     new = out["link"].removeprefix("/spaces/")
     assert d.s.get(f"/v1/spaces/{new}/messages", params={"viewer": d.id("joe")}).status_code in (403, 404)
     d.done(task)
@@ -166,7 +240,10 @@ def test_no_connected_channel_hears_of_it(d):
     d.f.sql(
         """insert into channel_binding (binding_id, space_id, provider, external_channel_id, external_channel_name,
                                         signing_secret, created_by, post_approvals) values (%s, %s, 'teams', %s, 'c', 'x', %s, true)""",
-        f"b{uuid.uuid4().hex[:8]}", room, uuid.uuid4().hex, d.id("ivy"),
+        f"b{uuid.uuid4().hex[:8]}",
+        room,
+        uuid.uuid4().hex,
+        d.id("ivy"),
     )
     task = d.run(room)
     d.decide(d.gate(task)["approval_id"])
@@ -176,7 +253,21 @@ def test_no_connected_channel_hears_of_it(d):
 
 def test_the_brief_stays_as_restricted_as_what_the_agent_had_read(d):
     task = d.run()
-    ok(d.s.post(f"/v1/tasks/{task}/reads", json={"server": "docs", "items": [{"label_id": d.label, "object_ref": "doc1", "evidence": {"kind": "passage", "title": "Secret"}}]}))
+    ok(
+        d.s.post(
+            f"/v1/tasks/{task}/reads",
+            json={
+                "server": "docs",
+                "items": [
+                    {
+                        "label_id": d.label,
+                        "object_ref": "doc1",
+                        "evidence": {"kind": "passage", "title": "Secret"},
+                    }
+                ],
+            },
+        )
+    )
     d.decide(d.gate(task)["approval_id"])
     new = d.start(task)["link"].removeprefix("/spaces/")
     asked = d.f.sql("select * from message where space_id = %s and kind = 'task'", new)[0]
@@ -213,7 +304,9 @@ def test_somebody_joining_meanwhile_changes_nothing_for_the_person(d):
 def test_limits(d):
     task = d.run()
     cards = [d.gate(task, call=f"c{i}") for i in range(4)]
-    assert [c["status"] for c in cards] == ["approval_required"] * 3 + ["declined"] and "at most 3" in cards[3]["reason"]
+    assert [c["status"] for c in cards] == ["approval_required"] * 3 + ["declined"] and "at most 3" in cards[
+        3
+    ]["reason"]
     d.decide(cards[0]["approval_id"], allow=False)
     assert d.gate(task, call="c9")["status"] == "approval_required"
     d.decide(cards[1]["approval_id"])
@@ -248,7 +341,7 @@ def test_a_card_that_lapses_or_is_called_off_waits_for_nobody(d):
     task = d.run(d.shared)
     late, off = d.gate(task, call="late")["approval_id"], d.gate(task, call="off")["approval_id"]
     d.f.sql("update approval set expires_at = now() - interval '1 minute' where approval_id = %s", late)
-    d.inbox("ivy")  # reading the inbox is one of the things that lets it lapse
+    d.inbox("ivy")
     assert card(late) == {"approval_id": late, "scoped": True, "waiting_for": None}
     assert card(off)["waiting_for"]
     ok(d.s.post(f"/v1/tasks/{task}/status", json={"status": "cancelled"}))
@@ -279,10 +372,8 @@ def test_only_for_a_person_in_a_conversation_and_only_when_switched_on(d):
     d.done(task)
 
 
-# ---------------------------------------------------------------- somebody senior decides after the person
-
 def test_the_person_first_and_then_only_the_role(d, senior):
-    senior.give("dan")  # in another barrier, so never
+    senior.give("dan")
     senior.give("ivy")
     senior.give("lee")
     senior.give("joe", senior.other)
@@ -290,8 +381,13 @@ def test_the_person_first_and_then_only_the_role(d, senior):
     task = d.run(senior.room)
     gate = d.gate(task, brief="Leopard terms")
     aid = gate["approval_id"]
-    assert [(s["role"], s.get("role_name")) for s in gate["stages"]] == [("requester", None), ("access_role", senior.name)]
-    assert aid not in d.inbox("lee") and d.read(aid, "lee").status_code == 403, "not before the person has confirmed"
+    assert [(s["role"], s.get("role_name")) for s in gate["stages"]] == [
+        ("requester", None),
+        ("access_role", senior.name),
+    ]
+    assert aid not in d.inbox("lee") and d.read(aid, "lee").status_code == 403, (
+        "not before the person has confirmed"
+    )
     d.decide(aid, "lee", status=403)
     assert d.decide(aid)["status"] == "pending"
     d.start(task, brief="Leopard terms", status=403)
@@ -303,8 +399,16 @@ def test_the_person_first_and_then_only_the_role(d, senior):
     assert d.cards(senior.room, "kim")[-1]["waiting_for"] == f"somebody with the role {senior.name}"
     assert aid in d.inbox("lee")
     assert ok(d.read(aid, "lee"))["summary"]["confirm"]["text"] == "Leopard terms"
-    seen = next(a for a in ok(d.s.get("/v1/inbox", params={"principal_id": d.id("lee")}))["approvals"] if a["approval_id"] == aid)
-    listed = next(a for a in ok(d.s.get("/v1/approvals", params={"principal_id": d.id("lee")})) if a["approval_id"] == aid)
+    seen = next(
+        a
+        for a in ok(d.s.get("/v1/inbox", params={"principal_id": d.id("lee")}))["approvals"]
+        if a["approval_id"] == aid
+    )
+    listed = next(
+        a
+        for a in ok(d.s.get("/v1/approvals", params={"principal_id": d.id("lee")}))
+        if a["approval_id"] == aid
+    )
     assert seen["space_name"] is None and listed["space_name"] is None, "Lee isn't in the room"
     with d.tx() as conn:
         assert aid in str(brief_lines(conn, d.id("lee"), only=("waiting",)))
@@ -318,14 +422,22 @@ def test_told_at_once_when_nobody_can_approve(d, senior):
     senior.rule()
     task = d.run(senior.room)
     out = d.gate(task)
-    assert out["status"] == "declined" and senior.name in out["reason"] and "Nothing was done" in out["reason"]
-    assert d.f.sql("select 1 from approval where task_id = %s", task) == [] and d.cards(senior.room, "ivy") == []
+    assert (
+        out["status"] == "declined" and senior.name in out["reason"] and "Nothing was done" in out["reason"]
+    )
+    assert (
+        d.f.sql("select 1 from approval where task_id = %s", task) == [] and d.cards(senior.room, "ivy") == []
+    )
     senior.give("ivy")
     assert d.gate(task)["status"] == "declined", "never their own"
-    # Joe holds the role for the whole firm but may not read what the agent has read.
     senior.give("joe", "*")
     assert d.gate(task, call="ok")["status"] == "approval_required"
-    ok(d.s.post(f"/v1/tasks/{task}/reads", json={"server": "docs", "items": [{"label_id": d.label, "object_ref": "doc1"}]}))
+    ok(
+        d.s.post(
+            f"/v1/tasks/{task}/reads",
+            json={"server": "docs", "items": [{"label_id": d.label, "object_ref": "doc1"}]},
+        )
+    )
     assert d.gate(task, call="c3")["status"] == "declined"
     senior.give("kim")
     aid = d.gate(task, call="c3")["approval_id"]
@@ -357,7 +469,9 @@ def test_a_run_without_a_person_needs_a_role_holder_who_may_authorize_actions(d,
     d.f.sql("update principal set can_act = false where principal_id = %s", d.id("lee"))
     bot = d.f.principal(f"bot{senior.role}", "Desk bot", groups=[d.group])
     d.f.sql("update principal set is_service = true, can_act = false where principal_id = %s", bot)
-    d.f.sql("insert into space_member (space_id, principal_id, joined_epoch) values (%s, %s, 1)", senior.room, bot)
+    d.f.sql(
+        "insert into space_member (space_id, principal_id, joined_epoch) values (%s, %s, 1)", senior.room, bot
+    )
     tid = d.run(senior.room)
     d.f.sql("update task set requested_by = %s where task_id = %s", bot, tid)
     try:
@@ -366,12 +480,18 @@ def test_a_run_without_a_person_needs_a_role_holder_who_may_authorize_actions(d,
             role = {"role": "access_role", "role_id": senior.role, "division_id": senior.div}
 
             def nobody(*stages, authorized_by=None):
-                asked = {"stages": new_stages(conn, list(stages)), "approver": bot, "authorized_by": authorized_by}
+                asked = {
+                    "stages": new_stages(conn, list(stages)),
+                    "approver": bot,
+                    "authorized_by": authorized_by,
+                }
                 return nobody_for(conn, asked, task=task)
 
             assert senior.name in nobody(role) and senior.name in nobody({"role": "compliance"}, role)
-            # Once somebody who may authorize actions has decided, or will before them, the role is enough.
-            assert nobody(role, authorized_by=d.id("ivy")) is None and nobody({"role": "space_member"}, role) is None
+            assert (
+                nobody(role, authorized_by=d.id("ivy")) is None
+                and nobody({"role": "space_member"}, role) is None
+            )
             asked = {"task_id": tid, "approver": bot, "stages": new_stages(conn, [role]), "current_stage": 0}
             assert not can_decide_approval_stage(conn, asked, d.id("lee"))[0]
             assert can_decide_approval_stage(conn, {**asked, "authorized_by": d.id("ivy")}, d.id("lee"))[0]
@@ -385,9 +505,15 @@ def test_a_run_without_a_person_needs_a_role_holder_who_may_authorize_actions(d,
 def test_two_roles_need_two_people(d, senior):
     second = f"{senior.role}_b"
     d.f.sql("insert into access_role (role_id, name) values (%s, %s)", second, f"Second {second}")
-    d.f.sql("insert into principal_role (principal_id, role, scope_id, granted_by) values (%s, %s, '*', 'system')", d.id("lee"), second)
+    d.f.sql(
+        "insert into principal_role (principal_id, role, scope_id, granted_by) values (%s, %s, '*', 'system')",
+        d.id("lee"),
+        second,
+    )
     senior.give("lee")
-    senior.rule(stages=[{"role": "access_role", "role_id": senior.role}, {"role": "access_role", "role_id": second}])
+    senior.rule(
+        stages=[{"role": "access_role", "role_id": senior.role}, {"role": "access_role", "role_id": second}]
+    )
     task = d.run(senior.room)
     assert "more people" in d.gate(task)["reason"]
     senior.give("joe")
@@ -403,7 +529,11 @@ def test_a_role_rule_on_any_other_tool_also_asks_the_person_first(d, senior):
     senior.give("lee")
     senior.rule("actions.email_send")
     task = d.run(senior.room)
-    mail = {"task_id": task, "tool": "actions.email_send", "args": {"to": [d.id("kim")], "subject": "s", "body": "b"}}
+    mail = {
+        "task_id": task,
+        "tool": "actions.email_send",
+        "args": {"to": [d.id("kim")], "subject": "s", "body": "b"},
+    }
     out = ok(d.s.post("/v1/tasks/check-tool-approval", json=mail))
     assert [s["role"] for s in out["stages"]] == ["requester", "access_role"]
     d.decide(out["approval_id"])
@@ -415,7 +545,9 @@ def test_a_role_rule_on_any_other_tool_also_asks_the_person_first(d, senior):
 def test_rules_name_a_role_that_exists_and_keep_it(d, senior):
     senior.rule(stages=[{"role": "access_role"}], status=400)
     senior.rule(stages=[{"role": "access_role", "role_id": "nope"}], status=404)
-    senior.rule(stages=[{"role": "access_role", "role_id": senior.role, "division_id": senior.other}], status=403)
+    senior.rule(
+        stages=[{"role": "access_role", "role_id": senior.role, "division_id": senior.other}], status=403
+    )
     made = senior.rule()
     d.f.principal("sue", "Sue Admin")
     d.f.role(d.id("sue"), "super_admin")
@@ -423,7 +555,9 @@ def test_rules_name_a_role_that_exists_and_keep_it(d, senior):
     assert gone().status_code == 409
     assert d.s.get("/v1/approval-policies/roles", params={"viewer": d.id("joe")}).status_code == 403
     senior.give("lee")
-    listed = {r["role_id"]: r for r in ok(d.s.get("/v1/approval-policies/roles", params={"viewer": d.id("sue")}))}
+    listed = {
+        r["role_id"]: r for r in ok(d.s.get("/v1/approval-policies/roles", params={"viewer": d.id("sue")}))
+    }
     assert listed[senior.role]["holders"] == {senior.div: 1} and "division_admin" in listed
     ok(d.s.delete(f"/v1/approval-policies/{made['policy_id']}", params={"actor": d.id("sue")}))
     assert gone().status_code == 200

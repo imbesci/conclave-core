@@ -65,10 +65,10 @@ def set_tx_trace_context(
     tp = traceparent or ""
     with suppress_tracing():
         conn.execute(
-            "select set_config('conclave.trace_id', %s, true), "
-            "set_config('conclave.traceparent', %s, true)",
+            "select set_config('conclave.trace_id', %s, true), set_config('conclave.traceparent', %s, true)",
             (tid, tp),
         )
+
 
 IDLE_IN_TRANSACTION_MS = 5 * 60 * 1000
 
@@ -108,7 +108,7 @@ def connect_url() -> str:
 
 _RDS_TOKEN_LOCK = threading.Lock()
 _RDS_TOKEN_CACHE: dict[tuple[str, int, str, str], tuple[str, float]] = {}
-_RDS_TOKEN_TTL_SECONDS = 600.0  # RDS IAM auth tokens stay valid for 15 minutes (900s)
+_RDS_TOKEN_TTL_SECONDS = 600.0
 
 
 @functools.cache
@@ -148,7 +148,7 @@ class IamConnection(psycopg.Connection):
     """Asks RDS for a cached (10m) IAM auth token for every new connection (evicts & retries once on auth failure)."""
 
     @classmethod
-    def connect(cls, conninfo: str = "", **kwargs: Any):  # type: ignore[override]
+    def connect(cls, conninfo: str = "", **kwargs: Any):
         kw = {**kwargs, "password": _iam_password()}
         kw.setdefault("sslmode", "require")
         try:
@@ -165,15 +165,24 @@ class IamConnection(psycopg.Connection):
 class Database:
     """A small pool wrapper. Every connection returns rows as dicts."""
 
-    def __init__(self, url: str | None = None, min_size: int | None = None, max_size: int | None = None) -> None:
+    def __init__(
+        self, url: str | None = None, min_size: int | None = None, max_size: int | None = None
+    ) -> None:
         self.url = url or connect_url()
-        eff_min = min_size if min_size is not None else max(1, int(os.environ.get("CONCLAVE_DB_POOL_MIN", "1")))
-        eff_max = max_size if max_size is not None else max(eff_min, int(os.environ.get("CONCLAVE_DB_POOL_MAX", "20")))
+        eff_min = (
+            min_size if min_size is not None else max(1, int(os.environ.get("CONCLAVE_DB_POOL_MIN", "1")))
+        )
+        eff_max = (
+            max_size
+            if max_size is not None
+            else max(eff_min, int(os.environ.get("CONCLAVE_DB_POOL_MAX", "20")))
+        )
         kwargs: dict[str, Any] = {"row_factory": dict_row, "autocommit": False}
         if "options=" not in self.url:
-            # A connection left open in the middle of a transaction holds its locks and every event behind it.
             kwargs["options"] = f"-c idle_in_transaction_session_timeout={IDLE_IN_TRANSACTION_MS}"
-        connection_class = IamConnection if os.environ.get("CONCLAVE_APP_DB_IAM") == "1" else psycopg.Connection
+        connection_class = (
+            IamConnection if os.environ.get("CONCLAVE_APP_DB_IAM") == "1" else psycopg.Connection
+        )
         self.pool = ConnectionPool(
             self.url,
             min_size=eff_min,
@@ -222,7 +231,7 @@ class Database:
                 for fn in hooks:
                     try:
                         fn()
-                    except Exception as exc:  # noqa: BLE001 - post-commit listeners must not break committed writes
+                    except Exception as exc:
                         log.debug("after_commit hook error: %s", exc)
 
     def one(self, sql: str, *params: Any) -> dict | None:

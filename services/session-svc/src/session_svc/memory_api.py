@@ -83,8 +83,6 @@ from .stage_approval import CancelRequestIn, NotifyReminderIn
 from .uploads import _room_file_min_epoch
 from .viewer_access import require_active_principal, room_scope, visible_task
 
-# ---------------------------------------------------------------- Request Schemas
-
 
 class UserMemoryCreateIn(BaseModel):
     actor: str = Field(min_length=1, max_length=120)
@@ -227,15 +225,14 @@ class EmbeddingBatchIn(BaseModel):
     run_backfill: bool = False
 
 
-# ---------------------------------------------------------------- Helpers
-
-
 def _can_edit_memory(conn, mem: dict[str, Any], actor: str) -> bool:
     scope = mem["scope"]
     if scope in ("personal", "session"):
         return mem.get("owner_id") == actor
     if scope == "space":
-        sp = conn.execute("select kind, division_id, closed_by from space where space_id = %s", (mem["space_id"],)).fetchone()
+        sp = conn.execute(
+            "select kind, division_id, closed_by from space where space_id = %s", (mem["space_id"],)
+        ).fetchone()
         if not sp or sp.get("closed_by"):
             return False
         if mem["created_by"] == actor:
@@ -280,7 +277,9 @@ def _lock_root_task(conn, root_task_id: str) -> None:
     conn.execute("select task_id from task where task_id = %s for update", (root_task_id,))
 
 
-def _claim_tool_call(conn, task_id: str, root_task_id: str, call_id: str, tool: str) -> tuple[bool, dict[str, Any] | None]:
+def _claim_tool_call(
+    conn, task_id: str, root_task_id: str, call_id: str, tool: str
+) -> tuple[bool, dict[str, Any] | None]:
     """Atomically claim a tool call idempotency slot BEFORE running mutations (M10).
 
     Returns ``(True, None)`` if claimed by this transaction, or ``(False, cached_response)`` if already run.
@@ -351,7 +350,9 @@ def _check_memory_task_policy(conn, task: dict, space: dict, tool: str) -> None:
     require_promoted_tool_approval(conn, task, tool)
 
 
-def _maybe_redact_inaccessible_requester_view(conn, rd: dict[str, Any], viewer: str, can_dec: bool) -> dict[str, Any]:
+def _maybe_redact_inaccessible_requester_view(
+    conn, rd: dict[str, Any], viewer: str, can_dec: bool
+) -> dict[str, Any]:
     """Low-4: If a non-approver requester lost read access to the source memory, blank frozen snapshot fields."""
     if can_dec or rd.get("requested_by") != viewer:
         return rd
@@ -379,8 +380,6 @@ def _require_memory_enabled(conn, principal_id: str, space_id: str | None = None
 def build_memory_router(db: Database) -> APIRouter:
     router = APIRouter()
 
-    # ================================================================ 1. Governance Hub CRUD
-
     @router.get("/v1/memories")
     def list_governed_memories(
         viewer: str,
@@ -393,7 +392,6 @@ def build_memory_router(db: Database) -> APIRouter:
     ) -> dict[str, Any]:
         """List all memories visible to ``viewer`` across personal, shared, session, space, and division scopes."""
         cap = max(1, min(limit, 300))
-        # M7: Embed Governance Hub search query OUTSIDE DB tx (local ONNX only to avoid leaking search terms externally).
         q_vec, q_model_id = (
             embed_query_outside_tx(db, q.strip(), allow_external_egress=False)
             if (q and q.strip())
@@ -405,7 +403,6 @@ def build_memory_router(db: Database) -> APIRouter:
             expire_wall_crossings(conn, principal_id=viewer)
             mine = set(viewer_permitted(conn, viewer))
             v_divs = member_divisions(conn, viewer, person=person)
-            # M13: Even for memory.manage admins, enforce ethical-wall barrier checks on every division!
             managed_divs = permission_scopes(conn, viewer, "memory.manage")
             cand_managed = (
                 {r["division_id"] for r in conn.execute("select division_id from division").fetchall()}
@@ -439,8 +436,11 @@ def build_memory_router(db: Database) -> APIRouter:
                         continue
                     if not label_set_readable(rd.get("label_ids") or [], mine):
                         continue
-                    # M2: Non-editors can NEVER view removed/expired/superseded memories!
-                    if non_standard_status and rd["status"] not in ("active", "candidate") and not _can_edit_memory(conn, rd, viewer):
+                    if (
+                        non_standard_status
+                        and rd["status"] not in ("active", "candidate")
+                        and not _can_edit_memory(conn, rd, viewer)
+                    ):
                         continue
                     rd["effective_scope"] = eff_scope_override or rd["scope"]
                     if rd.get("space_id") and rd["space_id"] in memberships:
@@ -493,9 +493,10 @@ def build_memory_router(db: Database) -> APIRouter:
                     )
 
             if want_scope in (None, "space") and memberships:
-                target_spaces = [space_id] if (space_id and space_id in memberships) else list(memberships.keys())
+                target_spaces = (
+                    [space_id] if (space_id and space_id in memberships) else list(memberships.keys())
+                )
                 if target_spaces:
-                    # M9: Push private-room joined_epoch check directly into SQL BEFORE limit!
                     rows = conn.execute(
                         """
                         select m.*, coalesce(p.display_name, m.created_by) as created_by_name,
@@ -516,9 +517,15 @@ def build_memory_router(db: Database) -> APIRouter:
                     ).fetchall()
                     for r in rows:
                         rd = dict(r)
-                        if rd["memory_id"] in seen_ids or not label_set_readable(rd.get("label_ids") or [], mine):
+                        if rd["memory_id"] in seen_ids or not label_set_readable(
+                            rd.get("label_ids") or [], mine
+                        ):
                             continue
-                        if non_standard_status and rd["status"] not in ("active", "candidate") and not _can_edit_memory(conn, rd, viewer):
+                        if (
+                            non_standard_status
+                            and rd["status"] not in ("active", "candidate")
+                            and not _can_edit_memory(conn, rd, viewer)
+                        ):
                             continue
                         rd["effective_scope"] = "space"
                         items.append(rd)
@@ -541,7 +548,6 @@ def build_memory_router(db: Database) -> APIRouter:
                 )
 
             if want_scope in (None, "shared"):
-                # M4: Enforce active non-service owner AND barrier compatibility on shared memories!
                 sh_rows = conn.execute(
                     """
                     select m.*, sh.share_id, sh.status as share_status, sh.owner_id as share_owner_id,
@@ -593,7 +599,7 @@ def build_memory_router(db: Database) -> APIRouter:
                 )
                 items = ranked
             else:
-                items.sort(key=lambda m: (m.get("updated_at") or m.get("created_at")), reverse=True)
+                items.sort(key=lambda m: m.get("updated_at") or m.get("created_at"), reverse=True)
                 items = items[:cap]
 
             mids = [m["memory_id"] for m in items]
@@ -617,7 +623,12 @@ def build_memory_router(db: Database) -> APIRouter:
 
             enriched = [
                 _enrich_memory_row(
-                    conn, m, viewer, distinct_sessions_map=sess_map, evidence_count_map=ev_map, pending_req_map=pending_map
+                    conn,
+                    m,
+                    viewer,
+                    distinct_sessions_map=sess_map,
+                    evidence_count_map=ev_map,
+                    pending_req_map=pending_map,
                 )
                 for m in items
             ]
@@ -660,8 +671,9 @@ def build_memory_router(db: Database) -> APIRouter:
                         (body.actor, subj),
                     ).fetchone()
                     if dup:
-                        raise HTTPException(409, "An active personal memory with this subject_key already exists.")
-                # Screen text against firm DLP rules (actor-checked, no space admission).
+                        raise HTTPException(
+                            409, "An active personal memory with this subject_key already exists."
+                        )
                 labels = classify_and_check_room_content(
                     conn,
                     space={"space_id": f"personal_{body.actor}", "kind": "personal", "admission": []},
@@ -688,7 +700,6 @@ def build_memory_router(db: Database) -> APIRouter:
                 sp, _min_ep, _mine = room_scope(conn, body.space_id, body.actor, not_member_status=403)
                 if sp.get("closed_by"):
                     raise HTTPException(409, "this room is closed")
-                # L10: Validate thread_root_id cleanly instead of FK 500.
                 if body.thread_root_id:
                     valid_tr = conn.execute(
                         "select 1 from message where message_id = %s and space_id = %s",
@@ -705,7 +716,9 @@ def build_memory_router(db: Database) -> APIRouter:
                         (body.actor, sp["space_id"], body.thread_root_id, subj),
                     ).fetchone()
                     if dup:
-                        raise HTTPException(409, "An active session memory with this subject_key already exists.")
+                        raise HTTPException(
+                            409, "An active session memory with this subject_key already exists."
+                        )
                 space_id = sp["space_id"]
                 epoch_num = int(sp["current_epoch"])
                 owner_id = body.actor
@@ -730,8 +743,6 @@ def build_memory_router(db: Database) -> APIRouter:
                     raise HTTPException(409, "this room is closed")
                 space_id = sp["space_id"]
                 epoch_num = int(sp["current_epoch"])
-                # Locked Decision #8: Multi-member shared rooms require 4-eyes confirmation for team directives;
-                # plain room pins stay `data` on creation and can be upgraded via publish/upgrade request.
                 if authority == "directive" and sp["kind"] != "personal":
                     peer_cnt = conn.execute(
                         """select count(*)::int as n from space_member sm
@@ -760,7 +771,9 @@ def build_memory_router(db: Database) -> APIRouter:
             elif scope == "division":
                 if not body.division_id:
                     raise HTTPException(400, "division_id is required for division memory")
-                div = conn.execute("select * from division where division_id = %s", (body.division_id,)).fetchone()
+                div = conn.execute(
+                    "select * from division where division_id = %s", (body.division_id,)
+                ).fetchone()
                 if not div:
                     raise HTTPException(404, "unknown division")
                 if not can(conn, body.actor, "memory.manage", body.division_id):
@@ -768,7 +781,6 @@ def build_memory_router(db: Database) -> APIRouter:
                         403,
                         "Only division memory managers can create division memories directly; submit a division publication request instead.",
                     )
-                # H2: Division directives ALWAYS require governed publish_division (separation of duties + SHA-256 attestation)!
                 if authority == "directive":
                     raise HTTPException(
                         409,
@@ -776,7 +788,12 @@ def build_memory_router(db: Database) -> APIRouter:
                     )
                 dlp = classify_and_check_room_content(
                     conn,
-                    space={"space_id": f"div_check_{body.division_id}", "kind": "division", "division_id": body.division_id, "admission": []},
+                    space={
+                        "space_id": f"div_check_{body.division_id}",
+                        "kind": "division",
+                        "division_id": body.division_id,
+                        "admission": [],
+                    },
                     actor=body.actor,
                     texts=[clean_title, clean_body, *kws],
                     existing_label_ids=[],
@@ -787,7 +804,9 @@ def build_memory_router(db: Database) -> APIRouter:
                     include_space_admission=False,
                 )
                 if dlp:
-                    raise HTTPException(403, "Labelled/DLP-classified content cannot be saved as a division memory.")
+                    raise HTTPException(
+                        403, "Labelled/DLP-classified content cannot be saved as a division memory."
+                    )
                 division_id = body.division_id
                 pinned = False
 
@@ -842,7 +861,12 @@ def build_memory_router(db: Database) -> APIRouter:
             )
             if scope == "space" and space_id:
                 hub.publish_space_event(
-                    space_id, "memory", epoch=int(epoch_num or 1), vis_epoch=int(epoch_num or 1), vis_labels=labels, conn=conn
+                    space_id,
+                    "memory",
+                    epoch=int(epoch_num or 1),
+                    vis_epoch=int(epoch_num or 1),
+                    vis_labels=labels,
+                    conn=conn,
                 )
             return {**_enrich_memory_row(conn, mem, body.actor), "created_by_name": actor["display_name"]}
 
@@ -877,11 +901,8 @@ def build_memory_router(db: Database) -> APIRouter:
                 raise HTTPException(404, "unknown memory")
             mem = dict(row)
             is_editor = _can_edit_memory(conn, mem, viewer)
-            # M2: Non-editors cannot read removed/expired/superseded room notes or other memories.
             if mem["status"] not in ("active", "candidate") and not is_editor:
                 raise HTTPException(404, "unknown memory")
-            # M2: Evidence (private room names, quotes, task/message ids) and version history are strictly
-            # owner/editor-only (never exposed to share recipients or passive room/division viewers!).
             show_provenance = is_editor or (mem.get("owner_id") == viewer)
             evidence = (
                 [
@@ -956,7 +977,9 @@ def build_memory_router(db: Database) -> APIRouter:
             person = require_active_principal(conn, body.actor)
             _require_memory_enabled(conn, body.actor)
             expire_wall_crossings(conn, principal_id=body.actor)
-            row = conn.execute("select * from memory where memory_id = %s for update", (memory_id,)).fetchone()
+            row = conn.execute(
+                "select * from memory where memory_id = %s for update", (memory_id,)
+            ).fetchone()
             can_div_mgr = bool(
                 row
                 and row["scope"] == "division"
@@ -975,12 +998,28 @@ def build_memory_router(db: Database) -> APIRouter:
                 raise HTTPException(400, "memory body cannot be empty")
             new_kind = body.kind or mem["kind"]
             new_authority = body.authority or mem["authority"]
-            new_subj = normalize_subject_key(body.subject_key) if body.subject_key is not None else mem["subject_key"]
-            new_kws = clean_keywords(body.keywords) if body.keywords is not None else list(mem.get("keywords") or [])
+            new_subj = (
+                normalize_subject_key(body.subject_key)
+                if body.subject_key is not None
+                else mem["subject_key"]
+            )
+            new_kws = (
+                clean_keywords(body.keywords)
+                if body.keywords is not None
+                else list(mem.get("keywords") or [])
+            )
             assert_no_secrets(new_title, new_body, *new_kws)
             new_status = body.status or mem["status"]
-            new_opt_in = mem["shared_room_opt_in"] if body.shared_room_opt_in is None else bool(body.shared_room_opt_in)
-            new_valid_until = None if body.clear_valid_until else (body.valid_until if body.valid_until is not None else mem.get("valid_until"))
+            new_opt_in = (
+                mem["shared_room_opt_in"]
+                if body.shared_room_opt_in is None
+                else bool(body.shared_room_opt_in)
+            )
+            new_valid_until = (
+                None
+                if body.clear_valid_until
+                else (body.valid_until if body.valid_until is not None else mem.get("valid_until"))
+            )
 
             content_changed = (
                 (new_title != mem["title"])
@@ -991,7 +1030,6 @@ def build_memory_router(db: Database) -> APIRouter:
             )
             body_changed = (body.body is not None) and (new_body != mem["body"])
 
-            # H2: Division directives cannot be unilaterally edited or promoted in place (requires SoD + SHA attestation).
             if (
                 mem["scope"] == "division"
                 and new_authority == "directive"
@@ -1002,7 +1040,6 @@ def build_memory_router(db: Database) -> APIRouter:
                     "Division directives cannot be created or rewritten unilaterally. Submit an updated division publication request for peer approval.",
                 )
 
-            # Locked Decision #8 & H2: Multi-member shared rooms require 4-eyes confirmation for team-wide directives!
             if mem["scope"] == "space" and mem.get("space_id"):
                 sp = _space(conn, mem["space_id"], for_update=False)
                 if sp["kind"] != "personal":
@@ -1018,12 +1055,9 @@ def build_memory_router(db: Database) -> APIRouter:
                                 409,
                                 "Upgrading a shared-room note to a team-wide directive requires a second member's confirmation via /publish.",
                             )
-                        # H2: Any title/body/kind edit to an approved shared-room directive demotes it back to `data`
-                        # so a second member must re-confirm the new text!
                         if mem["authority"] == "directive" and content_changed:
                             new_authority = "data"
 
-            # Check duplicate active subject_key cleanly before UPDATE.
             if new_status == "active" and new_subj and mem["scope"] in ("personal", "session"):
                 if mem["scope"] == "personal":
                     dup = conn.execute(
@@ -1040,12 +1074,16 @@ def build_memory_router(db: Database) -> APIRouter:
                 if dup:
                     raise HTTPException(409, "Another active memory already uses this subject_key.")
 
-            # Re-run DLP classification on edited text.
             new_labels = list(mem.get("label_ids") or [])
             if mem["scope"] == "division":
                 dlp = classify_and_check_room_content(
                     conn,
-                    space={"space_id": f"div_check_{mem['division_id']}", "kind": "division", "division_id": mem["division_id"], "admission": []},
+                    space={
+                        "space_id": f"div_check_{mem['division_id']}",
+                        "kind": "division",
+                        "division_id": mem["division_id"],
+                        "admission": [],
+                    },
                     actor=body.actor,
                     texts=[new_title, new_body, *new_kws],
                     existing_label_ids=[],
@@ -1056,7 +1094,9 @@ def build_memory_router(db: Database) -> APIRouter:
                     include_space_admission=False,
                 )
                 if dlp:
-                    raise HTTPException(403, "DLP classified restricted content; division memories must stay unlabelled.")
+                    raise HTTPException(
+                        403, "DLP classified restricted content; division memories must stay unlabelled."
+                    )
                 new_labels = []
             elif mem.get("space_id"):
                 sp = _space(conn, mem["space_id"], for_update=False)
@@ -1086,14 +1126,12 @@ def build_memory_router(db: Database) -> APIRouter:
                     include_space_admission=False,
                 )
 
-            # M14: Clear `untrusted` ONLY when the human actually rewrote the body text (not on no-op form submits!).
             new_untrusted = (
                 False
                 if (body_changed and mem["scope"] in ("personal", "session", "space", "division"))
                 else bool(mem.get("untrusted", False))
             )
 
-            # Locked Decision #2: shared_room_opt_in allowed ONLY for unlabelled non-untrusted personal directives!
             if new_opt_in and (
                 mem["scope"] != "personal" or new_authority != "directive" or new_labels or new_untrusted
             ):
@@ -1171,11 +1209,12 @@ def build_memory_router(db: Database) -> APIRouter:
         with db.tx() as conn:
             require_active_principal(conn, body.actor)
             _require_memory_enabled(conn, body.actor)
-            row = conn.execute("select * from memory where memory_id = %s for update", (memory_id,)).fetchone()
+            row = conn.execute(
+                "select * from memory where memory_id = %s for update", (memory_id,)
+            ).fetchone()
             if not row or not can_viewer_read_memory(conn, dict(row), body.actor):
                 raise HTTPException(404, "unknown memory")
             mem = dict(row)
-            # H1: Strictly restrict /confirm to personal/session candidates owned by actor (never bypasses room 4-eyes!).
             if mem["scope"] not in ("personal", "session"):
                 raise HTTPException(
                     400,
@@ -1189,7 +1228,6 @@ def build_memory_router(db: Database) -> APIRouter:
             new_auth = body.authority or (
                 "directive" if mem["kind"] in ("correction", "preference", "procedure") else mem["authority"]
             )
-            # M14: Never silently launder an untrusted candidate into a trusted directive!
             if mem.get("untrusted") and new_auth == "directive" and not body.confirm_untrusted:
                 raise HTTPException(
                     409,
@@ -1198,7 +1236,6 @@ def build_memory_router(db: Database) -> APIRouter:
             new_untrusted = False if body.confirm_untrusted else bool(mem.get("untrusted", False))
 
             act_as(conn, body.actor)
-            # If another active memory already holds the same subject_key, supersede it cleanly for 1-click Undo.
             superseded_id: str | None = None
             if mem.get("subject_key"):
                 if mem["scope"] == "personal":
@@ -1254,7 +1291,9 @@ def build_memory_router(db: Database) -> APIRouter:
         with db.tx() as conn:
             person = require_active_principal(conn, body.actor)
             _require_memory_enabled(conn, body.actor)
-            row = conn.execute("select * from memory where memory_id = %s for update", (memory_id,)).fetchone()
+            row = conn.execute(
+                "select * from memory where memory_id = %s for update", (memory_id,)
+            ).fetchone()
             can_div_mgr = bool(
                 row
                 and row["scope"] == "division"
@@ -1281,8 +1320,6 @@ def build_memory_router(db: Database) -> APIRouter:
                     (mem["supersedes_id"],),
                 ).fetchone()
                 if old and old["status"] == "superseded":
-                    # R6-L4: Check whether another active row already holds old's subject_key slot
-                    # (e.g., undoing the middle of a supersede chain) instead of raising a 500 UniqueViolation.
                     slot_taken = False
                     if old.get("subject_key"):
                         if old["scope"] == "personal":
@@ -1345,7 +1382,9 @@ def build_memory_router(db: Database) -> APIRouter:
             person = require_active_principal(conn, actor)
             _require_memory_enabled(conn, actor)
             expire_wall_crossings(conn, principal_id=actor)
-            row = conn.execute("select * from memory where memory_id = %s for update", (memory_id,)).fetchone()
+            row = conn.execute(
+                "select * from memory where memory_id = %s for update", (memory_id,)
+            ).fetchone()
             can_div_mgr = bool(
                 row
                 and row["scope"] == "division"
@@ -1390,8 +1429,6 @@ def build_memory_router(db: Database) -> APIRouter:
                 )
             return {"deleted": True, "memory_id": memory_id}
 
-    # ================================================================ 2. Pre-Flight Inspector & Post-Run Transparency
-
     @router.post("/v1/spaces/{space_id}/memories/eligible")
     def preflight_eligible_memories(
         space_id: str,
@@ -1407,7 +1444,6 @@ def build_memory_router(db: Database) -> APIRouter:
         """
         viewer = body.viewer
         prompt = body.prompt or ""
-        # Check space membership & egress safety in a short tx BEFORE any optional embedding HTTP call (M7).
         with db.tx() as conn:
             space, _min_ep, _mine = room_scope(
                 conn, space_id, viewer, not_member_status=403, not_member_detail="not a member"
@@ -1429,7 +1465,6 @@ def build_memory_router(db: Database) -> APIRouter:
             has_bridge = _is_bridged_space(conn, space_id)
             auto_on = is_feature_enabled(conn, "memory", viewer, space_id=space_id)
 
-            # Respect tool policy (same gate as task_memory_context — M8).
             fake_task = {
                 "task_id": "",
                 "root_task_id": "",
@@ -1438,7 +1473,10 @@ def build_memory_router(db: Database) -> APIRouter:
                 "requested_by": viewer,
                 "purpose": "chat",
             }
-            policy_blocked = check_tool_policy_allowed(conn, fake_task, space, "memory.read", check_scope=False) is not None
+            policy_blocked = (
+                check_tool_policy_allowed(conn, fake_task, space, "memory.read", check_scope=False)
+                is not None
+            )
             if policy_blocked:
                 return {
                     "space_id": space_id,
@@ -1462,7 +1500,6 @@ def build_memory_router(db: Database) -> APIRouter:
                 include_exclusions_for_viewer=viewer,
             )
 
-            # Runtime Turn-0 baseline includes unlabelled + room admission labels (N-M1 & M8 exact parity).
             lanes = classify_memory_lanes(
                 conn,
                 eligible,
@@ -1546,18 +1583,24 @@ def build_memory_router(db: Database) -> APIRouter:
                 if priv_owner and priv_owner != viewer:
                     continue
                 ev_scope = ev.get("scope") or "space"
-                if ev_scope in ("personal", "session", "shared") and ev.get("owner_id") and ev["owner_id"] != viewer:
+                if (
+                    ev_scope in ("personal", "session", "shared")
+                    and ev.get("owner_id")
+                    and ev["owner_id"] != viewer
+                ):
                     continue
                 logged_labels = [int(x) for x in (r.get("logged_labels") or []) if x is not None]
-                # M1: Always check logged read_log labels before exposing any row, especially deleted ones!
                 if logged_labels and not label_set_readable(logged_labels, mine):
                     continue
-                mem_row = conn.execute("select * from memory where memory_id = %s", (r["memory_id"],)).fetchone()
+                mem_row = conn.execute(
+                    "select * from memory where memory_id = %s", (r["memory_id"],)
+                ).fetchone()
                 if mem_row:
-                    if not can_viewer_read_memory(conn, dict(mem_row), viewer, space=space, min_epoch=min_ep, mine=mine):
+                    if not can_viewer_read_memory(
+                        conn, dict(mem_row), viewer, space=space, min_epoch=min_ep, mine=mine
+                    ):
                         continue
                     is_deleted = mem_row["status"] in ("removed", "expired")
-                    # Accepted/muted shared memories: show the recipient's accepted version (matching what runtime actually served!)
                     if ev_scope == "shared" and mem_row.get("owner_id") != viewer:
                         sh_row = conn.execute(
                             """select accepted_title, accepted_body, accepted_authority
@@ -1568,10 +1611,25 @@ def build_memory_router(db: Database) -> APIRouter:
                                limit 1""",
                             (mem_row["memory_id"], viewer),
                         ).fetchone()
-                        title = (sh_row["accepted_title"] if sh_row and sh_row.get("accepted_title") else mem_row["title"]) or "Memory"
-                        snippet = ((sh_row["accepted_body"] if sh_row and sh_row.get("accepted_body") is not None else mem_row["body"]) or "")[:240]
+                        title = (
+                            sh_row["accepted_title"]
+                            if sh_row and sh_row.get("accepted_title")
+                            else mem_row["title"]
+                        ) or "Memory"
+                        snippet = (
+                            (
+                                sh_row["accepted_body"]
+                                if sh_row and sh_row.get("accepted_body") is not None
+                                else mem_row["body"]
+                            )
+                            or ""
+                        )[:240]
                         scope_out = "shared"
-                        auth_out = (sh_row["accepted_authority"] if sh_row and sh_row.get("accepted_authority") else mem_row["authority"]) or "data"
+                        auth_out = (
+                            sh_row["accepted_authority"]
+                            if sh_row and sh_row.get("accepted_authority")
+                            else mem_row["authority"]
+                        ) or "data"
                     else:
                         title = mem_row["title"] or "Memory"
                         snippet = (mem_row["body"] or "")[:240]
@@ -1579,13 +1637,12 @@ def build_memory_router(db: Database) -> APIRouter:
                         auth_out = mem_row["authority"]
                     kind_out = mem_row["kind"]
                 else:
-                    # Deleted memory: personal/session/shared rows have NO plaintext in read_log (C3);
-                    # division deleted rows require active division membership (Low-2);
-                    # space deleted rows are visible only if viewer passed room+label checks above.
                     if ev_scope in ("personal", "session", "shared"):
                         if ev.get("owner_id") != viewer and task["requested_by"] != viewer:
                             continue
-                        title = "Deleted personal memory" if ev_scope == "personal" else "Deleted session memory"
+                        title = (
+                            "Deleted personal memory" if ev_scope == "personal" else "Deleted session memory"
+                        )
                         snippet = ""
                     elif ev_scope == "division":
                         ev_div = ev.get("division_id")
@@ -1600,19 +1657,19 @@ def build_memory_router(db: Database) -> APIRouter:
                     scope_out = ev_scope
                     auth_out = ev.get("authority") or "data"
                     kind_out = ev.get("memory_kind") or "reference"
-                sourced.append({
-                    "memory_id": r["memory_id"],
-                    "title": title,
-                    "scope": scope_out,
-                    "authority": auth_out,
-                    "kind": kind_out,
-                    "snippet": snippet,
-                    "deleted": is_deleted,
-                    "read_at": r["read_at"],
-                })
+                sourced.append(
+                    {
+                        "memory_id": r["memory_id"],
+                        "title": title,
+                        "scope": scope_out,
+                        "authority": auth_out,
+                        "kind": kind_out,
+                        "snippet": snippet,
+                        "deleted": is_deleted,
+                        "read_at": r["read_at"],
+                    }
+                )
             return {"task_id": task_id, "sourced": sourced}
-
-    # ================================================================ 3. Runtime Agent Endpoints
 
     @router.post("/v1/tasks/{task_id}/memories/context")
     def task_memory_context(task_id: str, body: MemoryContextIn, _=_AgentsOrCoreCaller) -> dict[str, Any]:
@@ -1620,7 +1677,10 @@ def build_memory_router(db: Database) -> APIRouter:
         with db.tx() as conn:
             task, space, _info = _active_task_for_context(conn, task_id)
             is_chat = (task.get("purpose") or "chat") == "chat"
-            if check_tool_policy_allowed(conn, task, space, "memory.read", check_scope=not is_chat) is not None:
+            if (
+                check_tool_policy_allowed(conn, task, space, "memory.read", check_scope=not is_chat)
+                is not None
+            ):
                 return {
                     "standing_corrections": [],
                     "active_directives": [],
@@ -1633,7 +1693,11 @@ def build_memory_router(db: Database) -> APIRouter:
                 }
             auto_on = is_feature_enabled(conn, "memory", task["requested_by"], space_id=space["space_id"])
             baseline_lids = set(_context_label_set(conn, task))
-            allow_egress = auto_on and not _has_restricted_labels(conn, baseline_lids) and not (space.get("admission") or [])
+            allow_egress = (
+                auto_on
+                and not _has_restricted_labels(conn, baseline_lids)
+                and not (space.get("admission") or [])
+            )
 
         q_vec, q_model_id = (
             embed_query_outside_tx(db, body.prompt.strip(), allow_external_egress=allow_egress)
@@ -1663,7 +1727,9 @@ def build_memory_router(db: Database) -> APIRouter:
             _check_memory_task_policy(conn, task, space, "memory.read")
             _check_memory_task_policy(conn, task, space, "memory.search")
             baseline_lids = set(_context_label_set(conn, task))
-            allow_egress = not _has_restricted_labels(conn, baseline_lids) and not (space.get("admission") or [])
+            allow_egress = not _has_restricted_labels(conn, baseline_lids) and not (
+                space.get("admission") or []
+            )
 
         q_vec, q_model_id = (
             embed_query_outside_tx(db, body.query.strip(), allow_external_egress=allow_egress)
@@ -1724,7 +1790,9 @@ def build_memory_router(db: Database) -> APIRouter:
         with db.tx() as conn:
             task, space, _info = _active_task_for_context(conn, task_id)
             _check_memory_task_policy(conn, task, space, "memory.remember")
-            claimed, cached = _claim_tool_call(conn, task_id, task["root_task_id"], body.call_id, "memory.remember")
+            claimed, cached = _claim_tool_call(
+                conn, task_id, task["root_task_id"], body.call_id, "memory.remember"
+            )
             if not claimed:
                 return cached or {}
             if body.source_message_id:
@@ -1766,7 +1834,9 @@ def build_memory_router(db: Database) -> APIRouter:
             return out
 
     @router.post("/v1/tasks/{task_id}/memories/{memory_id}/update")
-    def task_memory_update(task_id: str, memory_id: str, body: AgentUpdateIn, _=_AgentsOrCoreCaller) -> dict[str, Any]:
+    def task_memory_update(
+        task_id: str, memory_id: str, body: AgentUpdateIn, _=_AgentsOrCoreCaller
+    ) -> dict[str, Any]:
         """Idempotent agent tool `memory__update` (C2 hardened):
         - Target memory MUST be in the task's eligible set (no cross-space/thread/label edits).
         - Updating an `active` memory requires a fresh verbatim quote from the current task's requester
@@ -1780,7 +1850,9 @@ def build_memory_router(db: Database) -> APIRouter:
             _check_memory_task_policy(conn, task, space, "memory.update")
             if not is_feature_enabled(conn, "memory", task["requested_by"], space_id=space["space_id"]):
                 raise HTTPException(403, "Autonomous memory is disabled by feature flag policy.")
-            claimed, cached = _claim_tool_call(conn, task_id, task["root_task_id"], body.call_id, "memory.update")
+            claimed, cached = _claim_tool_call(
+                conn, task_id, task["root_task_id"], body.call_id, "memory.update"
+            )
             if not claimed:
                 return cached or {}
 
@@ -1795,13 +1867,14 @@ def build_memory_router(db: Database) -> APIRouter:
                 if not valid_msg:
                     raise HTTPException(400, "unknown source_message_id for this space")
 
-            row = conn.execute("select * from memory where memory_id = %s for update", (memory_id,)).fetchone()
+            row = conn.execute(
+                "select * from memory where memory_id = %s for update", (memory_id,)
+            ).fetchone()
             if not row or row["scope"] not in ("session", "personal") or row.get("owner_id") != requester:
                 raise HTTPException(404, "unknown or non-editable memory")
             if row["status"] not in ("active", "candidate"):
                 raise HTTPException(409, f"cannot update memory in status {row['status']}")
 
-            # C2: Target active memory MUST be in this task's eligible context set (same space/thread/labels!).
             permitted = set(info["permitted_label_ids"]) if info else set()
             if row["status"] == "active":
                 eligible, _ = eligible_memories_for_context(
@@ -1815,14 +1888,20 @@ def build_memory_router(db: Database) -> APIRouter:
                 if not any(m["memory_id"] == memory_id for m in eligible):
                     raise HTTPException(404, "memory is not eligible in this task context")
             else:
-                if not label_set_readable(row.get("label_ids") or [], permitted & set(viewer_permitted(conn, requester))):
+                if not label_set_readable(
+                    row.get("label_ids") or [], permitted & set(viewer_permitted(conn, requester))
+                ):
                     raise HTTPException(404, "memory is not eligible in this task context")
 
             clean_title = clean_memory_title(body.title) if body.title is not None else row["title"]
             clean_body = clean_memory_body(body.body)
             if not clean_body:
                 raise HTTPException(400, "memory body cannot be empty")
-            new_kws = clean_keywords(body.keywords) if body.keywords is not None else list(row.get("keywords") or [])
+            new_kws = (
+                clean_keywords(body.keywords)
+                if body.keywords is not None
+                else list(row.get("keywords") or [])
+            )
             assert_no_secrets(clean_title, clean_body, body.quote, *new_kws)
 
             q_min = (
@@ -1861,9 +1940,12 @@ def build_memory_router(db: Database) -> APIRouter:
                         400,
                         "Memory removal requests must use memory__request_removal (approval-gated) instead of updating an active memory.",
                     )
-                # C2, M15 & N-H1: Active memory edits require a fresh verbatim quote strictly NEWER than the existing row
-                # in a clean run (zero untrusted reads or teammate room notes), and bind BOTH title and body to the quote!
-                if agent_tainted or verified_msg is None or not matched_verbatim or verified_msg["created_at"] <= row["created_at"]:
+                if (
+                    agent_tainted
+                    or verified_msg is None
+                    or not matched_verbatim
+                    or verified_msg["created_at"] <= row["created_at"]
+                ):
                     raise HTTPException(
                         403,
                         "Updating an active memory requires a newer verbatim quote from the requester in a clean run. To retire an active memory, use memory__request_removal.",
@@ -1875,7 +1957,9 @@ def build_memory_router(db: Database) -> APIRouter:
                     space=space,
                     actor=requester,
                     texts=[final_title, final_body, *new_kws],
-                    existing_label_ids=sorted(set(row.get("label_ids") or []) | set(verified_msg.get("label_ids") or [])),
+                    existing_label_ids=sorted(
+                        set(row.get("label_ids") or []) | set(verified_msg.get("label_ids") or [])
+                    ),
                     epoch=int(task["epoch"]),
                     enforce_actor=True,
                     enforce_epoch=True,
@@ -1927,12 +2011,16 @@ def build_memory_router(db: Database) -> APIRouter:
                         new_kws,
                         int(row.get("version") or 1) + 1,
                         memory_id,
-                        bool(row.get("shared_room_opt_in", False)) and not new_labels and not bool(row.get("untrusted", False)),
+                        bool(row.get("shared_room_opt_in", False))
+                        and not new_labels
+                        and not bool(row.get("untrusted", False)),
                         requester,
                     ),
                 ).fetchone()
                 um = dict(inserted)
-                _record_version(conn, um, edited_by=requester, change_note=body.rationale or f"Superseded {memory_id}")
+                _record_version(
+                    conn, um, edited_by=requester, change_note=body.rationale or f"Superseded {memory_id}"
+                )
                 add_memory_evidence(
                     conn,
                     memory_id=new_mid,
@@ -1944,14 +2032,16 @@ def build_memory_router(db: Database) -> APIRouter:
                     quote=matched_verbatim,
                     label_ids=new_labels,
                 )
-                notif_title = "Personal memory updated" if um["scope"] == "personal" else "Session memory updated"
+                notif_title = (
+                    "Personal memory updated" if um["scope"] == "personal" else "Session memory updated"
+                )
                 notify(
                     conn,
                     [requester],
                     kind="memory_saved",
                     title=notif_title,
                     safe_title=notif_title,
-                    body=f"Updated \"{final_title}\". Open Memories to review or click Undo.",
+                    body=f'Updated "{final_title}". Open Memories to review or click Undo.',
                     severity="info",
                     space_id=None,
                     label_ids=new_labels,
@@ -1970,7 +2060,6 @@ def build_memory_router(db: Database) -> APIRouter:
                 _finish_tool_call(conn, task_id, body.call_id, out)
                 return out
 
-            # Candidate edit: union full run labels & propagate untrusted unless body is verbatim from requester quote (C2, N-H1).
             body_is_verbatim = bool(
                 verified_msg is not None
                 and not agent_tainted
@@ -1979,7 +2068,9 @@ def build_memory_router(db: Database) -> APIRouter:
             )
             if body_is_verbatim:
                 cand_title = clean_memory_title(matched_verbatim)[:90] or "Saved memory"
-                base_labels = sorted(set(row.get("label_ids") or []) | set(verified_msg.get("label_ids") or []))
+                base_labels = sorted(
+                    set(row.get("label_ids") or []) | set(verified_msg.get("label_ids") or [])
+                )
                 cand_untrusted = bool(row.get("untrusted", False))
             else:
                 cand_title = clean_title
@@ -2009,7 +2100,9 @@ def build_memory_router(db: Database) -> APIRouter:
                 (cand_title, clean_body, new_kws, new_labels, cand_untrusted, requester, memory_id),
             ).fetchone()
             um = dict(updated)
-            _record_version(conn, um, edited_by=requester, change_note=body.rationale or "Agent candidate update")
+            _record_version(
+                conn, um, edited_by=requester, change_note=body.rationale or "Agent candidate update"
+            )
             add_memory_evidence(
                 conn,
                 memory_id=memory_id,
@@ -2039,7 +2132,9 @@ def build_memory_router(db: Database) -> APIRouter:
         with db.tx() as conn:
             task, space, _info = _active_task_for_context(conn, task_id)
             _check_memory_task_policy(conn, task, space, "memory.request_removal")
-            claimed, cached = _claim_tool_call(conn, task_id, task["root_task_id"], body.call_id, "memory.request_removal")
+            claimed, cached = _claim_tool_call(
+                conn, task_id, task["root_task_id"], body.call_id, "memory.request_removal"
+            )
             if not claimed:
                 return cached or {}
             res = create_agent_removal_request(
@@ -2066,11 +2161,12 @@ def build_memory_router(db: Database) -> APIRouter:
             task = conn.execute("select * from task where task_id = %s", (task_id,)).fetchone()
             if not task:
                 raise HTTPException(404, "unknown task")
-            if (task.get("purpose") or "chat") != "chat" or str(task.get("requested_by") or "").startswith("svc:"):
+            if (task.get("purpose") or "chat") != "chat" or str(task.get("requested_by") or "").startswith(
+                "svc:"
+            ):
                 return {"eligible": False, "prompt": "", "steers": []}
             if not is_feature_enabled(conn, "memory", task["requested_by"], space_id=task["space_id"]):
                 return {"eligible": False, "prompt": "", "steers": []}
-            # H3 & H6: Exclude body.by_agent='true' AND check via_bridge safely as text (not ::boolean!).
             prompt_row = conn.execute(
                 """select message_id, body from message
                    where task_id = %s and kind = 'task' and author = %s
@@ -2089,7 +2185,9 @@ def build_memory_router(db: Database) -> APIRouter:
                    order by created_at asc limit 12""",
                 (task["root_task_id"], task["requested_by"]),
             ).fetchall()
-            prompt_body = prompt_row["body"] if (prompt_row and isinstance(prompt_row.get("body"), dict)) else {}
+            prompt_body = (
+                prompt_row["body"] if (prompt_row and isinstance(prompt_row.get("body"), dict)) else {}
+            )
             prompt_text = str(prompt_body.get("prompt") or prompt_body.get("text") or "").strip()
             steers = [
                 {
@@ -2108,7 +2206,9 @@ def build_memory_router(db: Database) -> APIRouter:
             }
 
     @router.post("/v1/tasks/{task_id}/memories/extract")
-    def task_memory_extract_ingest(task_id: str, body: ExtractMemoriesIn, _=_AgentsOrCoreCaller) -> dict[str, Any]:
+    def task_memory_extract_ingest(
+        task_id: str, body: ExtractMemoriesIn, _=_AgentsOrCoreCaller
+    ) -> dict[str, Any]:
         """Ingest items produced by the fast extractor workflow through core's verifier & salience engine (M10 idempotent)."""
         with db.tx() as conn:
             task = conn.execute("select * from task where task_id = %s", (task_id,)).fetchone()
@@ -2121,15 +2221,14 @@ def build_memory_router(db: Database) -> APIRouter:
                 return {"saved": [], "skipped": len(body.items)}
             extract_call_id = f"extract:{body.extract_key}" if body.extract_key else None
             if extract_call_id:
-                claimed, cached = _claim_tool_call(conn, task_id, task["root_task_id"], extract_call_id, "memory.extract")
+                claimed, cached = _claim_tool_call(
+                    conn, task_id, task["root_task_id"], extract_call_id, "memory.extract"
+                )
                 if not claimed:
                     return cached or {"saved": [], "skipped": 0}
             else:
                 _lock_root_task(conn, task["root_task_id"])
 
-            # R6-M1: When the finish-time extraction pass runs, NEVER re-ingest items whose prompt or steer
-            # was already extracted earlier in this task (`extract:prompt:<task>` or `extract:steer:<steer_id>`),
-            # so mid-run user Undos, Deletes, and steer supersedes are never reversed on delivery!
             is_finish_pass = bool(body.extract_key and body.extract_key.startswith("finish:"))
             prior_extract_calls: set[str] = set()
             prompt_already_extracted = False
@@ -2220,15 +2319,17 @@ def build_memory_router(db: Database) -> APIRouter:
                         explicit_permanent=item.explicit_permanent,
                         origin="extractor",
                     )
-                    saved.append({
-                        "memory_id": res["memory_id"],
-                        "scope": res["scope"],
-                        "authority": res["authority"],
-                        "status": res["status"],
-                        "action": res["action"],
-                        "quote_verified": res["quote_verified"],
-                        "graduation_ready": res["graduation_ready"],
-                    })
+                    saved.append(
+                        {
+                            "memory_id": res["memory_id"],
+                            "scope": res["scope"],
+                            "authority": res["authority"],
+                            "status": res["status"],
+                            "action": res["action"],
+                            "quote_verified": res["quote_verified"],
+                            "graduation_ready": res["graduation_ready"],
+                        }
+                    )
                 except HTTPException:
                     skipped += 1
             out = {"saved": saved, "skipped": skipped}
@@ -2252,7 +2353,6 @@ def build_memory_router(db: Database) -> APIRouter:
                 permitted_label_ids=permitted,
                 thread_root_id=task.get("thread_root_id"),
             )
-            # M3 & N-M1: Include room admission labels in Turn-0 floor; never return other label-raising corrections!
             baseline_labels = set(_context_label_set(conn, task)) | space_baseline_labels(conn, space)
             logged_ids = {
                 r["object_ref"]
@@ -2262,15 +2362,17 @@ def build_memory_router(db: Database) -> APIRouter:
                 ).fetchall()
             }
             cands = [
-                m for m in eligible
+                m
+                for m in eligible
                 if (m.get("effective_scope") or m["scope"]) == "session"
                 and m["authority"] == "directive"
                 and not m.get("untrusted")
                 and (set(m.get("label_ids") or []) <= baseline_labels or m["memory_id"] in logged_ids)
             ]
-            # M5: Newest 12 standing corrections win.
             cands.sort(key=lambda m: (-_mem_recency_key(m), m["memory_id"]))
-            top = sorted(cands[:MAX_STANDING_CORRECTIONS], key=lambda m: (_mem_recency_key(m), m["memory_id"]))
+            top = sorted(
+                cands[:MAX_STANDING_CORRECTIONS], key=lambda m: (_mem_recency_key(m), m["memory_id"])
+            )
             corrections = [
                 {
                     "memory_id": m["memory_id"],
@@ -2282,8 +2384,6 @@ def build_memory_router(db: Database) -> APIRouter:
             ]
             return {"corrections": corrections}
 
-    # ================================================================ 4. Live Sharing (`memory_share`)
-
     @router.post("/v1/memories/{memory_id}/shares", status_code=201)
     def share_memory(memory_id: str, body: ShareCreateIn, _=EdgeOrCoreCaller) -> dict[str, Any]:
         """Share a personal memory with named colleagues (M4: barrier checks + neutral error to prevent entitlement probing)."""
@@ -2291,10 +2391,14 @@ def build_memory_router(db: Database) -> APIRouter:
             actor = require_active_principal(conn, body.actor)
             _require_memory_enabled(conn, body.actor)
             mem = conn.execute("select * from memory where memory_id = %s", (memory_id,)).fetchone()
-            if not mem or mem["scope"] != "personal" or mem.get("owner_id") != body.actor or mem["status"] != "active":
+            if (
+                not mem
+                or mem["scope"] != "personal"
+                or mem.get("owner_id") != body.actor
+                or mem["status"] != "active"
+            ):
                 raise HTTPException(404, "unknown shareable personal memory")
             m_labels = list(mem.get("label_ids") or [])
-            # Validate ALL recipients first using a single neutral error so callers cannot probe barriers or labels (M4).
             recipients: list[dict[str, Any]] = []
             for rid in dict.fromkeys(body.recipient_ids):
                 if rid == body.actor:
@@ -2340,7 +2444,7 @@ def build_memory_router(db: Database) -> APIRouter:
                     kind="memory_share_offer",
                     title=f"{actor['display_name']} shared a memory with you",
                     safe_title=f"{actor['display_name']} shared a memory with you",
-                    body=f"Review and accept \"{mem['title']}\" in Memories to inherit it.",
+                    body=f'Review and accept "{mem["title"]}" in Memories to inherit it.',
                     severity="action",
                     label_ids=m_labels,
                     source={"kind": "memory_share", "id": row["share_id"]},
@@ -2355,7 +2459,6 @@ def build_memory_router(db: Database) -> APIRouter:
             require_active_principal(conn, viewer)
             _require_memory_enabled(conn, viewer)
             mine = set(viewer_permitted(conn, viewer))
-            # M4: Filter active non-service owners, barrier compatibility, and blank body on declined shares!
             incoming_rows = conn.execute(
                 """
                 select sh.*, m.title, m.body, m.kind, m.authority, m.version, m.body_sha256,
@@ -2448,7 +2551,14 @@ def build_memory_router(db: Database) -> APIRouter:
                     where share_id = %s
                     returning *
                     """,
-                    (row["version"], row["body_sha256"], row["title"], row["body"], row["authority"], share_id),
+                    (
+                        row["version"],
+                        row["body_sha256"],
+                        row["title"],
+                        row["body"],
+                        row["authority"],
+                        share_id,
+                    ),
                 ).fetchone()
             elif body.action == "decline":
                 updated = conn.execute(
@@ -2478,11 +2588,12 @@ def build_memory_router(db: Database) -> APIRouter:
         with db.tx() as conn:
             require_active_principal(conn, actor)
             _require_memory_enabled(conn, actor)
-            row = conn.execute("select * from memory_share where share_id = %s for update", (share_id,)).fetchone()
+            row = conn.execute(
+                "select * from memory_share where share_id = %s for update", (share_id,)
+            ).fetchone()
             if not row or actor not in (row["owner_id"], row["recipient_id"]):
                 raise HTTPException(404, "unknown memory share")
             act_as(conn, actor)
-            # M4: Clear accepted_* copies immediately on revoke so stale text does not persist!
             conn.execute(
                 """
                 update memory_share
@@ -2499,10 +2610,10 @@ def build_memory_router(db: Database) -> APIRouter:
             )
             return {"revoked": True, "share_id": share_id}
 
-    # ================================================================ 5. Governed Change Requests & Publications
-
     @router.post("/v1/memories/{memory_id}/publish", status_code=201)
-    def publish_or_upgrade_memory(memory_id: str, body: PublishMemoryIn, _=EdgeOrCoreCaller) -> dict[str, Any]:
+    def publish_or_upgrade_memory(
+        memory_id: str, body: PublishMemoryIn, _=EdgeOrCoreCaller
+    ) -> dict[str, Any]:
         with db.tx() as conn:
             require_active_principal(conn, body.actor)
             _require_memory_enabled(conn, body.actor, space_id=body.target_space_id)
@@ -2533,7 +2644,6 @@ def build_memory_router(db: Database) -> APIRouter:
             if status:
                 status_clause = "and r.status = %s"
                 params.append(status)
-            # M9: Filter candidates in SQL BEFORE limit 100 so >100 global requests never starve a viewer!
             rows = conn.execute(
                 f"""
                 select r.*, coalesce(p.display_name, r.requested_by) as requested_by_name,
@@ -2594,7 +2704,9 @@ def build_memory_router(db: Database) -> APIRouter:
             return rd
 
     @router.post("/v1/memory-change-requests/{request_id}/decide")
-    def decide_memory_change(request_id: str, body: DecideMemoryChangeIn, _=EdgeOrCoreCaller) -> dict[str, Any]:
+    def decide_memory_change(
+        request_id: str, body: DecideMemoryChangeIn, _=EdgeOrCoreCaller
+    ) -> dict[str, Any]:
         with db.tx() as conn:
             _require_memory_enabled(conn, body.actor)
             return decide_memory_change_in_tx(
@@ -2612,8 +2724,6 @@ def build_memory_router(db: Database) -> APIRouter:
             require_active_principal(conn, body.actor)
             _require_memory_enabled(conn, body.actor)
             return cancel_memory_change_in_tx(conn, request_id, actor=body.actor, reason=body.reason)
-
-    # ================================================================ 6. Internal Temporal & Embeddings Routes
 
     @router.get("/v1/internal/memory-change-requests/{request_id}")
     def internal_get_memory_change(request_id: str, _=_AgentsOrCoreCaller) -> dict[str, Any]:
@@ -2634,7 +2744,6 @@ def build_memory_router(db: Database) -> APIRouter:
             if not row:
                 raise HTTPException(404, "unknown memory change request")
             out = dict(row)
-            # N-M2 & L9: Project stages strictly to workflow-state metadata (never expose free-text reason to Temporal!).
             out["stages"] = [
                 {"stage": s.get("stage"), "kind": s.get("kind"), "status": s.get("status")}
                 for s in (out.get("stages") or [])
@@ -2643,9 +2752,13 @@ def build_memory_router(db: Database) -> APIRouter:
             return out
 
     @router.post("/v1/internal/memory-change-requests/{request_id}/notify")
-    def internal_notify_memory_change(request_id: str, body: NotifyReminderIn, _=_AgentsOrCoreCaller) -> dict[str, Any]:
+    def internal_notify_memory_change(
+        request_id: str, body: NotifyReminderIn, _=_AgentsOrCoreCaller
+    ) -> dict[str, Any]:
         with db.tx() as conn:
-            row = conn.execute("select * from memory_change_request where request_id = %s", (request_id,)).fetchone()
+            row = conn.execute(
+                "select * from memory_change_request where request_id = %s", (request_id,)
+            ).fetchone()
             if not row:
                 raise HTTPException(404, "unknown memory change request")
             notified = notify_memory_change_stage(conn, dict(row), reminder=body.reminder)
@@ -2673,7 +2786,9 @@ def build_memory_router(db: Database) -> APIRouter:
         if body.items:
             with db.tx() as conn:
                 for item in body.items:
-                    exists = conn.execute("select 1 from memory where memory_id = %s", (item.memory_id,)).fetchone()
+                    exists = conn.execute(
+                        "select 1 from memory where memory_id = %s", (item.memory_id,)
+                    ).fetchone()
                     if not exists:
                         continue
                     try:
@@ -2687,7 +2802,6 @@ def build_memory_router(db: Database) -> APIRouter:
                         saved += 1
                     except ValueError as exc:
                         raise HTTPException(400, str(exc)) from exc
-        # M7: Run backfill strictly OUTSIDE DB transaction!
         backfilled = embed_pending_memories_with_db(db, batch_size=32) if body.run_backfill else 0
         return {"saved": saved, "backfilled": backfilled}
 

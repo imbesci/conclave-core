@@ -8,10 +8,17 @@ import pytest
 from conftest import CoreFactory, ok
 
 SPEC = {
-    "type": "data", "block": "bar", "value": "total", "labels": {"total": "Falcon total"},
-    "query": {"kind": "exposure", "measures": [{"name": "total", "op": "sum", "field": "exposure"}], "group_by": ["sector"],
-              "filters": [{"field": "issuer", "op": "eq", "value": "Falcon"}]},
-}  # fmt: skip
+    "type": "data",
+    "block": "bar",
+    "value": "total",
+    "labels": {"total": "Falcon total"},
+    "query": {
+        "kind": "exposure",
+        "measures": [{"name": "total", "op": "sum", "field": "exposure"}],
+        "group_by": ["sector"],
+        "filters": [{"field": "issuer", "op": "eq", "value": "Falcon"}],
+    },
+}
 
 
 class World:
@@ -26,15 +33,24 @@ class World:
         self.dan, self.eve = cf.principal("dan", groups=[self.team]), cf.principal("eve")
         cf.role(self.cat, "platform_admin")
         self.label = cf.label([self.credit])
-        self.widget = ok(self.s.post("/v1/widgets", json={"actor": self.ana, "title": "Falcon", "spec": SPEC, "size": "l"}), 201)["widget_id"]
+        self.widget = ok(
+            self.s.post(
+                "/v1/widgets", json={"actor": self.ana, "title": "Falcon", "spec": SPEC, "size": "l"}
+            ),
+            201,
+        )["widget_id"]
 
     def share(self, kind: str, *targets: str, who: str | None = None, reason: str = ""):
-        return self.s.post(f"/v1/widgets/{self.widget}/shares",
-                           json={"actor": who or self.ana, "kind": kind, "targets": list(targets), "reason": reason})  # fmt: skip
+        return self.s.post(
+            f"/v1/widgets/{self.widget}/shares",
+            json={"actor": who or self.ana, "kind": kind, "targets": list(targets), "reason": reason},
+        )
 
     def decide(self, share: dict, who: str, allow: bool = True, sha: str | None = None):
-        return self.s.post(f"/v1/widget-shares/{share['share_id']}/decide",
-                           json={"principal_id": who, "allow": allow, "reviewed_sha256": sha or share["content_sha256"]})  # fmt: skip
+        return self.s.post(
+            f"/v1/widget-shares/{share['share_id']}/decide",
+            json={"principal_id": who, "allow": allow, "reviewed_sha256": sha or share["content_sha256"]},
+        )
 
     def mine(self, who: str) -> list[dict]:
         return ok(self.s.get("/v1/widget-shares", params={"viewer": who}))
@@ -43,10 +59,16 @@ class World:
         return self.s.post(f"/v1/widget-shares/{share['share_id']}/add", json={"actor": who})
 
     def told(self, who: str, kind: str) -> list[dict]:
-        return self.cf.sql("select title, link, settled from notification where principal_id = %s and kind = %s order by created_at", who, kind)
+        return self.cf.sql(
+            "select title, link, settled from notification where principal_id = %s and kind = %s order by created_at",
+            who,
+            kind,
+        )
 
     def to_check(self, who: str) -> list[str]:
-        return [s["share_id"] for s in ok(self.s.get("/v1/inbox", params={"principal_id": who}))["widget_shares"]]
+        return [
+            s["share_id"] for s in ok(self.s.get("/v1/inbox", params={"principal_id": who}))["widget_shares"]
+        ]
 
 
 @pytest.fixture
@@ -58,8 +80,17 @@ def test_the_look_goes_out_at_once_and_says_nothing_of_the_data(w):
     share = ok(w.share("layout", f"user:{w.eve}"), 201)
     assert share["status"] == "approved" and share["decided_by"] is None and share["title"] == "Bar chart"
     (got,) = w.mine(w.eve)
-    assert got["content"] == {"block": "bar", "size": "l", "refresh_minutes": 15, "figures": 1, "groups": 1, "limit": 10,
-                              "series_by": None, "last_days": None, "compare_days": None}  # fmt: skip
+    assert got["content"] == {
+        "block": "bar",
+        "size": "l",
+        "refresh_minutes": 15,
+        "figures": 1,
+        "groups": 1,
+        "limit": 10,
+        "series_by": None,
+        "last_days": None,
+        "compare_days": None,
+    }
     for word in ("Falcon", "exposure", "sector", "issuer", "total"):
         assert word not in json.dumps(got)
     assert w.told(w.eve, "widget.shared")[0]["link"] == f"/board#{share['share_id']}"
@@ -70,24 +101,35 @@ def test_the_look_goes_out_at_once_and_says_nothing_of_the_data(w):
 def test_the_whole_widget_needs_a_second_person(w):
     share = ok(w.share("connected", f"user:{w.ben}", f"group:{w.team}", reason="For Monday"), 201)
     assert share["status"] == "pending" and w.mine(w.ben) == [] and w.add(share, w.ben).status_code == 404
-    assert {"kind": "widget_share", "id": share["share_id"], "rev": "pending"} in ok(w.s.get("/v1/supervised"))
+    assert {"kind": "widget_share", "id": share["share_id"], "rev": "pending"} in ok(
+        w.s.get("/v1/supervised")
+    )
     assert share["share_id"] in w.to_check(w.cat) and w.to_check(w.ana) == w.to_check(w.ben) == []
     for who in (w.ana, w.ben, w.dan):
         assert w.decide(share, who).status_code == 403
     assert w.decide(share, w.cat, sha="other").status_code == 409, "what was checked is what goes out"
     assert w.share("connected", f"user:{w.eve}").status_code == 409, "one request at a time"
-    # A later edit isn't part of what was checked.
     ok(w.s.patch(f"/v1/widgets/{w.widget}", json={"actor": w.ana, "title": "Changed"}))
     ok(w.decide(share, w.cat))
-    assert share["share_id"] not in w.to_check(w.cat) and w.told(w.cat, "widget.approval_requested")[0]["settled"]
-    assert len(w.told(w.ben, "widget.shared")) == 1 and w.told(w.dan, "widget.shared") == [], "a team isn't written to one by one"
+    assert (
+        share["share_id"] not in w.to_check(w.cat)
+        and w.told(w.cat, "widget.approval_requested")[0]["settled"]
+    )
+    assert len(w.told(w.ben, "widget.shared")) == 1 and w.told(w.dan, "widget.shared") == [], (
+        "a team isn't written to one by one"
+    )
     assert "shared" in w.told(w.ana, "approval.decided")[0]["title"]
     assert [s["title"] for s in w.mine(w.dan)] == ["Falcon"] and w.mine(w.eve) == []
     new = ok(w.add(share, w.dan), 201)["widget_id"]
-    copy = next(x for x in ok(w.s.get("/v1/board", params={"viewer": w.dan}))["widgets"] if x["widget_id"] == new)
-    assert copy["title"] == "Falcon" and copy["spec"] == {**SPEC, "query": {**SPEC["query"]}} and copy["rows"] is None
+    copy = next(
+        x for x in ok(w.s.get("/v1/board", params={"viewer": w.dan}))["widgets"] if x["widget_id"] == new
+    )
+    assert (
+        copy["title"] == "Falcon"
+        and copy["spec"] == {**SPEC, "query": {**SPEC["query"]}}
+        and copy["rows"] is None
+    )
     assert w.add(share, w.eve).status_code == 404
-    # Stopping keeps what people already have, and lets nobody else in.
     assert w.s.post(f"/v1/widget-shares/{share['share_id']}/end", json={"actor": w.ben}).status_code == 404
     ok(w.s.post(f"/v1/widget-shares/{share['share_id']}/end", json={"actor": w.ana}))
     assert w.mine(w.ben) == [] and w.add(share, w.ben).status_code == 404
@@ -119,7 +161,11 @@ def test_who_and_what_can_not_be_shared(w):
         assert w.share("layout", target).status_code == 422
     assert w.share("layout", f"user:{w.ben}", who=w.ben).status_code == 404
     assert w.share("layout").status_code == 422 and w.share("layout", "room:x").status_code == 422
-    inbox = next(x for x in ok(w.s.get("/v1/board", params={"viewer": w.ana}))["widgets"] if x["spec"]["type"] == "inbox")
+    inbox = next(
+        x
+        for x in ok(w.s.get("/v1/board", params={"viewer": w.ana}))["widgets"]
+        if x["spec"]["type"] == "inbox"
+    )
     w.widget = inbox["widget_id"]
     assert w.share("layout", f"user:{w.ben}").status_code == 422
 
@@ -140,7 +186,10 @@ def test_reminders_then_the_end_and_removing_the_widget_ends_it_too(w):
     assert tend(sid) > 0 and len(w.told(w.cat, "widget.approval_requested")) == 2
     w.cf.sql("update widget_share set created_at = now() - interval '169 hours' where share_id = %s", sid)
     assert w.decide(share, w.cat).status_code == 409
-    assert w.cf.sql("select status from widget_share where share_id = %s", sid)[0]["status"] == "expired" and tend(sid) is None
+    assert (
+        w.cf.sql("select status from widget_share where share_id = %s", sid)[0]["status"] == "expired"
+        and tend(sid) is None
+    )
     again = ok(w.share("connected", "firm"), 201)
     ok(w.s.delete(f"/v1/widgets/{w.widget}", params={"actor": w.ana}))
     assert again["share_id"] not in w.to_check(w.cat) and w.decide(again, w.cat).status_code == 404

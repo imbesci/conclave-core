@@ -68,7 +68,6 @@ class ArtifactIn(BaseModel):
     size_bytes: int | None = None
     series_id: str | None = None
     parent_artifact_id: str | None = None
-    # Saving the same file name again in one run adds a version of that file instead of a second file.
     revise_same_name: bool = False
     title: str | None = None
     mime_type: str | None = None
@@ -91,9 +90,9 @@ def _same_run_file(conn, body: ArtifactIn, min_epoch: int) -> dict | None:
     ).fetchone()
     if not task:
         return None
-    # Two saves at once must not both find nothing and start separate files.
     conn.execute(
-        "select pg_advisory_xact_lock(hashtextextended(%s, 0))", (f"artifact-name:{body.task_id}:{body.name}",)
+        "select pg_advisory_xact_lock(hashtextextended(%s, 0))",
+        (f"artifact-name:{body.task_id}:{body.name}",),
     )
     mine = conn.execute(
         """
@@ -137,7 +136,7 @@ def _viewer_message_scope(conn, space_id: str, viewer: str) -> tuple[dict, int, 
     return room_scope(conn, space_id, viewer, not_member_status=403, not_member_detail="not a member")
 
 
-Place = tuple[datetime, str]  # where a message stands in its feed; the id decides between equal times
+Place = tuple[datetime, str]
 
 
 def _place(row: dict) -> str:
@@ -210,7 +209,11 @@ def _annotate_removed_artifacts(conn, space_id: str, rows: list[dict]) -> list[d
             art_changed = False
             new_arts = []
             for art in body["artifacts"]:
-                aid = art.strip() if isinstance(art, str) else (str(art.get("artifact_id") or "") if isinstance(art, dict) else "")
+                aid = (
+                    art.strip()
+                    if isinstance(art, str)
+                    else (str(art.get("artifact_id") or "") if isinstance(art, dict) else "")
+                )
                 info = removed_by_id.get(aid)
                 if info is not None:
                     stub = {
@@ -273,7 +276,13 @@ def _feed(
     """Up to ``limit`` readable messages of a room (or of the thread under ``root``), oldest first: those nearest to
     ``place`` on one ``side`` of it, or the newest. Hidden rows are left out by the query itself, so a page is never
     short because of them, and only readable replies are counted."""
-    p: dict[str, Any] = {"space": space_id, "since": scope[0], "labels": sorted(scope[1]), "root": root, "limit": limit}
+    p: dict[str, Any] = {
+        "space": space_id,
+        "since": scope[0],
+        "labels": sorted(scope[1]),
+        "root": root,
+        "limit": limit,
+    }
     where = "m.thread_root_id = %(root)s" if root else "m.thread_root_id is null"
     if place:
         where += f" and (m.created_at, m.message_id) {side} (%(at)s, %(id)s)"
@@ -300,7 +309,9 @@ def _feed(
     return _annotate_removed_artifacts(conn, space_id, ordered)
 
 
-def shareable_answer(conn, message_id: str, shared_by: str, target_space_id: str) -> tuple[dict, dict, dict, list[int], bool]:
+def shareable_answer(
+    conn, message_id: str, shared_by: str, target_space_id: str
+) -> tuple[dict, dict, dict, list[int], bool]:
     """``(message, its room, the target room, the copy's labels, needs a check there too)`` for an answer that may be copied
     into another room; 4xx otherwise. When blocked, never names who or which source caused the block."""
     src, src_space, _mine = visible_message(conn, message_id, shared_by)
@@ -356,7 +367,6 @@ def shareable_answer(conn, message_id: str, shared_by: str, target_space_id: str
 
     if not label_set_readable(copy_labels, permitted):
         _raise_share_blocked()
-    # P1-C3: Also screen the full answer body against group DLP rules and attach target room admission labels!
     try:
         copy_labels = classify_and_check_room_content(
             conn,
@@ -377,9 +387,13 @@ def shareable_answer(conn, message_id: str, shared_by: str, target_space_id: str
     return src, src_space, target, copy_labels, needs_ver
 
 
-def share_answer(conn, message_id: str, shared_by: str, target_space_id: str, about: dict[str, Any] | None = None) -> dict:
+def share_answer(
+    conn, message_id: str, shared_by: str, target_space_id: str, about: dict[str, Any] | None = None
+) -> dict:
     """Copy an agent's answer into another room. ``about`` adds to what the copy says of itself."""
-    src, src_space, target, copy_labels, needs_ver = shareable_answer(conn, message_id, shared_by, target_space_id)
+    src, src_space, target, copy_labels, needs_ver = shareable_answer(
+        conn, message_id, shared_by, target_space_id
+    )
     sharer = _principal(conn, shared_by)["display_name"]
     origin = "their workspace" if src_space["kind"] == "personal" else src_space["name"]
     copied_body = {
@@ -394,7 +408,7 @@ def share_answer(conn, message_id: str, shared_by: str, target_space_id: str, ab
             "playbook_name",
             "playbook_diff",
             "material_change",
-            "by_agent",  # how that message came there, not this copy
+            "by_agent",
         }
     }
     new_body = {
@@ -436,7 +450,9 @@ def _started_from_skill(conn, task_id: str, space_id: str, skill_id: str) -> set
              and (label_ids <> '{}' or exists (select 1 from agent_made where object_id = s.skill_id))""",
         (skill_id,),
     ).fetchone()
-    task = conn.execute("select * from task where task_id = %s and space_id = %s", (task_id, space_id)).fetchone()
+    task = conn.execute(
+        "select * from task where task_id = %s and space_id = %s", (task_id, space_id)
+    ).fetchone()
     if not sk or not task:
         return set()
     log_skill(conn, task, sk)
@@ -456,25 +472,35 @@ def build_messages_router(db: Database) -> APIRouter:
             else:
                 space = _space(conn, space_id, for_update=False)
             if space.get("archived_at") is not None and body.kind in ("chat", "task"):
-                raise HTTPException(409, "this room is closed" if space.get("closed_by") else "this session is archived; unarchive it to post messages")
+                raise HTTPException(
+                    409,
+                    "this room is closed"
+                    if space.get("closed_by")
+                    else "this session is archived; unarchive it to post messages",
+                )
             if body.thread_root_id:
-                require_thread(conn, space, body.thread_root_id, body.author if body.kind in ("chat", "task") else None)
+                require_thread(
+                    conn, space, body.thread_root_id, body.author if body.kind in ("chat", "task") else None
+                )
             message_id = new_id("msg")
             msg_epoch = int(space["current_epoch"])
             msg_labels: set[int] = set()
             msg_body = dict(body.body)
             if body.kind in ("chat", "task"):
-                # Core alone decides what an attachment exposes; never trust caller-supplied attachment metadata.
                 msg_body.pop("attachments", None)
                 msg_body.pop("mentions", None)
                 said = str(msg_body.get("text") or msg_body.get("prompt") or "")
-                mentions = [p for p in parse_mentions(said, room_people(conn, space_id))[0] if p != body.author]
+                mentions = [
+                    p for p in parse_mentions(said, room_people(conn, space_id))[0] if p != body.author
+                ]
                 if mentions:
                     msg_body["mentions"] = mentions
                 if body.artifact_ids:
                     attached: list[dict[str, Any]] = []
                     for aid in dict.fromkeys(body.artifact_ids):
-                        art, _art_space, _art_mine = visible_artifact(conn, aid, body.author, space_id=space_id)
+                        art, _art_space, _art_mine = visible_artifact(
+                            conn, aid, body.author, space_id=space_id
+                        )
                         attached.append(
                             {
                                 "artifact_id": art["artifact_id"],
@@ -490,8 +516,6 @@ def build_messages_router(db: Database) -> APIRouter:
                             msg_epoch = min(msg_epoch, int(art["epoch"]))
                     if attached:
                         msg_body["attachments"] = attached
-                # Screen ALL text fields in human chat / task body (text, prompt, rendered_prompt, etc. — P2-H2/P1-M)
-                # against group DLP rules and attach deal-bound private-room labels.
                 is_service_author = str(body.author or "").startswith("svc:")
                 include_priv_adm = space["kind"] == "private" and bool(space.get("admission"))
                 classified = classify_and_check_room_content(
@@ -527,7 +551,6 @@ def build_messages_router(db: Database) -> APIRouter:
                     body.thread_root_id,
                 ),
             )
-            # P1-C3: Seed prompt & deal-room admission labels into task read_log so answers/artifacts/memories inherit taint!
             if body.kind == "task" and body.task_id:
                 t_row = conn.execute(
                     "select task_id, root_task_id from task where task_id = %s and space_id = %s",
@@ -558,7 +581,6 @@ def build_messages_router(db: Database) -> APIRouter:
                          set last_read_at = greatest(thread_read.last_read_at, now())""",
                     (body.author, space_id, body.thread_root_id),
                 )
-            # Auto-title newly created untitled personal sessions (`ps_*`) from the user's first prompt/message.
             if (
                 space["kind"] == "personal"
                 and space_id != f"personal_{space['created_by']}"
@@ -567,7 +589,9 @@ def build_messages_router(db: Database) -> APIRouter:
             ):
                 raw_txt = str(msg_body.get("text") or msg_body.get("prompt") or "").strip()
                 first_line = raw_txt.splitlines()[0].strip() if raw_txt else ""
-                cleaned_title = re.sub(r"^(?:@[a-z0-9_-]+\s+|/[a-z0-9_-]+\s+)+", "", first_line, flags=re.IGNORECASE).strip()
+                cleaned_title = re.sub(
+                    r"^(?:@[a-z0-9_-]+\s+|/[a-z0-9_-]+\s+)+", "", first_line, flags=re.IGNORECASE
+                ).strip()
                 if cleaned_title:
                     auto_title = cleaned_title[:56].rstrip(" .,;:-")
                     if len(cleaned_title) > 56:
@@ -600,7 +624,6 @@ def build_messages_router(db: Database) -> APIRouter:
             )
         return {"message_id": message_id, "epoch": msg_epoch, "label_ids": label_ids_sorted}
 
-
     @router.get("/v1/spaces/{space_id}/messages")
     def list_messages(
         space_id: str, viewer: str, limit: int = 200, thread_root_id: str | None = None, _=EdgeOrCoreCaller
@@ -621,7 +644,13 @@ def build_messages_router(db: Database) -> APIRouter:
             )
             if not thread_root_id:
                 add_thread_summaries(
-                    conn, space_id, rows, min_epoch=min_epoch, readable=sorted(mine), viewer=viewer, compute_counts=True
+                    conn,
+                    space_id,
+                    rows,
+                    min_epoch=min_epoch,
+                    readable=sorted(mine),
+                    viewer=viewer,
+                    compute_counts=True,
                 )
             return rows
 
@@ -655,35 +684,67 @@ def build_messages_router(db: Database) -> APIRouter:
                 elif row["thread_root_id"] != thread_root_id:
                     raise HTTPException(404, "unknown message")
                 place = (row["created_at"], row["message_id"])
-                # One extra on each side says whether there is more.
                 newer = _feed(
-                    conn, space_id, scope, limit=limit // 2 + 1, root=thread_root_id, side=">", place=place, include_reply_counts=False
+                    conn,
+                    space_id,
+                    scope,
+                    limit=limit // 2 + 1,
+                    root=thread_root_id,
+                    side=">",
+                    place=place,
+                    include_reply_counts=False,
                 )
                 more_after = len(newer) > limit // 2
                 newer = newer[: limit // 2]
                 want = limit - len(newer)
                 older = _feed(
-                    conn, space_id, scope, limit=want + 1, root=thread_root_id, side="<=", place=place, include_reply_counts=False
+                    conn,
+                    space_id,
+                    scope,
+                    limit=want + 1,
+                    root=thread_root_id,
+                    side="<=",
+                    place=place,
+                    include_reply_counts=False,
                 )
                 more_before = len(older) > want
                 rows = older[-want:] + newer
             elif after:
                 place = _read_place(after)
                 rows = _feed(
-                    conn, space_id, scope, limit=limit + 1, root=thread_root_id, side=">", place=place, include_reply_counts=False
+                    conn,
+                    space_id,
+                    scope,
+                    limit=limit + 1,
+                    root=thread_root_id,
+                    side=">",
+                    place=place,
+                    include_reply_counts=False,
                 )
                 more_before, more_after = True, len(rows) > limit
                 rows = rows[:limit]
             else:
                 place = _read_place(before) if before else None
                 rows = _feed(
-                    conn, space_id, scope, limit=limit + 1, root=thread_root_id, place=place, include_reply_counts=False
+                    conn,
+                    space_id,
+                    scope,
+                    limit=limit + 1,
+                    root=thread_root_id,
+                    place=place,
+                    include_reply_counts=False,
                 )
                 more_before, more_after = len(rows) > limit, before is not None
                 rows = rows[-limit:]
             if not thread_root_id:
                 add_thread_summaries(
-                    conn, space_id, rows, min_epoch=min_epoch, readable=sorted(mine), viewer=viewer, compute_counts=True
+                    conn,
+                    space_id,
+                    rows,
+                    min_epoch=min_epoch,
+                    readable=sorted(mine),
+                    viewer=viewer,
+                    compute_counts=True,
                 )
         return {
             "messages": rows,
@@ -737,7 +798,8 @@ def build_messages_router(db: Database) -> APIRouter:
                 if space["kind"] == "private" and (parent["epoch"] < min_ep or parent["epoch"] > body.epoch):
                     raise HTTPException(404, "unknown parent artifact")
                 run = conn.execute(
-                    "select root_task_id from task where task_id = %s and space_id = %s", (body.task_id, body.space_id)
+                    "select root_task_id from task where task_id = %s and space_id = %s",
+                    (body.task_id, body.space_id),
                 ).fetchone()
                 ep = epoch_info(conn, body.space_id, body.epoch)
                 refuse_if_newer(
@@ -795,7 +857,6 @@ def build_messages_router(db: Database) -> APIRouter:
                 if body.task_id
                 else None
             )
-            # P1-C3: Union task read_log + prompt labels + room admission + metadata DLP onto agent-created artifacts!
             if art_task is not None:
                 from .helpers import _context_label_set
 
@@ -858,7 +919,6 @@ def build_messages_router(db: Database) -> APIRouter:
             )
         return {"artifact_id": artifact_id, "series_id": series_id, "version": version, "render_mode": rmode}
 
-
     @router.get("/v1/artifacts/{artifact_id}")
     def get_artifact(
         artifact_id: str,
@@ -874,19 +934,16 @@ def build_messages_router(db: Database) -> APIRouter:
         with db.tx() as conn:
             if viewer:
                 row, space, min_epoch, mine = visible_artifact_scope(conn, artifact_id, viewer)
-                # L14: Null out parent_artifact_id if parent is pre-join or unreadable to viewer.
                 item = dict(row)
-                item["render_mode"] = effective_render_mode(item.get("render_mode"), item["kind"], item["name"])
+                item["render_mode"] = effective_render_mode(
+                    item.get("render_mode"), item["kind"], item["name"]
+                )
                 if item.get("parent_artifact_id"):
                     par = conn.execute(
                         "select epoch, label_ids from artifact where artifact_id = %s and space_id = %s and deleted_at is null",
                         (item["parent_artifact_id"], row["space_id"]),
                     ).fetchone()
-                    if (
-                        not par
-                        or par["epoch"] < min_epoch
-                        or not label_set_readable(par["label_ids"], mine)
-                    ):
+                    if not par or par["epoch"] < min_epoch or not label_set_readable(par["label_ids"], mine):
                         item["parent_artifact_id"] = None
                 row = item
             else:
@@ -905,7 +962,6 @@ def build_messages_router(db: Database) -> APIRouter:
                 if not ep or (ep["end_reason"] == "revocation"):
                     raise HTTPException(404, "unknown artifact")
                 min_epoch = 0
-                # Enforce private-room min epoch across all current members so sandbox cannot load pre-join uploads (M3).
                 if space["kind"] == "private":
                     min_row = conn.execute(
                         "select coalesce(max(joined_epoch), 0) as m from space_member where space_id = %s",
@@ -916,13 +972,18 @@ def build_messages_router(db: Database) -> APIRouter:
                         raise HTTPException(404, "unknown artifact")
                 if not label_set_readable(row["label_ids"], set(ep["permitted_label_ids"])):
                     raise HTTPException(404, "unknown artifact")
-                # P2-H5: Sandbox/agent tasks must NEVER load pending or failed unclassified files!
                 if row.get("classification_state", "ready") != "ready":
                     raise HTTPException(404, "unknown artifact")
-                # Pass2-#13: Enforce room_files kill-switch on sandbox load_data artifact reads too!
                 if (
                     row.get("uploaded_by") is not None
-                    and check_tool_policy_allowed(conn, task, space, "room_files.read", check_scope=False, enforce_promoted_approval=False)
+                    and check_tool_policy_allowed(
+                        conn,
+                        task,
+                        space,
+                        "room_files.read",
+                        check_scope=False,
+                        enforce_promoted_approval=False,
+                    )
                     is not None
                 ):
                     raise HTTPException(403, "room_files is disabled by policy")
@@ -931,7 +992,6 @@ def build_messages_router(db: Database) -> APIRouter:
                         conn, task, space, row, min_epoch, set(ep["permitted_label_ids"]), stored_file=True
                     )
             return row
-
 
     @router.get("/v1/spaces/{space_id}/artifacts")
     def list_artifacts(space_id: str, viewer: str, _=EdgeOrCoreCaller) -> list[dict]:
@@ -950,15 +1010,15 @@ def build_messages_router(db: Database) -> APIRouter:
             visible_rows = [r for r in rows if label_set_readable(r["label_ids"], mine)]
             visible_ids = {r["artifact_id"] for r in visible_rows}
             scenario_series_ids = {
-                r.get("series_id") or r["artifact_id"]
-                for r in visible_rows
-                if r["kind"] == "scenario"
+                r.get("series_id") or r["artifact_id"] for r in visible_rows if r["kind"] == "scenario"
             }
             can_remove_by_series: dict[str, bool] = {}
             if scenario_series_ids:
                 from .viewer_access import can_remove_room_calculator, series_origin_creators
 
-                origin_by_series = series_origin_creators(conn, space_id, scenario_series_ids, kind="scenario")
+                origin_by_series = series_origin_creators(
+                    conn, space_id, scenario_series_ids, kind="scenario"
+                )
                 can_remove_by_series = {
                     sid: can_remove_room_calculator(conn, space_row, origin_by_series.get(sid), viewer)
                     for sid in scenario_series_ids
@@ -973,10 +1033,8 @@ def build_messages_router(db: Database) -> APIRouter:
                 if item["kind"] == "scenario":
                     sid = item.get("series_id") or item["artifact_id"]
                     item["can_remove"] = can_remove_by_series.get(sid, False)
-                # L14: Never leak an inaccessible pre-join/unpermitted parent_artifact_id in list output.
                 if item.get("parent_artifact_id") not in visible_ids:
                     item["parent_artifact_id"] = None
-                # Keep compact chart JSON inline so feed cards render immediately; strip heavy HTML/SVG from list payload.
                 ic = item.get("inline_content")
                 if not (rmode == "chart" and isinstance(ic, str) and len(ic) <= 24_000):
                     item.pop("inline_content", None)

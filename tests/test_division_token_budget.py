@@ -23,12 +23,17 @@ def admins(apps):
             json={"principal_id": pid, "display_name": pid, "barrier": "public", "groups": ["dtb-base"]},
         ).raise_for_status()
         if role:
-            s.post("/v1/roles", json={"principal_id": pid, "role": role, "scope_id": scope}).raise_for_status()
+            s.post(
+                "/v1/roles", json={"principal_id": pid, "role": role, "scope_id": scope}
+            ).raise_for_status()
     return s
 
 
 def _seed(s, division_id: str, **extra) -> dict:
-    r = s.post("/v1/divisions", json={"division_id": division_id, "display_name": "Desk", "group_ids": ["dtb-base"], **extra})
+    r = s.post(
+        "/v1/divisions",
+        json={"division_id": division_id, "display_name": "Desk", "group_ids": ["dtb-base"], **extra},
+    )
     assert r.status_code == 200, r.text
     return r.json()
 
@@ -43,7 +48,6 @@ def test_platform_admin_sets_the_limit_and_reseeding_keeps_it(admins):
     assert raised.status_code == 200, raised.text
     assert raised.json()["token_budget_per_task"] == 2_500_000
 
-    # The seeder posts divisions without a limit on every start; that must not reset the admin's value.
     assert _seed(s, "dtb_desk")["token_budget_per_task"] == 2_500_000
     assert _seed(s, "dtb_desk", token_budget_per_task=750_000)["token_budget_per_task"] == 750_000
 
@@ -56,12 +60,18 @@ def test_migration_moves_only_divisions_on_the_old_default(admins):
 
     _seed(admins, "dtb_old_default", token_budget_per_task=200_000)
     _seed(admins, "dtb_custom", token_budget_per_task=350_000)
-    script = resources.files("conclave_db").joinpath("migrations/0017_division_token_budget_default.sql").read_text()
+    script = (
+        resources.files("conclave_db")
+        .joinpath("migrations/0017_division_token_budget_default.sql")
+        .read_text()
+    )
     with Database().tx() as conn:
         conn.execute(script)
         limits = {
             r["division_id"]: r["token_budget_per_task"]
-            for r in conn.execute("select division_id, token_budget_per_task from division where division_id like 'dtb_%'").fetchall()
+            for r in conn.execute(
+                "select division_id, token_budget_per_task from division where division_id like 'dtb_%'"
+            ).fetchall()
         }
     assert limits["dtb_old_default"] == 1_000_000
     assert limits["dtb_custom"] == 350_000

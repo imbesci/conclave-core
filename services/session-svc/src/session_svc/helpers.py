@@ -28,8 +28,6 @@ _AgentsOrCoreCaller = require_caller_roles(
 
 log = logging.getLogger("conclave.session")
 
-#: A file ``a`` from a subagent ``t`` that failed or was cancelled. It may be half done, so people aren't offered it. The
-#: lineage in ``compliance`` still shows it: that is the record of what happened.
 LEFT_BY_UNFINISHED_CHILD = "(t.parent_task_id is not null and t.status in ('failed', 'cancelled'))"
 
 
@@ -196,7 +194,6 @@ def sync_principal_barriers(
     resulting = preserved | desired_set
     assert_no_self_conflicting_barriers(conn, resulting, prior_barriers=prior_all)
 
-    # Remove only stale rows owned by `owned` that are no longer desired.
     if desired_set:
         conn.execute(
             """delete from principal_barrier
@@ -208,7 +205,6 @@ def sync_principal_barriers(
             "delete from principal_barrier where principal_id = %s and source = any(%s)",
             (pid, list(owned)),
         )
-    # Displace conflicting peer-directory barriers (e.g. Entra moving public->private clears stale SCIM public, H1).
     if displaced_dir and displace_sources:
         conn.execute(
             """delete from principal_barrier
@@ -221,7 +217,6 @@ def sync_principal_barriers(
                where principal_id = %s and source = 'manual' and barrier = any(%s)""",
             (pid, sorted(displaced_manual_desk)),
         )
-    # Unconditionally insert every desired barrier under this writer's own `source` (composite PK B1).
     for b in sorted(desired_set):
         conn.execute(
             """insert into principal_barrier (principal_id, barrier, source)
@@ -244,7 +239,6 @@ def rescope_principals_batch(
     if not active_pids:
         return []
     changed: list[dict] = []
-    # 1. Fetch all affected spaces in deterministic lock order (already locked by caller).
     spaces = conn.execute(
         """select s.* from space s
            where exists (
@@ -253,7 +247,6 @@ def rescope_principals_batch(
            order by s.space_id for update""",
         (active_pids,),
     ).fetchall()
-    # Map space_id -> list of active changed member pids in that space.
     members_rows = conn.execute(
         "select space_id, principal_id from space_member where principal_id = any(%s)",
         (active_pids,),
@@ -515,7 +508,9 @@ def _ensure_personal_space(conn, principal_id: str) -> str:
 
 def _space(conn, space_id: str, *, for_update: bool = False) -> dict:
     if for_update:
-        row = conn.execute("select * from space where space_id = %s for no key update", (space_id,)).fetchone()
+        row = conn.execute(
+            "select * from space where space_id = %s for no key update", (space_id,)
+        ).fetchone()
     else:
         row = conn.execute("select * from space where space_id = %s", (space_id,)).fetchone()
     if not row:
@@ -546,9 +541,7 @@ def check_cross_division_room_allowed(
     unique_members = list(dict.fromkeys(m for m in member_ids if m))
     if len(unique_members) < 2:
         return True, None
-    divs = conn.execute(
-        "select division_id, group_ids, allow_cross_division_rooms from division"
-    ).fetchall()
+    divs = conn.execute("select division_id, group_ids, allow_cross_division_rooms from division").fetchall()
     restricted = [d for d in divs if not d.get("allow_cross_division_rooms", True)]
     if not restricted:
         return True, None
@@ -576,7 +569,12 @@ def _admit(conn, space: dict, principal_id: str) -> None:
     person = _principal(conn, principal_id)
     if person.get("is_service"):
         raise HTTPException(
-            403, {"error": "admission_denied", "principal_id": principal_id, "reason": "service principals cannot join spaces"}
+            403,
+            {
+                "error": "admission_denied",
+                "principal_id": principal_id,
+                "reason": "service principals cannot join spaces",
+            },
         )
     if not person.get("active", True):
         raise HTTPException(

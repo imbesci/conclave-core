@@ -23,7 +23,7 @@ from .file_text import MAX_FILE_BYTES, MAX_INLINE_SECTIONS, MAX_PAGES, MAX_SECTI
 from .live import hub
 
 MAX_CHUNK_CHARS = MAX_SECTION_CHARS
-MAX_NAME_CHARS, MAX_NAME_BYTES = 160, 200  # a file system allows 255 bytes, and an id goes in front
+MAX_NAME_CHARS, MAX_NAME_BYTES = 160, 200
 
 
 class StoredFile(BaseModel):
@@ -155,7 +155,9 @@ def save_artifact(
         require_room_save(conn, space, source_epoch)
 
     space_id = space["space_id"]
-    epoch = version_epoch(space, int(revises["epoch"])) if revises is not None else int(space["current_epoch"])
+    epoch = (
+        version_epoch(space, int(revises["epoch"])) if revises is not None else int(space["current_epoch"])
+    )
     name = clean_name(file.name, (revises or {}).get("name") or "file")
     title = title or (revises or {}).get("title") or name
     sha = str(file.meta.get("raw_sha256") or "")
@@ -171,12 +173,8 @@ def save_artifact(
         *sheet_names,
         *chunk_texts,
     ]
-    text_hash = normalized_text_sha256(
-        [inline_content or "", *chunk_texts]
-    )
+    text_hash = normalized_text_sha256([inline_content or "", *chunk_texts])
 
-    # P2-C2, P2-C3, P2-M6: Inherit labels & block no_reshare from prior copies (exact SHA-256 or extracted text hash)
-    # in this space or any other room the actor can read.
     prior_hash_labels: set[int] = set()
     actor_perm = viewer_permitted(conn, saved_by)
     if sha:
@@ -212,9 +210,9 @@ def save_artifact(
                 )
                 raise HTTPException(403, msg)
 
-    # When revising an existing in-room artifact, pre-existing labels stay monotonically attached (actor-checked)
-    # while ANY newly classified DLP/MIP labels or newly introduced prior-hash labels are strictly epoch-checked!
-    base_existing = sorted({*label_ids, *_division_upload_labels(conn, space), *((revises or {}).get("label_ids") or [])})
+    base_existing = sorted(
+        {*label_ids, *_division_upload_labels(conn, space), *((revises or {}).get("label_ids") or [])}
+    )
     if prior_hash_labels - set(base_existing):
         ep_info = epoch_info(conn, space_id, epoch)
         ep_perm = set(ep_info["permitted_label_ids"]) if ep_info else set()
@@ -248,11 +246,15 @@ def save_artifact(
     if revises:
         series_id = revises["series_id"]
         conn.execute("select artifact_id from artifact where series_id = %s for update", (series_id,))
-        top = conn.execute("select max(version) as v from artifact where series_id = %s", (series_id,)).fetchone()
+        top = conn.execute(
+            "select max(version) as v from artifact where series_id = %s", (series_id,)
+        ).fetchone()
         version = int(top["v"] or 1) + 1
-    meta = {**file.meta, **({"save_note": note.strip()} if note.strip() else {}), **({"source": source} if source else {})}
-    # P2-H5 / P2-N6: Deferred uploads stay uploader-only until background DLP finishes; inline uploads with
-    # no_text, truncation, or unreadable pages are quarantined ('failed') as uploader-only too.
+    meta = {
+        **file.meta,
+        **({"save_note": note.strip()} if note.strip() else {}),
+        **({"source": source} if source else {}),
+    }
     incomplete_read = bool(
         file.meta.get("no_text") or file.meta.get("truncated") or file.meta.get("unreadable_pages")
     )
@@ -268,15 +270,37 @@ def save_artifact(
         values (%s, %s, %s, null, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
         """,
         (
-            artifact_id, space_id, epoch, lids, uri, kind, name, file.size_bytes, saved_by, file.page_count,
-            json.dumps(meta), series_id, version, revises["artifact_id"] if revises else None, title, mime,
-            sha, render_mode, inline_content, classification_state, text_hash,
+            artifact_id,
+            space_id,
+            epoch,
+            lids,
+            uri,
+            kind,
+            name,
+            file.size_bytes,
+            saved_by,
+            file.page_count,
+            json.dumps(meta),
+            series_id,
+            version,
+            revises["artifact_id"] if revises else None,
+            title,
+            mime,
+            sha,
+            render_mode,
+            inline_content,
+            classification_state,
+            text_hash,
         ),
     )
     store_text(
         conn,
         {
-            "artifact_id": artifact_id, "space_id": space_id, "epoch": epoch, "label_ids": lids, "kind": kind,
+            "artifact_id": artifact_id,
+            "space_id": space_id,
+            "epoch": epoch,
+            "label_ids": lids,
+            "kind": kind,
             "uploaded_by": saved_by,
         },
         file.chunks,
@@ -302,11 +326,16 @@ def save_artifact(
         conn.execute(
             """insert into message (message_id, space_id, epoch, author, kind, body, label_ids)
                values (%s, %s, %s, %s, 'chat', %s, %s)""",
-            (message_id, space_id, epoch, saved_by, json.dumps({"text": message, "attachments": [saved]}), lids),
+            (
+                message_id,
+                space_id,
+                epoch,
+                saved_by,
+                json.dumps({"text": message, "attachments": [saved]}),
+                lids,
+            ),
         )
-        hub.publish_space_event(
-            space_id, "message", epoch=epoch, vis_epoch=epoch, vis_labels=lids, conn=conn
-        )
+        hub.publish_space_event(space_id, "message", epoch=epoch, vis_epoch=epoch, vis_labels=lids, conn=conn)
     hub.publish_space_event(space_id, "artifact", epoch=epoch, vis_epoch=epoch, vis_labels=lids, conn=conn)
     return {
         **saved,

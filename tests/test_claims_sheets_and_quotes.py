@@ -12,10 +12,24 @@ from session_svc.evidence import Source, match_quote
 REVENUE = "Northwind's revenue was $250M in FY2024."
 
 
-def sheet(name: str, fy23: str = "$1250M", fy24: str = "$250M", *, title: str = "Northwind Logistics model.xlsx", text: str = "") -> Source:
+def sheet(
+    name: str,
+    fy23: str = "$1250M",
+    fy24: str = "$250M",
+    *,
+    title: str = "Northwind Logistics model.xlsx",
+    text: str = "",
+) -> Source:
     text = text or f"| Metric | FY2023 | FY2024 |\n| --- | --- | --- |\n| Revenue | {fy23} | {fy24} |"
     return Source(
-        server="store1", object_ref=f"wb-1#sheet={name}", task_id="t_1", title=title, text=text, label_id=1, doc="store1:wb-1", sheet=name
+        server="store1",
+        object_ref=f"wb-1#sheet={name}",
+        task_id="t_1",
+        title=title,
+        text=text,
+        label_id=1,
+        doc="store1:wb-1",
+        sheet=name,
     )
 
 
@@ -25,21 +39,51 @@ def found(answer: str, *sources: Source) -> str | None:
     return finding.verdict if finding else None
 
 
-# ---------------------------------------------------------------- sheets
-
-
 @pytest.mark.parametrize(
     "name",
-    ["Budget", "Budget · rows 1-3", "FY24_Budget", "Plan", "Downside case", "Base case", "Lender case", "Pro forma", "ProForma", "Forecast",
-     "Guidance", "Consensus", "Peers", "Q4", "Dec-24", "LTM", "Contoso", "US"],
-)  # fmt: skip
+    [
+        "Budget",
+        "Budget · rows 1-3",
+        "FY24_Budget",
+        "Plan",
+        "Downside case",
+        "Base case",
+        "Lender case",
+        "Pro forma",
+        "ProForma",
+        "Forecast",
+        "Guidance",
+        "Consensus",
+        "Peers",
+        "Q4",
+        "Dec-24",
+        "LTM",
+        "Contoso",
+        "US",
+    ],
+)
 def test_a_sheet_of_other_figures_does_not_confirm_the_reported_one(name):
     assert found(REVENUE, sheet(name)) is None
     assert found("Revenue was $250M in FY2024.", sheet(name, title="Model.xlsx")) is None
     assert found(REVENUE, sheet(name), sheet("Actuals", "$1100M", "$390M")) is None
 
 
-@pytest.mark.parametrize("name", ["Sheet1", "Summary", "P&L", "P&L · rows 1-3", "FY2024", "Data", "Actuals", "Reported", "Income Statement", "KPIs", ""])
+@pytest.mark.parametrize(
+    "name",
+    [
+        "Sheet1",
+        "Summary",
+        "P&L",
+        "P&L · rows 1-3",
+        "FY2024",
+        "Data",
+        "Actuals",
+        "Reported",
+        "Income Statement",
+        "KPIs",
+        "",
+    ],
+)
 def test_a_sheet_with_a_neutral_name_still_confirms(name):
     assert found(REVENUE, sheet(name)) == "supported"
     assert found("Revenue was $250M in FY2024.", sheet(name, title="Model.xlsx")) == "supported"
@@ -79,10 +123,16 @@ def test_comparing_with_the_budget_does_not_make_a_figure_the_budgets(answer):
 
 
 def test_an_actual_column_and_a_named_peer_are_confirmed_on_their_sheets():
-    mixed = sheet("Forecast", text="| Metric | FY2024 Actual | FY2025 |\n|---|---|---|\n| Revenue | $250M | $300M |")
+    mixed = sheet(
+        "Forecast", text="| Metric | FY2024 Actual | FY2025 |\n|---|---|---|\n| Revenue | $250M | $300M |"
+    )
     assert found(REVENUE, mixed) == "supported"
     assert found("Northwind's revenue was $300M in FY2025.", mixed) is None
-    peers = sheet("Peers", title="Model", text="| Company | Revenue FY2024 |\n|---|---|\n| Contoso | $250M |\n| Harbor | $90M |")
+    peers = sheet(
+        "Peers",
+        title="Model",
+        text="| Company | Revenue FY2024 |\n|---|---|\n| Contoso | $250M |\n| Harbor | $90M |",
+    )
     assert found("Contoso's revenue was $250M in FY2024.", peers) == "supported"
 
 
@@ -103,7 +153,9 @@ def test_figures_of_one_claim_do_not_come_from_two_scopes():
     assert found("US and EU revenue was $150M in FY2024.", us, eu) is None
     assert found("US revenue was $250M and EU revenue was $150M in FY2024.", us, eu) == "supported"
     assert found("U.S. revenue was $250M in FY2024.", us, eu) == "supported"
-    debt = sheet("Balance Sheet", text="| Metric | FY2023 | FY2024 |\n|---|---|---|\n| Net debt | $700M | $600M |")
+    debt = sheet(
+        "Balance Sheet", text="| Metric | FY2023 | FY2024 |\n|---|---|---|\n| Net debt | $700M | $600M |"
+    )
     both = "Northwind's revenue was $250M and net debt was $600M in FY2024."
     assert found(both, sheet("P&L"), debt) == "supported"
     assert found(both, sheet("Summary"), sheet("P&L"), debt) == "supported"
@@ -122,8 +174,6 @@ def test_large_workbooks_are_compared_quickly():
     assert check_by_rule(split_claims(REVENUE)[0], known).verdict == "supported"
     assert time.monotonic() - start < 3
 
-
-# ---------------------------------------------------------------- quotes
 
 CLAUSE = (
     "The Borrower is entitled to terminate the facility upon a change of control of the group in each case as determined in "
@@ -173,7 +223,10 @@ def test_a_long_quote_with_the_parties_swapped_is_not_in_the_source():
         (CLAUSE, CLAUSE.replace(" ", "\n ")),
         (CLAUSE, CLAUSE.replace("facilities", "facil-\nities")),
         (CLAUSE, CLAUSE.replace("facilities", "facil- ities")),
-        (CLAUSE.replace("each case", "each non-cash case"), CLAUSE.replace("each case", "each non-\ncash case")),
+        (
+            CLAUSE.replace("each case", "each non-cash case"),
+            CLAUSE.replace("each case", "each non-\ncash case"),
+        ),
         (CLAUSE, CLAUSE.replace("facility", "facility²")),
         (CLAUSE, CLAUSE.replace("facility", "facility (2)")),
         (CLAUSE, CLAUSE.replace("agreement", "“agreement”")),
@@ -187,13 +240,18 @@ def test_a_long_quote_with_the_parties_swapped_is_not_in_the_source():
         (CLAUSE.replace("of the closing", "of closing"), CLAUSE),
         ("The Borrower is entitled ...", CLAUSE),
     ],
-)  # fmt: skip
+)
 def test_a_quote_that_differs_only_in_typography_is_still_found(quote, source):
     assert match_quote(quote, source) in ("exact", "close")
 
 
 def test_an_ellipsis_does_not_hide_a_not():
-    assert match_quote("The Borrower shall … permit Liquidity to fall", "The Borrower shall not permit Liquidity to fall") == "missing"
+    assert (
+        match_quote(
+            "The Borrower shall … permit Liquidity to fall", "The Borrower shall not permit Liquidity to fall"
+        )
+        == "missing"
+    )
 
 
 def test_another_tranche_is_another_word():

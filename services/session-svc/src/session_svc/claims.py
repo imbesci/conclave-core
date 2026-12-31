@@ -56,8 +56,6 @@ PASSING: frozenset[str] = frozenset({"supported", "calculated"})
 MAX_CLAIMS = 200
 MAX_CLAIM_CHARS = 800
 
-# Words that say which way a figure moved or which side of a limit it is on. A source that says the opposite next to
-# the same number doesn't support the claim.
 _UP = {"rose", "rise", "rises", "rising", "up", "increase", "increased", "increases", "grew", "grow", "growth", "gain", "gained",
        "higher", "improved", "widened", "expanded", "profit"}  # fmt: skip
 _DOWN = {"fell", "fall", "falls", "falling", "down", "decrease", "decreased", "decreases", "decline", "declined", "declines",
@@ -66,24 +64,85 @@ _BELOW = {"below", "under", "beneath", "maximum", "cap", "capped"}
 _ABOVE = {"above", "over", "exceeds", "exceeded", "exceeding", "minimum", "floor"}
 _GROSS = {"gross"}
 _NET = {"net"}
-# Words marking a covenant/limit/cap/floor vs an actual reported figure, and forward guidance/target roles.
-_HARD_LIMIT_ROLES = frozenset({
-    "covenant", "covenants", "limit", "limits", "cap", "capped", "floor", "maximum", "max", "minimum", "min",
-    "threshold", "thresholds", "requirement", "requirements", "required", "permitted", "ceiling",
-})
+_HARD_LIMIT_ROLES = frozenset(
+    {
+        "covenant",
+        "covenants",
+        "limit",
+        "limits",
+        "cap",
+        "capped",
+        "floor",
+        "maximum",
+        "max",
+        "minimum",
+        "min",
+        "threshold",
+        "thresholds",
+        "requirement",
+        "requirements",
+        "required",
+        "permitted",
+        "ceiling",
+    }
+)
 _TARGET_ROLES = frozenset({"target", "targets", "targeting", "guidance", "budget"})
-_NEGATIONS = frozenset({
-    "no", "not", "never", "neither", "nor", "none", "nothing", "nowhere", "without", "non",
-    "cannot", "cant", "didnt", "doesnt", "dont", "isnt", "arent", "wasnt", "werent", "wont", "wouldnt",
-    "couldnt", "shouldnt", "hasnt", "havent", "hadnt", "mustnt",
-    "fail", "failed", "fails", "failing", "failure",
-    "breach", "breached", "breaches", "breaching",
-    "default", "defaulted", "defaults", "defaulting",
-    "unable", "lack", "lacks", "lacking", "absent", "unmet",
-    "noncompliance", "violate", "violated", "violates", "violation",
-})
+_NEGATIONS = frozenset(
+    {
+        "no",
+        "not",
+        "never",
+        "neither",
+        "nor",
+        "none",
+        "nothing",
+        "nowhere",
+        "without",
+        "non",
+        "cannot",
+        "cant",
+        "didnt",
+        "doesnt",
+        "dont",
+        "isnt",
+        "arent",
+        "wasnt",
+        "werent",
+        "wont",
+        "wouldnt",
+        "couldnt",
+        "shouldnt",
+        "hasnt",
+        "havent",
+        "hadnt",
+        "mustnt",
+        "fail",
+        "failed",
+        "fails",
+        "failing",
+        "failure",
+        "breach",
+        "breached",
+        "breaches",
+        "breaching",
+        "default",
+        "defaulted",
+        "defaults",
+        "defaulting",
+        "unable",
+        "lack",
+        "lacks",
+        "lacking",
+        "absent",
+        "unmet",
+        "noncompliance",
+        "violate",
+        "violated",
+        "violates",
+        "violation",
+    }
+)
 _EXCLUSIONS = frozenset({"exclude", "excluded", "excludes", "excluding"})
-# Standard credit/accounting compound terms where "default", "non-", or "no-" is a domain term rather than a negation.
 _DOMAIN_COMPOUNDS_RE = re.compile(
     r"\b(?:"
     r"events?\s+of\s+default"
@@ -95,26 +154,146 @@ _DOMAIN_COMPOUNDS_RE = re.compile(
     r")\b",
     re.IGNORECASE,
 )
-# Common financial/credit nouns that are often Title-Cased in credit memos and term sheets (not company proper nouns).
-_FINANCIAL_NOUNS = frozenset({
-    "revolving", "credit", "facility", "term", "loan", "notes", "revolver", "ebitda", "ebit", "revenue", "revenues",
-    "sales", "leverage", "covenant", "margin", "liquidity", "interest", "coverage", "headroom", "commitment",
-    "commitments", "fee", "fees", "maturity", "default", "event", "income", "cash", "flow", "debt", "equity",
-    "capital", "asset", "assets", "spread", "rate", "capex", "headcount", "dividend", "tranche", "exposure", "limit",
-    "coupon", "yield", "valuation", "enterprise", "borrowing", "base", "sublimit", "availability", "balance", "ratio",
-    "borrower", "lender", "collateral", "lien", "pricing", "floor", "cap", "amortization", "prepayment", "depreciation",
-    "rent", "lease", "deposit", "profit", "earnings", "expense", "expenses", "cost", "costs", "opex", "fcf", "loss",
-    "yoy", "qoq", "mom",
-})
-# Modifiers/qualifiers that should not be the sole overlap matching two different metrics ("Net debt" vs "Net revenue").
-_QUALIFIERS = frozenset({
-    "net", "gross", "adjusted", "consolidated", "senior", "secured", "unsecured", "subordinated", "operating",
-    "current", "prior", "fiscal", "annual", "quarterly", "minimum", "maximum", "target", "average", "weighted",
-    "projected", "estimated", "reported", "actual", "trailing", "forward", "non", "gaap", "forma", "pro", "first",
-    "second", "third", "fourth", "final", "initial", "opening", "closing", "ending", "beginning", "available",
-    "aggregate", "combined", "standalone", "core", "underlying", "recurring", "diluted", "basic", "continuing",
-    "discontinued", "totaled", "totaling", "stood", "remained", "reached",
-})
+_FINANCIAL_NOUNS = frozenset(
+    {
+        "revolving",
+        "credit",
+        "facility",
+        "term",
+        "loan",
+        "notes",
+        "revolver",
+        "ebitda",
+        "ebit",
+        "revenue",
+        "revenues",
+        "sales",
+        "leverage",
+        "covenant",
+        "margin",
+        "liquidity",
+        "interest",
+        "coverage",
+        "headroom",
+        "commitment",
+        "commitments",
+        "fee",
+        "fees",
+        "maturity",
+        "default",
+        "event",
+        "income",
+        "cash",
+        "flow",
+        "debt",
+        "equity",
+        "capital",
+        "asset",
+        "assets",
+        "spread",
+        "rate",
+        "capex",
+        "headcount",
+        "dividend",
+        "tranche",
+        "exposure",
+        "limit",
+        "coupon",
+        "yield",
+        "valuation",
+        "enterprise",
+        "borrowing",
+        "base",
+        "sublimit",
+        "availability",
+        "balance",
+        "ratio",
+        "borrower",
+        "lender",
+        "collateral",
+        "lien",
+        "pricing",
+        "floor",
+        "cap",
+        "amortization",
+        "prepayment",
+        "depreciation",
+        "rent",
+        "lease",
+        "deposit",
+        "profit",
+        "earnings",
+        "expense",
+        "expenses",
+        "cost",
+        "costs",
+        "opex",
+        "fcf",
+        "loss",
+        "yoy",
+        "qoq",
+        "mom",
+    }
+)
+_QUALIFIERS = frozenset(
+    {
+        "net",
+        "gross",
+        "adjusted",
+        "consolidated",
+        "senior",
+        "secured",
+        "unsecured",
+        "subordinated",
+        "operating",
+        "current",
+        "prior",
+        "fiscal",
+        "annual",
+        "quarterly",
+        "minimum",
+        "maximum",
+        "target",
+        "average",
+        "weighted",
+        "projected",
+        "estimated",
+        "reported",
+        "actual",
+        "trailing",
+        "forward",
+        "non",
+        "gaap",
+        "forma",
+        "pro",
+        "first",
+        "second",
+        "third",
+        "fourth",
+        "final",
+        "initial",
+        "opening",
+        "closing",
+        "ending",
+        "beginning",
+        "available",
+        "aggregate",
+        "combined",
+        "standalone",
+        "core",
+        "underlying",
+        "recurring",
+        "diluted",
+        "basic",
+        "continuing",
+        "discontinued",
+        "totaled",
+        "totaling",
+        "stood",
+        "remained",
+        "reached",
+    }
+)
 _CLAUSE_SEP_RE = re.compile(
     r"(?<!\d),|,(?!\d)|[;:|—–]|\b(?:and|but|while|whereas|versus|vs\.?|against|compared\s+to|with|when|if|where)\b",
     re.IGNORECASE,
@@ -156,13 +335,13 @@ class Claim:
     end: int
     text: str
     kind: Literal["sentence", "bullet", "cell", "heading", "statement", "file", "rest"]
-    context: str = ""  # a table cell's row and column names
+    context: str = ""
     figures: list[Figure] = field(default_factory=list)
     dates: list[DateMention] = field(default_factory=list)
     quotes: list[str] = field(default_factory=list)
     cited: list[str] = field(default_factory=list)
-    about: frozenset[str] = frozenset()  # whom the answer was talking about, for a claim that names nobody
-    maybe_about: frozenset[str] = frozenset()  # capitals since then that may only start a sentence
+    about: frozenset[str] = frozenset()
+    maybe_about: frozenset[str] = frozenset()
 
     @property
     def parts(self) -> int:
@@ -196,7 +375,11 @@ def split_claims(text: str, known_ids: Iterable[str] = (), *, include_fenced: bo
         if claim is None:
             continue
         if len(out) >= MAX_CLAIMS:
-            out.append(Claim(len(out) + 1, start, len(text), "The rest of this answer was too long to check.", "rest"))
+            out.append(
+                Claim(
+                    len(out) + 1, start, len(text), "The rest of this answer was too long to check.", "rest"
+                )
+            )
             break
         claim.n = len(out) + 1
         out.append(claim)
@@ -205,7 +388,7 @@ def split_claims(text: str, known_ids: Iterable[str] = (), *, include_fenced: bo
 
 
 def _carry_names(text: str, claims: Sequence[Claim]) -> None:
-    """"Northwind had a strong year. Revenue was $344M." is a claim about Northwind."""
+    """ "Northwind had a strong year. Revenue was $344M." is a claim about Northwind."""
     about: frozenset[str] = frozenset()
     maybe: frozenset[str] = frozenset()
     at = 0
@@ -233,14 +416,16 @@ def _fence_has_claims(tag: str, body: str) -> bool:
     return any(_TABLE_RULE_RE.match(ln) for ln in body.split("\n"))
 
 
-def _blocks(text: str, *, include_fenced: bool = False) -> Iterable[tuple[int, int, str, str, HeaderContext | None]]:
+def _blocks(
+    text: str, *, include_fenced: bool = False
+) -> Iterable[tuple[int, int, str, str, HeaderContext | None]]:
     """Sentences, bullets, headings and table cells, in order."""
     lines: list[tuple[int, str]] = []
     pos = 0
     for line in text.split("\n"):
         lines.append((pos, line))
         pos += len(line) + 1
-    i, para = 0, None  # para: [start, end, kind] of the prose being gathered
+    i, para = 0, None
     closing_delims: set[int] = set()
     banner_hdr = HeaderContext()
 
@@ -267,7 +452,6 @@ def _blocks(text: str, *, include_fenced: bool = False) -> Iterable[tuple[int, i
             while j < len(lines) and not close_re.match(lines[j][1]):
                 j += 1
             if j >= len(lines):
-                # Unclosed fence: never skip the rest of the message.
                 i += 1
                 continue
             inner = "\n".join(ln for _, ln in lines[i + 1 : j])
@@ -277,7 +461,12 @@ def _blocks(text: str, *, include_fenced: bool = False) -> Iterable[tuple[int, i
                 continue
             i = j + 1
             continue
-        if "|" in line and i + 1 < len(lines) and "-" in lines[i + 1][1] and _TABLE_RULE_RE.match(lines[i + 1][1]):
+        if (
+            "|" in line
+            and i + 1 < len(lines)
+            and "-" in lines[i + 1][1]
+            and _TABLE_RULE_RE.match(lines[i + 1][1])
+        ):
             yield from flush()
             heads = [text[a:b] for a, b in _cells(line, at)]
             head_hdrs = [header_context(_plain(h)) for h in heads]
@@ -298,12 +487,16 @@ def _blocks(text: str, *, include_fenced: bool = False) -> Iterable[tuple[int, i
                         ctx = " · ".join(x for x in (_plain(row), _plain(head)) if x)
                         lbl_hdr = row_hdr
                     col_hdr = head_hdrs[c] if c < len(head_hdrs) else HeaderContext()
-                    # The unit in the row's label takes priority, then the column header's, then the table banner's. A
-                    # percentage column stays one, and "EPS" or "Headcount" takes no scale from outside its own label.
-                    order = (col_hdr, lbl_hdr, banner_hdr) if col_hdr.kinds and not col_hdr.scales else (lbl_hdr, col_hdr, banner_hdr)
+                    order = (
+                        (col_hdr, lbl_hdr, banner_hdr)
+                        if col_hdr.kinds and not col_hdr.scales
+                        else (lbl_hdr, col_hdr, banner_hdr)
+                    )
                     eff_hdr = next((h for h in order if h.scales or h.kinds), HeaderContext())
-                    if (eff_hdr is not lbl_hdr and is_unscaled(_plain(row if c else label))) or (eff_hdr is banner_hdr and is_unscaled(_plain(head))):
-                        eff_hdr = replace(eff_hdr, scales=eff_hdr.scales & {-2})  # hundredths: "EPS in pence"
+                    if (eff_hdr is not lbl_hdr and is_unscaled(_plain(row if c else label))) or (
+                        eff_hdr is banner_hdr and is_unscaled(_plain(head))
+                    ):
+                        eff_hdr = replace(eff_hdr, scales=eff_hdr.scales & {-2})
                     if own_cur := lbl_hdr.currencies or col_hdr.currencies:
                         eff_hdr = replace(eff_hdr, currencies=own_cur)
                     yield a, b, "cell", ctx, eff_hdr
@@ -371,7 +564,7 @@ def _plain(text: str) -> str:
     t = re.sub(r"(?m)^([ \t]*)\*[ \t]+", r"\1", t)
     t = re.sub(r"\*\*([^*\n]+?)\*\*", r"\1", t)
     t = re.sub(r"""(?<![^\s(\[{"'‘“—–])\*(?!\s)([^*\n]+?)(?<!\s)\*(?=$|[\s.,;:!?)}\]"'’”—–-])""", r"\1", t)
-    t = re.sub(r"`|~(?=~)|(?<=~)~|~(?![$€£¥]?\d)|(?<!\w)_+|_+(?!\w)", "", t)  # "~4.5x" keeps its mark: it isn't 4.5x
+    t = re.sub(r"`|~(?=~)|(?<=~)~|~(?![$€£¥]?\d)|(?<!\w)_+|_+(?!\w)", "", t)
     return re.sub(r"\s+", " ", t).strip()
 
 
@@ -386,13 +579,8 @@ def _claim(
     cell_hdr: HeaderContext | None = None,
 ) -> Claim | None:
     raw = text[start:end]
-    # Same length as ``raw``, so positions still match, with everything that only looks like a figure blanked out.
     blank = lambda m: " " * len(m[0])
     seen = _URL_RE.sub(blank, raw)
-    # Match cited IDs on token boundaries longest-first and blank each match immediately so:
-    # 1) shorter IDs (`doc-12`) never match inside longer IDs (`doc-123#0`),
-    # 2) plain date strings (`Q4 2026`) only match when delimited (`...`, [...], (...)), and
-    # 3) IDs containing quarter/year tokens (`doc-q4#0`) never pollute extracted claim dates.
     cited: list[str] = []
     for i in ids:
         if dates_in(i) and not re.search(r"[-_#:/]", i):
@@ -426,19 +614,23 @@ def _claim(
             return None
         kind = "statement"
     shown = _plain(raw)[:MAX_CLAIM_CHARS]
-    return Claim(0, start, end, shown, kind, context[:300], figures, dates, quotes, cited)  # type: ignore[arg-type]
+    return Claim(0, start, end, shown, kind, context[:300], figures, dates, quotes, cited)
 
 
 def _is_claim_figure(text: str, f: Figure) -> bool:
-    if f.raw[-1:] in ("p", "c") and f.raw[-2:-1].isdigit() and re.search(r"\b[A-Z]\w*\s*$", text[max(0, f.start - 60) : f.start]):
-        return False  # "Tranche 2c", "Note 14p"
+    if (
+        f.raw[-1:] in ("p", "c")
+        and f.raw[-2:-1].isdigit()
+        and re.search(r"\b[A-Z]\w*\s*$", text[max(0, f.start - 60) : f.start])
+    ):
+        return False
     if f.has_unit or f.has_currency:
         return True
     if _AFTER_REF_RE.match(text, f.end, min(len(text), f.end + 2)):
         return False
     if _REFERENCE_WORD_RE.search(text[max(0, f.start - 60) : f.start]):
-        return False  # 5y, 10-K, 3rd, Section 4
-    return not (f.step == 1 and abs(f.value) < 10)  # "three risks" and list numbers aren't figures from a source
+        return False
+    return not (f.step == 1 and abs(f.value) < 10)
 
 
 def _with_header_unit(f: Figure, hdr: HeaderContext) -> Figure:
@@ -465,12 +657,10 @@ def _with_header_unit(f: Figure, hdr: HeaderContext) -> Figure:
         return replace(f, kind="percent", has_unit=True)
     if "multiple" in hdr.kinds:
         return replace(f, kind="multiple", has_unit=True)
-    if len(hdr.currencies) == 1:  # "FY2024 (€)" over figures written out in full
+    if len(hdr.currencies) == 1:
         return replace(f, has_currency=True, currency=next(iter(hdr.currencies)))
     return f
 
-
-# ---------------------------------------------------------------- checking by rule
 
 _INDEX_MAX = Decimal("1e290")
 _SENT_BREAK_RE = re.compile(r"[.!?]\s+")
@@ -495,11 +685,11 @@ class _ClaimSubject:
     claim_span: tuple[int, int] = (-1, -1)
     trailing_gap: str = ""
     is_directional_delta: bool = False
-    bound_dates: tuple[DateMention, ...] = ()  # the period this very figure is given for, among the claim's dates
-    range_end: int = 0  # 1 for the first figure of a range ("$340M to $350M"), 2 for the second
-    bounds: frozenset[str] = frozenset()  # "over", "under", "about": how loosely the claim gives its figure
-    compared: bool = False  # the claim itself gives the figure to compare with: "$344M versus $310M"
-    whole: str = ""  # the whole claim, for a sheet it names outside this part's own clause
+    bound_dates: tuple[DateMention, ...] = ()
+    range_end: int = 0
+    bounds: frozenset[str] = frozenset()
+    compared: bool = False
+    whole: str = ""
 
 
 @dataclass(frozen=True)
@@ -619,7 +809,7 @@ class ReadySource:
     preceding_col_subs: tuple[tuple[str, ...], ...] = field(default=(), repr=False, compare=False)
     doc_all_entries: tuple[tuple[str, str, str], ...] = field(default=(), repr=False, compare=False)
     _doc_subannual_box: list[bool | None] | None = field(default=None, repr=False, compare=False)
-    doc_passages: list[ReadySource] = field(default_factory=list, repr=False, compare=False)  # all of this document
+    doc_passages: list[ReadySource] = field(default_factory=list, repr=False, compare=False)
     tables: TableIndex | None = field(default=None, repr=False, compare=False)
     primary: bool = field(default=False, repr=False, compare=False)
     other_figs: list[tuple[int, int]] = field(default_factory=list, repr=False, compare=False)
@@ -634,10 +824,16 @@ class ReadySource:
     _all_header_scales: frozenset[int] = field(default_factory=frozenset, repr=False, compare=False)
     _has_header_bps: bool = field(default=False, repr=False, compare=False)
     _has_small_frac: bool = field(default=False, repr=False, compare=False)
-    _dates_by_year: dict[int | None, list[DateMention]] = field(default_factory=dict, repr=False, compare=False)
+    _dates_by_year: dict[int | None, list[DateMention]] = field(
+        default_factory=dict, repr=False, compare=False
+    )
     _col_dates: dict[str, tuple[DateMention, ...]] = field(default_factory=dict, repr=False, compare=False)
-    _hit_cache: dict[tuple[int, int, bool], _HitSubject] = field(default_factory=dict, repr=False, compare=False)
-    _heading_idx: tuple[list[int], list[tuple[str, ...]], list[int]] | None = field(default=None, repr=False, compare=False)
+    _hit_cache: dict[tuple[int, int, bool], _HitSubject] = field(
+        default_factory=dict, repr=False, compare=False
+    )
+    _heading_idx: tuple[list[int], list[tuple[str, ...]], list[int]] | None = field(
+        default=None, repr=False, compare=False
+    )
     _passage_ents: frozenset[str] | None = field(default=None, repr=False, compare=False)
     _passage_scope_fp: frozenset[str] | None = field(default=None, repr=False, compare=False)
     _passage_dates_fp: tuple[tuple[tuple[int, int, int], tuple[int, int, int], str], ...] | None = field(
@@ -675,7 +871,14 @@ class ReadySource:
     def passage_scope_fp(self) -> frozenset[str]:
         if self._passage_scope_fp is None:
             combined = "\n".join(
-                x for x in (self.source.title, _base_sheet_name(self.source.sheet), self.extra_header, self.source.text) if x
+                x
+                for x in (
+                    self.source.title,
+                    _base_sheet_name(self.source.sheet),
+                    self.extra_header,
+                    self.source.text,
+                )
+                if x
             )
             self._passage_scope_fp = _extract_passage_scope_fp(combined)
         return self._passage_scope_fp
@@ -739,7 +942,7 @@ class ReadySource:
                 seen_blocks.add(blk_s)
                 for idx_ln, raw_ln in enumerate(blk_s.splitlines()):
                     if (idx_ln & 255) == 0 and deadline is not None and time.monotonic() >= deadline:
-                        return True  # fail closed on deadline without poisoning cache!
+                        return True
                     ln = raw_ln.strip()
                     if not ln:
                         continue
@@ -838,7 +1041,11 @@ class ReadySource:
         """The figures of this passage's tables with that row label and column header."""
         out: list[Figure] = []
         for lo, hi in self._rows_by_label.get(place[0], ()):
-            row = self.figures[bisect_left(self.figures, lo, key=lambda f: f.start) : bisect_left(self.figures, hi, key=lambda f: f.start)]
+            row = self.figures[
+                bisect_left(self.figures, lo, key=lambda f: f.start) : bisect_left(
+                    self.figures, hi, key=lambda f: f.start
+                )
+            ]
             out += [f for f in row if _cell_place(self, f) == place]
         return out
 
@@ -853,7 +1060,6 @@ class ReadySource:
         self.primary = is_primary(self.source)
         if self.tables is None:
             self.tables = parse_tables(self.source.text, extra_header=self.extra_header)
-        # Two-pointer sweep: dates from dates_in are non-overlapping and sorted by start/end.
         di, nd = 0, len(self.dates)
         other_figs: list[tuple[int, int]] = []
         for f in self.figures:
@@ -909,7 +1115,7 @@ class ReadySource:
         if base_v > _INDEX_MAX or base_t > _INDEX_MAX:
             return self.figures
         targets: list[tuple[Decimal, Decimal]] = [(base_v, base_t)]
-        if part.has_unit or (part.has_currency and -2 in self._all_header_scales):  # -2: a table in pence or cents
+        if part.has_unit or (part.has_currency and -2 in self._all_header_scales):
             if part.kind == "amount":
                 for n in self._all_header_scales:
                     targets.append((base_v.scaleb(-n), base_t.scaleb(-n)))
@@ -970,7 +1176,9 @@ class ReadySource:
         cached = self._hit_cache.get(key)
         if cached is not None:
             return cached
-        cell_ctx = self.tables.cell_context(hit.start, hit.end) if (is_figure and self.tables is not None) else None
+        cell_ctx = (
+            self.tables.cell_context(hit.start, hit.end) if (is_figure and self.tables is not None) else None
+        )
         col_dates: tuple[DateMention, ...] = ()
         if cell_ctx is not None:
             col_name = (
@@ -1017,9 +1225,6 @@ class ReadySource:
 
 def ready(sources: Iterable[Source], *, deadline: float | None = None) -> list[ReadySource]:
     src_list = [s for s in sources if s.text]
-    # H-1 + M-1: Group ALL chunks by `doc` (document-wide period cues & framing, ZERO 100-chunk cap!) AND by
-    # `(doc, base_sheet)` sorted in deterministic document/row order (independent of search-rank retrieval order,
-    # with uncapped O(total chunks) prefix propagation of column sub-headers!).
     doc_groups: dict[str, list[tuple[tuple[int, int, int, int], int, Source]]] = {}
     sheet_groups: dict[tuple[str, str], list[tuple[tuple[int, int, int, int], int, Source]]] = {}
     for idx, s in enumerate(src_list):
@@ -1033,7 +1238,9 @@ def ready(sources: Iterable[Source], *, deadline: float | None = None) -> list[R
     doc_sub_boxes: dict[str, list[bool | None]] = {}
     for doc_id, grp in doc_groups.items():
         grp.sort(key=lambda item: item[0])
-        doc_entries_by_doc[doc_id] = tuple((s.title or "", _base_sheet_name(s.sheet), s.text) for _, _, s in grp)
+        doc_entries_by_doc[doc_id] = tuple(
+            (s.title or "", _base_sheet_name(s.sheet), s.text) for _, _, s in grp
+        )
         doc_sub_boxes[doc_id] = [None]
 
     extra_by_idx: dict[int, str] = {}
@@ -1052,7 +1259,11 @@ def ready(sources: Iterable[Source], *, deadline: float | None = None) -> list[R
                 extra_by_idx[orig_idx] = extra
                 if running_subs:
                     prec_subs_by_idx[orig_idx] = tuple(running_subs)
-            if not first_tbl_text and pos_in_sheet > 0 and any(("|" in ln or "\t" in ln) for ln in s.text.splitlines()):
+            if (
+                not first_tbl_text
+                and pos_in_sheet > 0
+                and any(("|" in ln or "\t" in ln) for ln in s.text.splitlines())
+            ):
                 first_tbl_text = s.text
             for sub_r in _extract_col_subheaders_from_chunk(s.text):
                 if sub_r not in running_subs:
@@ -1116,17 +1327,27 @@ def check_by_rule(
         named = [s for s in usable if any(_names(s.source, c) for c in claim.cited)]
         usable = named or usable
     about = claim.about
-    if claim.maybe_about:  # a sentence's first word is a name when a source uses it as one
+    if claim.maybe_about:
         known = claim.maybe_about & frozenset().union(*(s.names for s in usable))
         about = known or about
     docs: dict[str, list[ReadySource]] = {}
     for s in usable:
         docs.setdefault(s.source.doc, []).append(s)
-    periods = dates_in(claim.context)  # a column headed "Q4 2026" needs a source about that quarter
+    periods = dates_in(claim.context)
     clean_claim_text = _strip_cited_refs(claim.text, claim.cited) if claim.kind != "cell" else ""
-    fig_spans = _locate_claim_parts(clean_claim_text, claim.figures) if claim.kind != "cell" else [(-1, -1)] * len(claim.figures)
-    date_spans = _locate_claim_parts(clean_claim_text, claim.dates) if claim.kind != "cell" else [(-1, -1)] * len(claim.dates)
-    bare_expr_idxs = _bare_arith_operand_indices(clean_claim_text, fig_spans) if claim.kind != "cell" else frozenset()
+    fig_spans = (
+        _locate_claim_parts(clean_claim_text, claim.figures)
+        if claim.kind != "cell"
+        else [(-1, -1)] * len(claim.figures)
+    )
+    date_spans = (
+        _locate_claim_parts(clean_claim_text, claim.dates)
+        if claim.kind != "cell"
+        else [(-1, -1)] * len(claim.dates)
+    )
+    bare_expr_idxs = (
+        _bare_arith_operand_indices(clean_claim_text, fig_spans) if claim.kind != "cell" else frozenset()
+    )
     fig_subjects = [
         (fig, _claim_subject(claim, fig, span=sp, all_spans=fig_spans, clean_text=clean_claim_text))
         for fig, sp in zip(claim.figures, fig_spans, strict=True)
@@ -1136,9 +1357,15 @@ def check_by_rule(
     if claim.kind == "cell":
         bound = [tuple(periods)] * len(fig_subjects)
     else:
-        bound = _bind_dates(clean_claim_text, fig_spans, [(d, sp) for d, sp in zip(claim.dates, date_spans, strict=True) if sp[0] >= 0])
+        bound = _bind_dates(
+            clean_claim_text,
+            fig_spans,
+            [(d, sp) for d, sp in zip(claim.dates, date_spans, strict=True) if sp[0] >= 0],
+        )
     shown_text = claim.text if claim.kind == "cell" else clean_claim_text
-    ends = _range_ends(shown_text, _locate_claim_parts(shown_text, claim.figures), [f.kind for f in claim.figures])
+    ends = _range_ends(
+        shown_text, _locate_claim_parts(shown_text, claim.figures), [f.kind for f in claim.figures]
+    )
     fig_subjects = [
         (
             fig,
@@ -1161,7 +1388,9 @@ def check_by_rule(
     def _try_passages(passages: Sequence[ReadySource]) -> Finding | None:
         if deadline is not None and time.monotonic() >= deadline:
             return None
-        if periods and not all(any(matching_dates(d, p.candidate_dates(d)) for p in passages) for d in periods):
+        if periods and not all(
+            any(matching_dates(d, p.candidate_dates(d)) for p in passages) for d in periods
+        ):
             return None
         found: list[EvidenceRef] = []
         matched_figs: list[tuple[Figure, _ClaimSubject, EvidenceRef, _HitRef]] = []
@@ -1188,18 +1417,23 @@ def check_by_rule(
                 matched_figs.append((fig, subj, ref, hit_ref))
                 if hit_col_dates:
                     col_dates.extend((d, ref) for d in hit_col_dates)
-        # Bind bare inline parenthetical operands like `($500M - $100M)` to the unique non-expression verified
-        # occurrence of the same figure in this claim (preserving exact operand subject, dates, trailing qualifiers,
-        # and source metadata, while keeping the parenthetical's own span for Strategy A adjacency!).
         non_echo_matched = list(matched_figs)
         for idx, fig, subj in deferred_bare:
             sp = fig_spans[idx]
             exact_cands = [
-                m for m in non_echo_matched if m[0].raw == fig.raw and m[0].kind == fig.kind and (m[0].currency or "") == (fig.currency or "")
+                m
+                for m in non_echo_matched
+                if m[0].raw == fig.raw
+                and m[0].kind == fig.kind
+                and (m[0].currency or "") == (fig.currency or "")
             ]
             if not exact_cands:
                 exact_cands = [
-                    m for m in non_echo_matched if m[0].value == fig.value and m[0].kind == fig.kind and (m[0].currency or "") == (fig.currency or "")
+                    m
+                    for m in non_echo_matched
+                    if m[0].value == fig.value
+                    and m[0].kind == fig.kind
+                    and (m[0].currency or "") == (fig.currency or "")
                 ]
             if len(exact_cands) == 1:
                 _ef, e_subj, e_ref, e_href = exact_cands[0]
@@ -1223,7 +1457,9 @@ def check_by_rule(
             if col_ref is not None:
                 found.append(col_ref)
                 continue
-            ref = _find_date(d, dsubj, passages, about=about, deadline=deadline) if dsubj is not None else None
+            ref = (
+                _find_date(d, dsubj, passages, about=about, deadline=deadline) if dsubj is not None else None
+            )
             if ref is None:
                 return None
             found.append(ref)
@@ -1244,7 +1480,9 @@ def check_by_rule(
                 dedupe(found),
                 note="Worked out by the agent's code from the files it loaded." if by_code else "",
             )
-        calc_res = _try_inline_arithmetic(claim, matched_figs, unmatched_figs, identities=identities, deadline=deadline)
+        calc_res = _try_inline_arithmetic(
+            claim, matched_figs, unmatched_figs, identities=identities, deadline=deadline
+        )
         if calc_res is not None:
             calcs, calc_labels = calc_res
             return Finding(
@@ -1262,8 +1500,6 @@ def check_by_rule(
         if res is not None:
             return res
 
-    # Multi-document Stage-1: when the model explicitly cited >= 2 distinct documents in this sentence/bullet,
-    # check each figure, date, and quote across those explicitly cited documents (never across uncited docs).
     if len(claim.cited) >= 2:
         cited_docs = {
             doc_key: ps
@@ -1280,21 +1516,60 @@ def check_by_rule(
 
 _INLINE_UP = _UP - {"profit", "growth"}
 _INLINE_DOWN = _DOWN - {"loss", "losses", "lost"}
-_INLINE_TARGET_DIR_WORDS = frozenset({
-    *_INLINE_UP, *_INLINE_DOWN,
-})
-_INLINE_CHANGE_WORDS = frozenset({
-    *_INLINE_UP, *_INLINE_DOWN, "change", "changed", "delta", "diff", "difference", "vs", "versus", "compared",
-})
+_INLINE_TARGET_DIR_WORDS = frozenset(
+    {
+        *_INLINE_UP,
+        *_INLINE_DOWN,
+    }
+)
+_INLINE_CHANGE_WORDS = frozenset(
+    {
+        *_INLINE_UP,
+        *_INLINE_DOWN,
+        "change",
+        "changed",
+        "delta",
+        "diff",
+        "difference",
+        "vs",
+        "versus",
+        "compared",
+    }
+)
 _INLINE_CHANGE_STEMS_CACHE: frozenset[str] | None = None
-# Tiny closed grammar list for Strategy A / B residual-token checks: NEVER drops level-cue prepositions/verbs
-# ('from', 'to', 'at', 'reached', 'standing', 'stood', 'totaled', 'remained') or qualifiers ('us', 'other', 'new',
-# 'group', 'quarter', 'half', 'year', 'growth', 'increase', 'change', 'spread', 'gap', 'variance', 'swing', etc.).
-_INLINE_GRAMMAR_WORDS = frozenset({
-    "a", "an", "the", "was", "were", "is", "are", "of", "in", "for", "and", "by", "as", "on", "with",
-    "giving", "versus", "vs", "so", "had", "has", "have", "that", "this", "million", "billion", "thousand",
-    "percent", "pct",
-})
+_INLINE_GRAMMAR_WORDS = frozenset(
+    {
+        "a",
+        "an",
+        "the",
+        "was",
+        "were",
+        "is",
+        "are",
+        "of",
+        "in",
+        "for",
+        "and",
+        "by",
+        "as",
+        "on",
+        "with",
+        "giving",
+        "versus",
+        "vs",
+        "so",
+        "had",
+        "has",
+        "have",
+        "that",
+        "this",
+        "million",
+        "billion",
+        "thousand",
+        "percent",
+        "pct",
+    }
+)
 _INLINE_LEVEL_BEFORE_TARGET_RE = re.compile(
     r"\b(?:from|to|at|reached|standing|stood|totaled|totalled|remained)\s*$",
     re.IGNORECASE,
@@ -1303,17 +1578,75 @@ _INLINE_INFINITIVE_CHANGE_RE = re.compile(
     r"\bto\s+(?:rise|grow|increase|fall|decline|drop|decrease|reach)\b",
     re.IGNORECASE,
 )
-_INLINE_FORECAST_WORDS = frozenset({
-    "forecast", "forecasts", "forecasted", "forecasting", "expect", "expects", "expected", "expecting",
-    "expectation", "expectations", "estimate", "estimates", "estimated", "projected", "projection", "projections",
-    "projects", "consensus", "guidance", "guided", "target", "targets", "targeting", "targeted", "budget",
-    "budgeted", "planned", "plans", "anticipate", "anticipates", "anticipated", "outlook", "will", "would",
-    "should", "shall", "may", "might", "could", "can", "likely", "potential", "hypothetical", "assumes",
-    "assumed", "assuming", "scenario", "downside", "upside", "next", "forward", "future",
-})
-_INLINE_ANNUALIZE_WORDS = frozenset({
-    "annualized", "annualised", "annually", "cagr", "yearly", "pa", "annum", "quarterly", "monthly",
-})
+_INLINE_FORECAST_WORDS = frozenset(
+    {
+        "forecast",
+        "forecasts",
+        "forecasted",
+        "forecasting",
+        "expect",
+        "expects",
+        "expected",
+        "expecting",
+        "expectation",
+        "expectations",
+        "estimate",
+        "estimates",
+        "estimated",
+        "projected",
+        "projection",
+        "projections",
+        "projects",
+        "consensus",
+        "guidance",
+        "guided",
+        "target",
+        "targets",
+        "targeting",
+        "targeted",
+        "budget",
+        "budgeted",
+        "planned",
+        "plans",
+        "anticipate",
+        "anticipates",
+        "anticipated",
+        "outlook",
+        "will",
+        "would",
+        "should",
+        "shall",
+        "may",
+        "might",
+        "could",
+        "can",
+        "likely",
+        "potential",
+        "hypothetical",
+        "assumes",
+        "assumed",
+        "assuming",
+        "scenario",
+        "downside",
+        "upside",
+        "next",
+        "forward",
+        "future",
+    }
+)
+_INLINE_ANNUALIZE_WORDS = frozenset(
+    {
+        "annualized",
+        "annualised",
+        "annually",
+        "cagr",
+        "yearly",
+        "pa",
+        "annum",
+        "quarterly",
+        "monthly",
+    }
+)
 _INLINE_ANNUALIZE_PHRASE_RE = re.compile(
     r"\b(?:per\s+(?:year|annum|quarter|month)|a\s+(?:year|quarter|month)|each\s+(?:year|quarter|month)"
     r"|every\s+(?:year|quarter|month)|run[\s-]rate)\b"
@@ -1325,10 +1658,18 @@ _INLINE_BOUND_PHRASE_RE = re.compile(
     r"|exceed(?:s|ed|ing)?|nearly|roughly|approx(?:imately)?)\b|[<>≤≥?~≈±]|(?<=\S)\*(?=\s|$|[.,;:])|\d\s*%\s*\+",
     re.IGNORECASE,
 )
-_INLINE_YOY_RE = re.compile(r"\b(?:yoy|y/y|y-o-y|year[\s-]+on[\s-]+year|year[\s-]+over[\s-]+year)\b", re.IGNORECASE)
-_INLINE_QOQ_RE = re.compile(r"\b(?:qoq|q/q|q-o-q|quarter[\s-]+on[\s-]+quarter|quarter[\s-]+over[\s-]+quarter)\b", re.IGNORECASE)
-_INLINE_MOM_RE = re.compile(r"\b(?:mom|m/m|m-o-m|month[\s-]+on[\s-]+month|month[\s-]+over[\s-]+month)\b", re.IGNORECASE)
-_INLINE_PP_RE = re.compile(r"(?:\b|(?<=\d))(?:pp|bps|percentage\s+points?|basis\s+points?|pts)\b", re.IGNORECASE)
+_INLINE_YOY_RE = re.compile(
+    r"\b(?:yoy|y/y|y-o-y|year[\s-]+on[\s-]+year|year[\s-]+over[\s-]+year)\b", re.IGNORECASE
+)
+_INLINE_QOQ_RE = re.compile(
+    r"\b(?:qoq|q/q|q-o-q|quarter[\s-]+on[\s-]+quarter|quarter[\s-]+over[\s-]+quarter)\b", re.IGNORECASE
+)
+_INLINE_MOM_RE = re.compile(
+    r"\b(?:mom|m/m|m-o-m|month[\s-]+on[\s-]+month|month[\s-]+over[\s-]+month)\b", re.IGNORECASE
+)
+_INLINE_PP_RE = re.compile(
+    r"(?:\b|(?<=\d))(?:pp|bps|percentage\s+points?|basis\s+points?|pts)\b", re.IGNORECASE
+)
 _INLINE_LEFTOVER_PERIOD_RE = re.compile(r"\b(?:years?|quarters?|months?)\b", re.IGNORECASE)
 _INLINE_SUBANNUAL_WORD_RE = re.compile(
     r"(?:(?<![$€£¥.,\d])\b(?:[1-9]|1[01])(?:m|mons?|months?)\b|"
@@ -1450,15 +1791,14 @@ def _strip_non_date_ids(txt: str) -> str:
     def _repl(m: re.Match[str]) -> str:
         prefix = m.group(1).casefold().rstrip(".")
         num_span = m.group(2)
-        # M-2 (v19): Check real dates (`Rows 2024-09`, `Page 2024-09`) BEFORE the range branch!
         if _ID_SPAN_REAL_DATE_RE.fullmatch(num_span):
             return m.group(0)
-        # M-2 (v19): Never strip `no.` when it follows `period`/`month`/`week`/`quarter`/`half` (`Period no. 9`).
         if prefix == "no":
             before = txt[max(0, m.start() - 25) : m.start()]
-            if re.search(r"\b(?:period|month|week|quarter|half|semester|trimester|tertial)\s*$", before, re.IGNORECASE):
+            if re.search(
+                r"\b(?:period|month|week|quarter|half|semester|trimester|tertial)\s*$", before, re.IGNORECASE
+            ):
                 return m.group(0)
-        # M-2 (v19): Never strip when followed by a spaced period unit (`Fund 9 M 2024`, `Site 6 M FY2024`).
         after = txt[m.end() : m.end() + 20]
         if re.match(
             r"\s+(?:[MQHW]\b|months?|mos?\.?|mths?\.?|mnths?\.?|quarters?|qtrs?\.?|weeks?|wks?\.?|periods?)",
@@ -1470,12 +1810,13 @@ def _strip_non_date_ids(txt: str) -> str:
             if prefix not in _SPAN_RANGE_PREFIXES:
                 return m.group(0)
             return " "
-        # Never strip a 4-digit year followed by space + month (`2024 09`).
         if re.fullmatch(r"(?:19|20)\d{2}", num_span) and re.match(r"\s+(?:0?[1-9]|1[0-2])\b", after):
             return m.group(0)
         return " "
 
     return _NON_DATE_ID_PREFIX_RE.sub(_repl, txt)
+
+
 _PROJECT_MONTH_RE = re.compile(
     r"\bproject\s+(?:january|february|march|april|may|june|july|august|september|october|november|december)\b(?!\s+(?:\d{1,2}\b|(?:19|20)\d{2}\b))",
     re.IGNORECASE,
@@ -1513,9 +1854,13 @@ _ANNUAL_END_TAIL_NEED_VERB_RE = re.compile(
     r"^(?:\s*\([^)]{0,30}\))?\s*(?:period\s+)?(?:ended|ending|to|through|thru)(?:\s+on)?\s*(?:the\s+)?(?:\d{1,2}(?:st|nd|rd|th)?\s+(?:of\s+)?)?$",
     re.IGNORECASE,
 )
-_DURATION_UNIT_RE = re.compile(r"\b(months?|mos?\.?|mths?\.?|mnths?\.?|weeks?|wks?\.?|days?)\b", re.IGNORECASE)
+_DURATION_UNIT_RE = re.compile(
+    r"\b(months?|mos?\.?|mths?\.?|mnths?\.?|weeks?|wks?\.?|days?)\b", re.IGNORECASE
+)
 _ANNUAL_MONTHS_PREFIX_RE = re.compile(r"\b(?:twelve|12)\s*(?:\(\s*12\s*\)\s*)?$", re.IGNORECASE)
-_ANNUAL_WEEKS_PREFIX_RE = re.compile(r"\b(?:fifty[\s-]?(?:two|three)|5[23])\s*(?:\(\s*5[23]\s*\)\s*)?$", re.IGNORECASE)
+_ANNUAL_WEEKS_PREFIX_RE = re.compile(
+    r"\b(?:fifty[\s-]?(?:two|three)|5[23])\s*(?:\(\s*5[23]\s*\)\s*)?$", re.IGNORECASE
+)
 _ANNUAL_DAYS_PREFIX_RE = re.compile(r"\b(?:365|366)\s*(?:\(\s*(?:365|366)\s*\)\s*)?$", re.IGNORECASE)
 _PERIOD_ENDING_RE = re.compile(r"\bperiods?\s+(?:ended|ending|through|to)\b", re.IGNORECASE)
 _MONTH_NAME_RE = re.compile(
@@ -1528,8 +1873,6 @@ _CAP_MAY_PROSE_RE = re.compile(
     r"\bMay\b(?:\s+\d|\s*[-/–—]|\s+(?:to|through|results?|update|report|accounts|ended|ending|management))"
     r"|\b(?:to|through|thru|ended|ending|in|until)\s+May\b",
 )
-# H-3 & L-2: Narrow benign exemptions for prose notes ONLY (NEVER applied to titles/captions/headers!):
-# drops `updated`/`effective`/`prepared` and allows month+year (`approved in March 2025`).
 _PUB_DATE_SPAN_RE = re.compile(
     r"\b(?:published|filed|dated|issued|released|printed|approved|signed)\s+(?:on\s+|in\s+)?"
     r"(?:(?:january|february|march|april|may|june|july|august|september|october|november|december"
@@ -1556,15 +1899,14 @@ _ASOF_YEAR_END_RE = re.compile(
     r"|12([-/.])31\1(?:19|20)?\d{2}|31([-/.])12\2(?:19|20)?\d{2})\b",
     re.IGNORECASE,
 )
-_MIXED_ALNUM_TOK_RE = re.compile(r"(?<![$€£¥\w])(?<!\d[.,])(?=[A-Za-z0-9]*[A-Za-z])(?=[A-Za-z0-9]*\d)[A-Za-z0-9]+\b")
+_MIXED_ALNUM_TOK_RE = re.compile(
+    r"(?<![$€£¥\w])(?<!\d[.,])(?=[A-Za-z0-9]*[A-Za-z])(?=[A-Za-z0-9]*\d)[A-Za-z0-9]+\b"
+)
 _SAFE_ANNUAL_ALNUM_RE = re.compile(
     r"^(?:(?:fy|cy)(?:19|20)?\d{2}[aefbp]?|(?:19|20)\d{2}[aefbp]?|12m(?:(?:fy|cy)?(?:19|20)?\d{2}[aefbp]?)?"
     r"|5[23]w(?:(?:fy|cy)?(?:19|20)?\d{2})?|36[56]d|10k|20f|40f|8k|s[13]|co2|h2o|cet1|b2b|b2c|v\d+)$",
     re.IGNORECASE,
 )
-# H-2 (inverted positive-annual allowlist for period codes): allow ONLY `_SAFE_ANNUAL_ALNUM_RE`; reject ANY
-# sub-annual period code (including optional `A`/`E`/`F`/`B`/`P`/`PF` suffixes like `9M24A`, `3Q24A`, `1H24PF`,
-# `FY24H1A`, `9months`, `KW39`, `2024W39`, `3T24`)!
 _SUBANNUAL_ALNUM_CODE_RE = re.compile(
     r"^(?:"
     r"(?:[1-9]|1[01])(?:m|mo|mos|mon|mons|mth|mths|mnth|mnths|month|months|mtd)(?:(?:fy|cy)?(?:19|20)?\d{2})?(?:pf|[aefbp])?"
@@ -1581,11 +1923,32 @@ _SUBANNUAL_ALNUM_CODE_RE = re.compile(
     re.IGNORECASE,
 )
 _DATE_RANGE_BEFORE_RE = re.compile(r"\b(?:through|thru|to|until)\s*$|[-–—]\s*$", re.IGNORECASE)
-_INLINE_ANNUAL_CUE_RE = re.compile(r"\b(?:annual|annually|yearly|ltm|fy|full[\s-]?year|trailing[\s-]+twelve)\b", re.IGNORECASE)
-_INLINE_SERIES_NOUN_RE = re.compile(r"\b(?:loan|series|tranche|class|tier|grade|note|bond|share|stock)\s+([a-z0-9]{1,3})\b", re.IGNORECASE)
-_NON_SERIES_FOLLOWERS = _INLINE_GRAMMAR_WORDS | frozenset({
-    "not", "due", "per", "to", "at", "be", "all", "new", "old", "net", "has", "had", "was", "is", "are", "for",
-})
+_INLINE_ANNUAL_CUE_RE = re.compile(
+    r"\b(?:annual|annually|yearly|ltm|fy|full[\s-]?year|trailing[\s-]+twelve)\b", re.IGNORECASE
+)
+_INLINE_SERIES_NOUN_RE = re.compile(
+    r"\b(?:loan|series|tranche|class|tier|grade|note|bond|share|stock)\s+([a-z0-9]{1,3})\b", re.IGNORECASE
+)
+_NON_SERIES_FOLLOWERS = _INLINE_GRAMMAR_WORDS | frozenset(
+    {
+        "not",
+        "due",
+        "per",
+        "to",
+        "at",
+        "be",
+        "all",
+        "new",
+        "old",
+        "net",
+        "has",
+        "had",
+        "was",
+        "is",
+        "are",
+        "for",
+    }
+)
 _CALC_NUMERIC_TYPES = frozenset({"number", "percent", "bps", "multiple", "currency"})
 _CALC_UNIT_PAREN_RE = re.compile(
     r"\s*\(\s*(?:[$€£¥%x]+|[$€£¥]?\s*(?:k|m|mm|mn|b|bn|000s?|millions?|billions?|thousands?)"
@@ -1694,7 +2057,9 @@ def _unwrap_zero_div_guard(ast_node: Any) -> tuple[Any, Literal["", "rhs_gt_0", 
     cop, cl, cr = cond[1], cond[2], cond[3]
     is_denom_l = isinstance(cl, tuple) and cl == ("name", denom_name)
     is_denom_r = isinstance(cr, tuple) and cr == ("name", denom_name)
-    if (cop == ">" and is_denom_l and _is_zero_num_ast(cr)) or (cop == "<" and _is_zero_num_ast(cl) and is_denom_r):
+    if (cop == ">" and is_denom_l and _is_zero_num_ast(cr)) or (
+        cop == "<" and _is_zero_num_ast(cl) and is_denom_r
+    ):
         return true_br, "rhs_gt_0"
     if cop == "!=" and ((is_denom_l and _is_zero_num_ast(cr)) or (_is_zero_num_ast(cl) and is_denom_r)):
         return true_br, "rhs_ne_0"
@@ -1783,9 +2148,12 @@ def identities_from_calculator(
             a_nm, b_nm = str(ast_node[2][1]), str(ast_node[3][1])
             if a_nm == b_nm or a_nm not in sym_tokens or b_nm not in sym_tokens:
                 continue
-            explicit_sub = doc_subannual or sym_subannual.get(nm, False) or sym_subannual.get(a_nm, False) or sym_subannual.get(b_nm, False)
-            # M4: Ratio multiples (`format == "multiple"`, e.g. stock/flow ratios) require annual/undated operands
-            # unless the calculator itself explicitly declares a sub-annual period.
+            explicit_sub = (
+                doc_subannual
+                or sym_subannual.get(nm, False)
+                or sym_subannual.get(a_nm, False)
+                or sym_subannual.get(b_nm, False)
+            )
             req_annual = (
                 sym_annual.get(a_nm, False)
                 or sym_annual.get(b_nm, False)
@@ -1795,7 +2163,7 @@ def identities_from_calculator(
                 CalculatorIdentity(
                     calc_id=cid,
                     output_name=nm,
-                    op=op,  # type: ignore[arg-type]
+                    op=op,
                     target_tokens=sym_tokens[nm],
                     lhs_tokens=sym_tokens[a_nm],
                     rhs_tokens=sym_tokens[b_nm],
@@ -1816,6 +2184,8 @@ def _inline_change_stems() -> frozenset[str]:
     if _INLINE_CHANGE_STEMS_CACHE is None:
         _INLINE_CHANGE_STEMS_CACHE = frozenset(_stem(w) for w in _INLINE_CHANGE_WORDS)
     return _INLINE_CHANGE_STEMS_CACHE
+
+
 _INLINE_BINOP_RE = re.compile(r"^\s*([+\-−*/×])\s*$")
 _INLINE_BEFORE_PAREN_RE = re.compile(r"^\s*\(\s*$")
 _INLINE_EQ_AFTER_RE = re.compile(r"^\s*\)?\s*[=≈]\s*$")
@@ -1897,11 +2267,13 @@ def _text_has_non_annual_period(txt: str, *, is_scope_header: bool = False) -> b
     exact Dec-31 full-year-end dates (`2024-12-31`, `31/12/2024`), `Project March`, and IDs (`Store 200115`)."""
     if not txt:
         return False
-    # Strip exact Dec-31 year-end dates (`2024-12-31`, `31/12/2024`), non-date IDs (`Store 200115`), `3M Company`,
-    # firm names (`March Capital`), and `Project <Month>` before scanning.
-    base_txt = _CORP_MONTH_FIRM_RE.sub(" ", _CORP_3M_RE.sub(" ", _PROJECT_MONTH_RE.sub(" ", _strip_non_date_ids(txt))))
+    base_txt = _CORP_MONTH_FIRM_RE.sub(
+        " ", _CORP_3M_RE.sub(" ", _PROJECT_MONTH_RE.sub(" ", _strip_non_date_ids(txt)))
+    )
     base_txt = _FULL_YEAR_END_DATE_RE.sub(
-        lambda m: m.group(0) if _DATE_RANGE_BEFORE_RE.search(base_txt[max(0, m.start() - 25) : m.start()]) else " ",
+        lambda m: (
+            m.group(0) if _DATE_RANGE_BEFORE_RE.search(base_txt[max(0, m.start() - 25) : m.start()]) else " "
+        ),
         base_txt,
     )
     raw_cleaned = (
@@ -1909,7 +2281,6 @@ def _text_has_non_annual_period(txt: str, *, is_scope_header: bool = False) -> b
         if is_scope_header
         else _BENIGN_TERMS_DAYS_RE.sub(" ", _ASOF_YEAR_END_RE.sub(" ", _PUB_DATE_SPAN_RE.sub(" ", base_txt)))
     )
-    # Check underscore/hyphen/slash/space numeric dates BEFORE turning `_` into spaces!
     for m in _NUMERIC_SUBANNUAL_DATE_RE.finditer(raw_cleaned):
         if not _has_positive_annual_before(raw_cleaned, m.start()):
             return True
@@ -1918,9 +2289,9 @@ def _text_has_non_annual_period(txt: str, *, is_scope_header: bool = False) -> b
             if not _has_positive_annual_before(raw_cleaned, m.start()):
                 return True
     if is_scope_header:
-        # M-2 (v21): In titles, sheet names, headings & captions, strip file extensions and separate `.`/`,`
-        # following years (`2024.`), version tokens (`v1.`), or letters (`Acme.`) without disturbing `$200.4M` or `30.09.24`.
-        raw_cleaned = re.sub(r"(?i)\.(?:xlsx|xlsm|xlsb|xls|csv|tsv|pdf|docx|pptx|md|txt|ods|odt|odp)\b", " ", raw_cleaned)
+        raw_cleaned = re.sub(
+            r"(?i)\.(?:xlsx|xlsm|xlsb|xls|csv|tsv|pdf|docx|pptx|md|txt|ods|odt|odp)\b", " ", raw_cleaned
+        )
         raw_cleaned = re.sub(r"((?:19|20)\d{2}|[A-Za-z]+\d{1,4}|[A-Za-z]{2,})[.,]", r"\1 ", raw_cleaned)
     cleaned = raw_cleaned.replace("_", " ")
     if (
@@ -1975,7 +2346,9 @@ def _text_has_non_annual_period(txt: str, *, is_scope_header: bool = False) -> b
         for dm in dates_in(cleaned):
             if dm.quarter is not None or dm.half is not None:
                 return True
-            if (dm.month is not None or dm.day is not None) and not _has_positive_annual_before(cleaned, dm.start):
+            if (dm.month is not None or dm.day is not None) and not _has_positive_annual_before(
+                cleaned, dm.start
+            ):
                 return True
     for m in _MIXED_ALNUM_TOK_RE.finditer(cleaned):
         tok = m.group(0)
@@ -2022,8 +2395,16 @@ def _same_period_or_undated(
     same single period. When ``require_annual_if_dated`` is True or claim dates are annual, sub-annual dates OR
     sub-annual period wording anywhere in the claim or source scope path are rejected (H-2, H-3, M-3, M-B)."""
     d1, d2, dt = subj1.own_dates, subj2.own_dates, target_subj.own_dates
-    hd1 = tuple(dates_in(meta1.heading)) if meta1.heading else (tuple(dates_in(meta1.title)) if meta1.title else ())
-    hd2 = tuple(dates_in(meta2.heading)) if meta2.heading else (tuple(dates_in(meta2.title)) if meta2.title else ())
+    hd1 = (
+        tuple(dates_in(meta1.heading))
+        if meta1.heading
+        else (tuple(dates_in(meta1.title)) if meta1.title else ())
+    )
+    hd2 = (
+        tuple(dates_in(meta2.heading))
+        if meta2.heading
+        else (tuple(dates_in(meta2.title)) if meta2.title else ())
+    )
     sd1 = meta1.src_dates if meta1.src_dates else hd1
     sd2 = meta2.src_dates if meta2.src_dates else hd2
     eff1 = d1 if d1 else sd1
@@ -2038,7 +2419,6 @@ def _same_period_or_undated(
                 return False
         if _meta_has_subannual_cue(meta1) or _meta_has_subannual_cue(meta2):
             return False
-    # Check claim-side dates first
     if d1 or d2:
         if len(d1) != 1 or len(d2) != 1 or not _same_date(d1[0], d2[0]):
             return False
@@ -2046,8 +2426,6 @@ def _same_period_or_undated(
             return False
     elif dt:
         return False
-    # Check evidence-side source dates (H-3): if either matched hit came from a dated passage/table column/heading,
-    # both hits MUST agree on the exact same period!
     if sd1 or sd2:
         if not eff1 or not eff2:
             return False
@@ -2068,24 +2446,95 @@ def _source_date_matches_claim(meta: _HitMeta, claim_date: DateMention) -> bool:
     sd = (
         meta.src_dates
         if meta.src_dates
-        else (tuple(dates_in(meta.heading)) if meta.heading else (tuple(dates_in(meta.title)) if meta.title else ()))
+        else (
+            tuple(dates_in(meta.heading))
+            if meta.heading
+            else (tuple(dates_in(meta.title)) if meta.title else ())
+        )
     )
     if not sd:
         return True
     return len(sd) == 1 and _same_date(sd[0], claim_date)
 
 
-_GENERIC_DOC_TITLE_WORDS = frozenset({
-    "annual", "quarterly", "financial", "report", "reports", "statement", "statements", "result", "results",
-    "filing", "filings", "summary", "overview", "data", "table", "document", "memo", "memorandum", "presentation",
-    "update", "review", "release", "earnings", "10", "k", "q", "10k", "10q", "pack", "deck", "model", "sheet",
-    "workbook", "account", "accounts", "credit", "term", "balance", "management", "income", "cash", "flow", "p", "l",
-})
-_PROSE_SCOPE_IGNORE = _INLINE_GRAMMAR_WORDS | frozenset({
-    "totaled", "totalled", "stood", "standing", "reached", "remained", "reported", "recorded", "posted", "held",
-    "carried", "amounted", "came", "equaled", "equalled", "equals", "at", "to", "from", "about", "approx",
-    "approximately", "around", "its", "also", "then",
-})
+_GENERIC_DOC_TITLE_WORDS = frozenset(
+    {
+        "annual",
+        "quarterly",
+        "financial",
+        "report",
+        "reports",
+        "statement",
+        "statements",
+        "result",
+        "results",
+        "filing",
+        "filings",
+        "summary",
+        "overview",
+        "data",
+        "table",
+        "document",
+        "memo",
+        "memorandum",
+        "presentation",
+        "update",
+        "review",
+        "release",
+        "earnings",
+        "10",
+        "k",
+        "q",
+        "10k",
+        "10q",
+        "pack",
+        "deck",
+        "model",
+        "sheet",
+        "workbook",
+        "account",
+        "accounts",
+        "credit",
+        "term",
+        "balance",
+        "management",
+        "income",
+        "cash",
+        "flow",
+        "p",
+        "l",
+    }
+)
+_PROSE_SCOPE_IGNORE = _INLINE_GRAMMAR_WORDS | frozenset(
+    {
+        "totaled",
+        "totalled",
+        "stood",
+        "standing",
+        "reached",
+        "remained",
+        "reported",
+        "recorded",
+        "posted",
+        "held",
+        "carried",
+        "amounted",
+        "came",
+        "equaled",
+        "equalled",
+        "equals",
+        "at",
+        "to",
+        "from",
+        "about",
+        "approx",
+        "approximately",
+        "around",
+        "its",
+        "also",
+        "then",
+    }
+)
 _SCOPE_NUM_MARKER_RE = re.compile(
     r"\b(fund|store|tranche|series|class|tier|facility|loan|pool|portfolio|property|asset|site|plant|branch|"
     r"unit|division|segment|group|entity|account|sub|subsidiary)\s+([a-z0-9][a-z0-9.-]*)\b",
@@ -2108,21 +2557,30 @@ def _extract_passage_scope_fp(text: str) -> frozenset[str]:
     out: set[str] = set()
     for m in _SCOPE_NUM_MARKER_RE.finditer(text):
         noun, val = m.group(1).casefold(), m.group(2).casefold()
-        if val not in _INLINE_GRAMMAR_WORDS and val not in ("was", "were", "is", "are", "of", "in", "for", "at"):
+        if val not in _INLINE_GRAMMAR_WORDS and val not in (
+            "was",
+            "were",
+            "is",
+            "are",
+            "of",
+            "in",
+            "for",
+            "at",
+        ):
             out.add(f"num:{noun}:{val}")
     for m in _SCOPE_ROLE_SUBJECT_RE.finditer(text):
         role = m.group(1).casefold()
-        subj = " ".join(
-            w.casefold()
-            for w in m.group(2).split()
-            if w.casefold() not in _PROSE_SCOPE_IGNORE
-        )
+        subj = " ".join(w.casefold() for w in m.group(2).split() if w.casefold() not in _PROSE_SCOPE_IGNORE)
         if subj:
             out.add(f"role:{role}:{subj}")
     for m in _SCOPE_QUAL_MARKER_RE.finditer(text):
         out.add("qual:" + re.sub(r"[\s-]+", "_", m.group(1).casefold()))
     return frozenset(out)
-_SAME_SENT_SPLIT_RE = re.compile(r"\s*(?:,\s*(?:and|while|whereas|but)\b|\b(?:and|while|whereas|but)\b|,)\s*", re.IGNORECASE)
+
+
+_SAME_SENT_SPLIT_RE = re.compile(
+    r"\s*(?:,\s*(?:and|while|whereas|but)\b|\b(?:and|while|whereas|but)\b|,)\s*", re.IGNORECASE
+)
 _CONTRAST_CONJ_RE = re.compile(r"\b(?:while|whereas|but)\b", re.IGNORECASE)
 _PURE_UNIT_CAPTION_RE = re.compile(
     r"^\s*\(?\s*(?:amounts?|figures?|values?|dollars?)?\s*(?:in\s+)?(?:[$€£¥]|usd|eur|gbp)?\s*"
@@ -2136,7 +2594,12 @@ def _has_metric_figure(txt: str) -> bool:
     small plain scope ordinal like ``Fund 1``, ``Store 12``, or ``Tranche 2``."""
     cleaned = _strip_dates_only(txt)
     return any(
-        f.has_unit or f.has_currency or f.kind != "amount" or f.step < 1 or abs(f.value) >= 1000 or "," in f.raw
+        f.has_unit
+        or f.has_currency
+        or f.kind != "amount"
+        or f.step < 1
+        or abs(f.value) >= 1000
+        or "," in f.raw
         for f in figures_in(cleaned)
     )
 
@@ -2188,8 +2651,15 @@ def _norm_source_tokens(txt: str) -> frozenset[str]:
 def _source_entities_or_segments(txt: str, *, ignore_tokens: frozenset[str] = frozenset()) -> frozenset[str]:
     cleaned = _strip_dates_only(txt)
     ents = names_in(cleaned, sure=False) | owners_in(cleaned)
-    geo = {m.group(0).casefold() for m in re.finditer(r"\b(?:us|usa|eu|uk|emea|apac|latam)\b", cleaned, re.IGNORECASE)}
-    ignore = _INLINE_GRAMMAR_WORDS | ignore_tokens | frozenset({"usd", "eur", "gbp", "fy", "ltm", "ytd", "m", "b", "k"})
+    geo = {
+        m.group(0).casefold()
+        for m in re.finditer(r"\b(?:us|usa|eu|uk|emea|apac|latam)\b", cleaned, re.IGNORECASE)
+    }
+    ignore = (
+        _INLINE_GRAMMAR_WORDS
+        | ignore_tokens
+        | frozenset({"usd", "eur", "gbp", "fy", "ltm", "ytd", "m", "b", "k"})
+    )
     return frozenset(e for e in (ents | geo) if e not in ignore)
 
 
@@ -2215,27 +2685,18 @@ def _prose_hits_adjacent_same_scope(text: str, start1: int, end1: int, start2: i
     if end1 > start2:
         return True
     gap = text[end1:start2]
-    # Any blank line (paragraph/section break) fails closed immediately!
     if re.search(r"\n[ \t]*\n", gap):
         return False
-    # Same line: allow same sentence OR immediately adjacent sentences (at most ONE sentence terminator in `gap`,
-    # with zero text after a second sentence break, i.e., zero intervening sentences!).
     if "\n" not in gap:
         line_hi = text.find("\n", end1)
         line_hi = len(text) if line_hi < 0 else line_hi
         stop1 = _SENT_STOP_RE.search(text, end1, min(start2, line_hi))
         if stop1 is None:
-            return True  # Same sentence!
-        # Next sentence begins right after `stop1.end()` (skipping whitespace); `start2` must lie inside that
-        # immediately-next sentence (no further sentence break between `stop1.end()` and `start2`).
+            return True
         return _SENT_BREAK_RE.search(text, stop1.end(), start2) is None
-    # Multi-line (single `\n`, no blank lines): allow ONLY immediately adjacent lines (`gap.count("\n") == 1`)
-    # where `hit1`'s sentence ends at/before the `\n` (or wraps directly onto `hit2`'s line) and `hit2` sits inside
-    # the very first sentence on its line (no intervening sentence/heading/title line)!
     if gap.count("\n") > 1:
         return False
     nl_pos = text.index("\n", end1, start2)
-    # Check nothing starts a new sentence after `end1` before `nl_pos` AND `start2` is in the first sentence on its line.
     stop1 = _SENT_STOP_RE.search(text, end1, nl_pos)
     if stop1 is not None and text[stop1.end() : nl_pos].strip():
         return False
@@ -2305,7 +2766,12 @@ def _prose_own_scope_clause(
         and (f.has_unit or f.has_currency or f.kind != "amount" or f.step < 1)
     ]
     for es, ee in extra_spans:
-        if (es, ee) != (hit_start, hit_end) and sent_lo <= es and ee <= sent_hi and (es, ee) not in other_figs:
+        if (
+            (es, ee) != (hit_start, hit_end)
+            and sent_lo <= es
+            and ee <= sent_hi
+            and (es, ee) not in other_figs
+        ):
             other_figs.append((es, ee))
     other_figs.sort()
     lo = sent_lo
@@ -2357,27 +2823,36 @@ def _prose_clauses_compatible(
         c2, _c2_lo, _c2_hi = _prose_own_scope_clause(
             src_txt, m_second.hit_start, m_second.hit_end, s_lo, s_hi, extra_spans=both_spans
         )
-        r1 = _prose_clause_residual(c1, erase_fig_raw=m_first.near_raw_fig, metric_allow=a_first, strip_dates=strip_dates)
-        r2 = _prose_clause_residual(c2, erase_fig_raw=m_second.near_raw_fig, metric_allow=a_second, strip_dates=strip_dates)
+        r1 = _prose_clause_residual(
+            c1, erase_fig_raw=m_first.near_raw_fig, metric_allow=a_first, strip_dates=strip_dates
+        )
+        r2 = _prose_clause_residual(
+            c2, erase_fig_raw=m_second.near_raw_fig, metric_allow=a_second, strip_dates=strip_dates
+        )
         if r1 == r2:
             return True
-        # Allow a shared sentence lead-in strictly BEFORE hit 1 (`Acme Corp reported debt of $500M and cash of $100M.`)
-        # ONLY when there is no `;` or contrastive conjunction between them, clause 2 adds zero scope tokens,
-        # and clause 1 has zero post-figure modifier after hit 1 (`Debt was $500M in retail and cash was $100M.` rejected!).
         if not r2 and ";" not in between and not _CONTRAST_CONJ_RE.search(between) and c1_lo == s_lo:
             post1 = src_txt[m_first.hit_end : c1_hi]
-            if not _prose_clause_residual(post1, erase_fig_raw="", metric_allow=a_first, strip_dates=strip_dates):
+            if not _prose_clause_residual(
+                post1, erase_fig_raw="", metric_allow=a_first, strip_dates=strip_dates
+            ):
                 return True
         return False
 
     c1 = m_first.hit_full_sentence or m_first.near
     c2 = m_second.hit_full_sentence or m_second.near
-    r1 = _prose_clause_residual(c1, erase_fig_raw=m_first.near_raw_fig, metric_allow=a_first, strip_dates=strip_dates)
-    r2 = _prose_clause_residual(c2, erase_fig_raw=m_second.near_raw_fig, metric_allow=a_second, strip_dates=strip_dates)
+    r1 = _prose_clause_residual(
+        c1, erase_fig_raw=m_first.near_raw_fig, metric_allow=a_first, strip_dates=strip_dates
+    )
+    r2 = _prose_clause_residual(
+        c2, erase_fig_raw=m_second.near_raw_fig, metric_allow=a_second, strip_dates=strip_dates
+    )
     return r1 == r2
 
 
-_FOOTNOTE_PAREN_INNER = r"(?:\d{1,2}|\*+|†|‡|§|#|[ivxIVX]{2,4}|(?!(?:k|m|mm|mn|b|bn|x|us|eu|uk|fx|fy|cy)\b)[A-Za-z]{1,2})"
+_FOOTNOTE_PAREN_INNER = (
+    r"(?:\d{1,2}|\*+|†|‡|§|#|[ivxIVX]{2,4}|(?!(?:k|m|mm|mn|b|bn|x|us|eu|uk|fx|fy|cy)\b)[A-Za-z]{1,2})"
+)
 _FOOTNOTE_NOTE_INNER = rf"(?:(?:[Ss][Ee][Ee]\s+)?[Nn][Oo][Tt][Ee]\s+\d{{1,2}}|{_FOOTNOTE_PAREN_INNER})"
 _FOOTNOTE_MARKER_RE = re.compile(
     rf"(?:\*+|†|‡|§|¶|#+|\+"
@@ -2419,7 +2894,9 @@ _CLEAN_METRIC_CLAUSE_RE = re.compile(
     r"(?P<subj>[A-Za-z][A-Za-z &/'’-]{1,35})\s+"
     r"(?:was|were|is|are|totaled|totalled|reached|stood\s+at)\s+"
     + _CLEAN_METRIC_FIG
-    + r"(?:\s+(?:in|for)\s+" + _CLEAN_METRIC_PER + r")?$",
+    + r"(?:\s+(?:in|for)\s+"
+    + _CLEAN_METRIC_PER
+    + r")?$",
     re.IGNORECASE,
 )
 _CLEAN_METRIC_CONT_RE = re.compile(
@@ -2427,14 +2904,52 @@ _CLEAN_METRIC_CONT_RE = re.compile(
     re.IGNORECASE,
 )
 _CLEAN_METRIC_SPLIT_RE = re.compile(r"\s*(?:,\s*and\s+|,\s+|\s+and\s+)", re.IGNORECASE)
-_BARE_PERIOD_SUBJ_RE = re.compile(r"^(?:(?:FY|CY|Q[1-4]|H[12])\s*(?:19|20)?\d{2}|(?:19|20)\d{2})$", re.IGNORECASE)
-_BENIGN_NOTE_NOISE_WORDS = frozenset({
-    *_PROSE_SCOPE_IGNORE,
-    "report", "document", "statement", "statements", "filing", "accounts", "financial", "financials",
-    "table", "schedule", "summary", "results", "figures", "amounts", "values", "numbers", "all",
-    "year", "years", "ended", "ending", "as", "of", "at", "december", "dec", "31", "2020", "2021",
-    "2022", "2023", "2024", "2025", "2026", "2027", "2028", "2029", "2030",
-})
+_BARE_PERIOD_SUBJ_RE = re.compile(
+    r"^(?:(?:FY|CY|Q[1-4]|H[12])\s*(?:19|20)?\d{2}|(?:19|20)\d{2})$", re.IGNORECASE
+)
+_BENIGN_NOTE_NOISE_WORDS = frozenset(
+    {
+        *_PROSE_SCOPE_IGNORE,
+        "report",
+        "document",
+        "statement",
+        "statements",
+        "filing",
+        "accounts",
+        "financial",
+        "financials",
+        "table",
+        "schedule",
+        "summary",
+        "results",
+        "figures",
+        "amounts",
+        "values",
+        "numbers",
+        "all",
+        "year",
+        "years",
+        "ended",
+        "ending",
+        "as",
+        "of",
+        "at",
+        "december",
+        "dec",
+        "31",
+        "2020",
+        "2021",
+        "2022",
+        "2023",
+        "2024",
+        "2025",
+        "2026",
+        "2027",
+        "2028",
+        "2029",
+        "2030",
+    }
+)
 _QUALIFIER_CAVEAT_RE = re.compile(
     r"\b(?:pro[\s-]?forma|restated|restricted|unrestricted|unaudited|preliminary|estimated|escrow|"
     r"pledged|encumbered|excluding|excludes?|except|only|wholesale|retail|budget|forecast|projected|"
@@ -2485,7 +3000,11 @@ def _is_benign_non_qualifier_sentence(
                         ok_all = False
                         break
                     s_toks = frozenset(
-                        (_stem(m.group(0).casefold()) if m.group(0).isalpha() and len(m.group(0)) >= 4 else m.group(0).casefold())
+                        (
+                            _stem(m.group(0).casefold())
+                            if m.group(0).isalpha() and len(m.group(0)) >= 4
+                            else m.group(0).casefold()
+                        )
                         for m in re.finditer(r"[^\W_]+", sb)
                         if m.group(0).casefold() not in _PROSE_SCOPE_IGNORE
                     )
@@ -2501,14 +3020,9 @@ def _is_benign_non_qualifier_sentence(
             if ok_all and subjs:
                 if allow_other_section_metric:
                     return True
-                conflict = any(
-                    bool(ms) and (st <= ms or ms <= st)
-                    for st in subjs
-                    for ms in hit_metric_sets
-                )
+                conflict = any(bool(ms) and (st <= ms or ms <= st) for st in subjs for ms in hit_metric_sets)
                 if not conflict:
                     return True
-    # Pure publication-date / payment-terms / year-end header/sentence (leaves zero residual words once stripped).
     stripped = _PUB_DATE_SPAN_RE.sub(" ", s)
     stripped = _BENIGN_TERMS_DAYS_RE.sub(" ", stripped)
     stripped = _ASOF_YEAR_END_RE.sub(" ", stripped)
@@ -2521,7 +3035,6 @@ def _is_benign_non_qualifier_sentence(
         ]
         if not rem_toks:
             return True
-    # Allow pure `Source: Company filings` attribution lines (no figures, no caveats, no verbs, <= 10 words).
     if (
         re.match(r"^sources?\s*:", s, re.IGNORECASE)
         and not _has_metric_figure(s)
@@ -2530,9 +3043,12 @@ def _is_benign_non_qualifier_sentence(
         and len(re.findall(r"[^\W_]+", s)) <= 10
     ):
         return True
-    # Allow ONLY a short verb-free, figure-free, caveat-free, hit-metric-free label strictly BEFORE the hits
-    # (e.g. `Borrower: Acme Corp.`, `Acme Corp`, `Section A`), NEVER full sentences like `The cash balance is...`!
-    if is_before_hits and not _has_metric_figure(s) and not _QUALIFIER_CAVEAT_RE.search(s) and not _SHORT_LABEL_VERB_RE.search(s):
+    if (
+        is_before_hits
+        and not _has_metric_figure(s)
+        and not _QUALIFIER_CAVEAT_RE.search(s)
+        and not _SHORT_LABEL_VERB_RE.search(s)
+    ):
         words_s = re.findall(r"[^\W_]+", s)
         if 1 <= len(words_s) <= 6:
             stems_s = {
@@ -2545,9 +3061,20 @@ def _is_benign_non_qualifier_sentence(
     return False
 
 
-_GENERIC_KV_HEADER_KEYS = frozenset({
-    "metric", "metrics", "item", "items", "line", "line item", "description", "category", "account", "measure",
-})
+_GENERIC_KV_HEADER_KEYS = frozenset(
+    {
+        "metric",
+        "metrics",
+        "item",
+        "items",
+        "line",
+        "line item",
+        "description",
+        "category",
+        "account",
+        "measure",
+    }
+)
 
 
 def _cell_is_pure_currency_or_metric_value(cell: str) -> bool:
@@ -2582,7 +3109,11 @@ def _extract_doc_framing_kv(
             continue
         for raw_ln in blk.splitlines():
             ln_strip = raw_ln.strip()
-            if not ln_strip or ("|" not in ln_strip and "\t" not in ln_strip) or _TABLE_RULE_ROW_RE.match(ln_strip):
+            if (
+                not ln_strip
+                or ("|" not in ln_strip and "\t" not in ln_strip)
+                or _TABLE_RULE_ROW_RE.match(ln_strip)
+            ):
                 continue
             cells = split_table_cells(raw_ln)
             if not cells or len(cells) != 2:
@@ -2594,7 +3125,11 @@ def _extract_doc_framing_kv(
             if k_norm in _GENERIC_KV_HEADER_KEYS:
                 continue
             k_stems = {
-                (_stem(m.group(0).casefold()) if m.group(0).isalpha() and len(m.group(0)) >= 4 else m.group(0).casefold())
+                (
+                    _stem(m.group(0).casefold())
+                    if m.group(0).isalpha() and len(m.group(0)) >= 4
+                    else m.group(0).casefold()
+                )
                 for m in re.finditer(r"[^\W_]+", k_raw)
             }
             if k_stems & ignore_stems:
@@ -2636,7 +3171,11 @@ def _extract_doc_framing_tokens(
                 if not cells:
                     continue
                 c0_stems = {
-                    (_stem(m.group(0).casefold()) if m.group(0).isalpha() and len(m.group(0)) >= 4 else m.group(0).casefold())
+                    (
+                        _stem(m.group(0).casefold())
+                        if m.group(0).isalpha() and len(m.group(0)) >= 4
+                        else m.group(0).casefold()
+                    )
                     for m in re.finditer(r"[^\W_]+", cells[0])
                 }
                 if c0_stems & ignore_stems:
@@ -2649,8 +3188,6 @@ def _extract_doc_framing_tokens(
                     cs = c.strip()
                     if not cs or _PURE_UNIT_CAPTION_RE.match(cs):
                         continue
-                    # Strip ONLY standalone currency spans inside mixed cells (`$250M TLB` -> `TLB`) while keeping
-                    # words, multiples/percentages/decimals/IDs (`12,001`, `4.1`, `5B`, `100%`, `Base 5.0x`)!
                     c_figs = [(fg.start, fg.end) for fg in figures_in(cs) if fg.has_currency]
                     if c_figs:
                         c_buf: list[str] = []
@@ -2684,11 +3221,7 @@ def _extract_doc_framing_tokens(
                 if not sp or _PURE_UNIT_CAPTION_RE.match(sp):
                     continue
                 cleaned = _strip_dates_only(sp) if strip_dates else sp
-                fig_spans = [
-                    (fg.start, fg.end)
-                    for fg in figures_in(cleaned)
-                    if fg.has_currency
-                ]
+                fig_spans = [(fg.start, fg.end) for fg in figures_in(cleaned) if fg.has_currency]
                 if fig_spans:
                     parts: list[str] = []
                     cur = 0
@@ -2770,9 +3303,21 @@ _QUALIFIER_HEADER_KEY_RE = re.compile(
     r"region|division|accounting|reporting|assumptions?|notes?|footnotes?|caveats?)\b",
     re.IGNORECASE,
 )
-_CLEAN_HEADER_FIRST_CELLS = _GENERIC_KV_HEADER_KEYS | frozenset({
-    "name", "field", "kpi", "indicator", "parameter", "component", "label", "period", "year", "date", "quarter",
-})
+_CLEAN_HEADER_FIRST_CELLS = _GENERIC_KV_HEADER_KEYS | frozenset(
+    {
+        "name",
+        "field",
+        "kpi",
+        "indicator",
+        "parameter",
+        "component",
+        "label",
+        "period",
+        "year",
+        "date",
+        "quarter",
+    }
+)
 
 
 def _is_clean_column_header_row(
@@ -2788,7 +3333,9 @@ def _is_clean_column_header_row(
     if len(non_empty) < 2:
         return False
     first_raw = raw_cells[0].strip()
-    if _TABLE_NOTE_KEY_RE.fullmatch(non_empty[0]) or (first_raw and _QUALIFIER_HEADER_KEY_RE.search(first_raw)):
+    if _TABLE_NOTE_KEY_RE.fullmatch(non_empty[0]) or (
+        first_raw and _QUALIFIER_HEADER_KEY_RE.search(first_raw)
+    ):
         return False
     for c in non_empty:
         if _QUALIFIER_CAVEAT_RE.search(c) or _SHORT_LABEL_VERB_RE.search(c):
@@ -2833,7 +3380,9 @@ def _table_row_has_unexplained_qualifier(
             return True
         for m_s in re.finditer(r"[^.!?\n]+(?:[.!?]+|$)", payload):
             sp = m_s.group(0).strip()
-            if sp and not _is_benign_non_qualifier_sentence(sp, hit_metric_sets=hit_metric_sets, is_before_hits=False):
+            if sp and not _is_benign_non_qualifier_sentence(
+                sp, hit_metric_sets=hit_metric_sets, is_before_hits=False
+            ):
                 return True
         return False
 
@@ -2851,7 +3400,6 @@ def _table_row_has_unexplained_qualifier(
     if _is_clean_column_header_row(raw_cells, is_block_top_or_before_rule=is_block_top_or_before_rule):
         return False
 
-    # Reversed default for ALL remaining non-numeric / 1-cell / multi-cell qualifier rows: defer unless proven benign!
     for cell in cells:
         if _PURE_UNIT_CAPTION_RE.match(cell):
             continue
@@ -2859,7 +3407,9 @@ def _table_row_has_unexplained_qualifier(
             return True
         for m_s in re.finditer(r"[^.!?\n]+(?:[.!?]+|$)", cell):
             sp = m_s.group(0).strip()
-            if sp and not _is_benign_non_qualifier_sentence(sp, hit_metric_sets=hit_metric_sets, is_before_hits=False):
+            if sp and not _is_benign_non_qualifier_sentence(
+                sp, hit_metric_sets=hit_metric_sets, is_before_hits=False
+            ):
                 return True
     return False
 
@@ -2884,9 +3434,7 @@ def _scan_doc_block_lines(
       are NEVER misclassified as column headers!"""
     raw_lines = blk.splitlines(keepends=True)
     n_lns = len(raw_lines)
-    is_tbl_flags = [
-        bool((s := raw_ln.strip()) and ("|" in raw_ln or "\t" in s)) for raw_ln in raw_lines
-    ]
+    is_tbl_flags = [bool((s := raw_ln.strip()) and ("|" in raw_ln or "\t" in s)) for raw_ln in raw_lines]
     is_rule_flags = [
         bool(is_tbl_flags[i] and _TABLE_RULE_ROW_RE.match(raw_lines[i].strip())) for i in range(n_lns)
     ]
@@ -2979,7 +3527,9 @@ def _doc_has_unexplained_context(
     paragraphs, blank-row uploader chunks (`P&L · rows 5-5`), under `## Notes`, or on a `Notes` sheet! Cached block
     pre-scan + deduplicated numeric-row caveat stems keep 40 claims on 20k-row tables well under 0.5 s."""
     hit_metric_sets = tuple(
-        frozenset(_stem(w) if w.isalpha() and len(w) >= 4 else w for w in aset if w not in _PROSE_SCOPE_IGNORE)
+        frozenset(
+            _stem(w) if w.isalpha() and len(w) >= 4 else w for w in aset if w not in _PROSE_SCOPE_IGNORE
+        )
         for aset in (claim_allow1, claim_allow2)
         if aset
     )
@@ -2993,7 +3543,11 @@ def _doc_has_unexplained_context(
         hit_spans: list[tuple[int, int]] = []
         if not meta.in_table and meta.hit_sent_bounds[0] >= 0:
             hit_spans.append(meta.hit_sent_bounds)
-        if other_same_src is not None and not other_same_src.in_table and other_same_src.hit_sent_bounds[0] >= 0:
+        if (
+            other_same_src is not None
+            and not other_same_src.in_table
+            and other_same_src.hit_sent_bounds[0] >= 0
+        ):
             hit_spans.append(other_same_src.hit_sent_bounds)
         hit_line_ranges: list[tuple[int, int]] = []
         for hm in (meta, other_same_src):
@@ -3002,10 +3556,17 @@ def _doc_has_unexplained_context(
                 h_hi = hm.source_text.find("\n", hm.hit_end)
                 hit_line_ranges.append((h_lo, len(hm.source_text) if h_hi < 0 else h_hi))
         sec_lo, sec_hi = meta.sec_bounds if meta.sec_bounds[1] > 0 else (0, len(meta.source_text))
-        hit_lo = min((b[0] for b in hit_spans), default=(meta.table_start if meta.in_table and meta.table_start >= 0 else meta.hit_start))
+        hit_lo = min(
+            (b[0] for b in hit_spans),
+            default=(meta.table_start if meta.in_table and meta.table_start >= 0 else meta.hit_start),
+        )
         meta_base_sheet = _base_sheet_name(meta.sheet).casefold()
         title_echo = f"title: {meta.title.strip()}".casefold() if meta.title and meta.title.strip() else ""
-        entries = meta.doc_all_entries if meta.doc_all_entries else ((meta.title, _base_sheet_name(meta.sheet), meta.source_text),)
+        entries = (
+            meta.doc_all_entries
+            if meta.doc_all_entries
+            else ((meta.title, _base_sheet_name(meta.sheet), meta.source_text),)
+        )
         checked_hit_blk = False
         for _et, e_sheet, blk in entries:
             if not blk:
@@ -3025,7 +3586,9 @@ def _doc_has_unexplained_context(
             for ln_lo, ln_hi, ln_body, is_tbl_ln, is_top_or_rule in lines_to_check:
                 ln_strip = ln_body.strip()
                 if is_tbl_ln:
-                    if is_hit_blk and any(ln_lo <= r_lo < ln_hi or r_lo <= ln_lo < r_hi for r_lo, r_hi in hit_line_ranges):
+                    if is_hit_blk and any(
+                        ln_lo <= r_lo < ln_hi or r_lo <= ln_lo < r_hi for r_lo, r_hi in hit_line_ranges
+                    ):
                         continue
                     if _table_row_has_unexplained_qualifier(
                         ln_body,
@@ -3041,7 +3604,6 @@ def _doc_has_unexplained_context(
                 if atx is not None:
                     h_txt = atx[1].strip()
                     cur_heading_is_notes = bool(_NOTES_HEADING_RE.search(h_txt))
-                    # Low 2: Check heading text for caveats/figures/verbs (`## Of the cash, $60M is restricted.`)!
                     if (
                         h_txt
                         and (
@@ -3058,8 +3620,6 @@ def _doc_has_unexplained_context(
                     continue
                 if _HEADING_SETEXT_RE.match(ln_strip):
                     continue
-                # Standalone headings for OTHER sections (e.g. `## Globex Inc` or plain `Globex Inc` above a table)
-                # are structural headings, not prose qualifiers!
                 if (
                     is_hit_blk
                     and not (sec_lo <= ln_lo < sec_hi)
@@ -3115,15 +3675,14 @@ def _source_hits_compatible(
       non-value cells matching verbatim including digits and dates (H-2).
     - Prose -> adjacent sentences/lines, matching full-clause scope tokens, AND no follow-on qualifier sentence
       in the same paragraph singling out only one hit (M-1, M-3)."""
-    # 1. Same document across DIFFERENT sheets, pages, or passages -> REJECT.
-    if meta1.doc and meta2.doc and meta1.doc == meta2.doc and (
-        meta1.source_idx != meta2.source_idx or meta1.sheet_or_loc != meta2.sheet_or_loc
+    if (
+        meta1.doc
+        and meta2.doc
+        and meta1.doc == meta2.doc
+        and (meta1.source_idx != meta2.source_idx or meta1.sheet_or_loc != meta2.sheet_or_loc)
     ):
         return False
 
-    # 2. Distinct documents (only reached when claim explicitly cited >= 2 docs):
-    #    M-2: For cross-metric (`same_metric=False`), raw titles, base sheets, table captions, passage note dates,
-    #    non-empty passage entities, generic scope fingerprints, AND generic non-hit framing tokens MUST all match!
     if meta1.doc and meta2.doc and meta1.doc != meta2.doc:
         if same_metric:
             t1 = _norm_scope_tokens(meta1.title) if meta1.title else frozenset()
@@ -3141,7 +3700,9 @@ def _source_hits_compatible(
                 return False
         if _base_sheet_name(meta1.sheet).casefold() != _base_sheet_name(meta2.sheet).casefold():
             return False
-        if _substantive_caption_tokens(meta1.table_captions) != _substantive_caption_tokens(meta2.table_captions):
+        if _substantive_caption_tokens(meta1.table_captions) != _substantive_caption_tokens(
+            meta2.table_captions
+        ):
             return False
         known_toks = claim_allow1 | claim_allow2 | _GENERIC_DOC_TITLE_WORDS
         e1 = meta1.passage_entities - known_toks
@@ -3159,10 +3720,18 @@ def _source_hits_compatible(
             if kv1[shared_k] != kv2[shared_k]:
                 return False
         fr1 = _extract_doc_framing_tokens(
-            meta1.doc_all_texts, meta1.source_text, meta1.hit_sent_bounds, strip_dates=same_metric, ignore_stems=allow_stems
+            meta1.doc_all_texts,
+            meta1.source_text,
+            meta1.hit_sent_bounds,
+            strip_dates=same_metric,
+            ignore_stems=allow_stems,
         )
         fr2 = _extract_doc_framing_tokens(
-            meta2.doc_all_texts, meta2.source_text, meta2.hit_sent_bounds, strip_dates=same_metric, ignore_stems=allow_stems
+            meta2.doc_all_texts,
+            meta2.source_text,
+            meta2.hit_sent_bounds,
+            strip_dates=same_metric,
+            ignore_stems=allow_stems,
         )
         if fr1 != fr2:
             return False
@@ -3172,7 +3741,6 @@ def _source_hits_compatible(
         if (t1 or t2) and t1 != t2:
             return False
 
-    # 3. Full parent-to-leaf heading hierarchy must match (preserving ancestor dates for cross-metric pairs, M-2!).
     if same_metric:
         hp1 = tuple(_norm_scope_tokens(h) for h in meta1.heading_path)
         hp2 = tuple(_norm_scope_tokens(h) for h in meta2.heading_path)
@@ -3182,32 +3750,27 @@ def _source_hits_compatible(
     if hp1 != hp2:
         return False
 
-    # 4. Fail closed on mixed prose + table hits (defer to Stage-2) AND asymmetric value footnote markers (`$100M*`, `$100M (1)`).
     if meta1.in_table != meta2.in_table:
         return False
     if meta1.value_marker != meta2.value_marker:
         return False
-    # M-1: Document-wide reversed-default qualifier check for BOTH table AND prose hits!
-    if _doc_has_unexplained_context(
-        meta1, meta2, claim_allow1=claim_allow1, claim_allow2=claim_allow2
-    ):
+    if _doc_has_unexplained_context(meta1, meta2, claim_allow1=claim_allow1, claim_allow2=claim_allow2):
         return False
 
-    # 5. Table hits:
     if meta1.in_table and meta2.in_table:
-        # H-1: Fail closed whenever either table hit was not indexed into a concrete table & row!
         if meta1.table_idx < 0 or meta2.table_idx < 0 or meta1.row_idx < 0 or meta2.row_idx < 0:
             return False
-        # Distinct tables in the same passage fail closed!
         if meta1.source_idx == meta2.source_idx and meta1.table_idx != meta2.table_idx:
             return False
-        # O(1) prefix-sum check: ZERO non-data/section/header/merged rows may sit strictly between the two rows!
         if meta1.source_idx == meta2.source_idx and meta1.row_idx != meta2.row_idx:
-            lo_r, hi_r = (meta1.row_idx, meta2.row_idx) if meta1.row_idx < meta2.row_idx else (meta2.row_idx, meta1.row_idx)
+            lo_r, hi_r = (
+                (meta1.row_idx, meta2.row_idx)
+                if meta1.row_idx < meta2.row_idx
+                else (meta2.row_idx, meta1.row_idx)
+            )
             pref = meta1.table_non_data_prefix
             if hi_r > lo_r + 1 and len(pref) > hi_r and pref[hi_r] != pref[lo_r + 1]:
                 return False
-        # H-2(c): Preceding section banners and column sub-headers above the hits MUST match!
         sb1 = tuple(" ".join(b.split()).casefold() for b in meta1.table_sec_banners)
         sb2 = tuple(" ".join(b.split()).casefold() for b in meta2.table_sec_banners)
         if sb1 != sb2:
@@ -3220,34 +3783,38 @@ def _source_hits_compatible(
             cs2 = tuple(" ".join(s.split()).casefold() for s in meta2.table_col_subheaders)
         if cs1 != cs2:
             return False
-        # M-3 + Low 1 (v18): Reject ANY footnote/PF/estimate marker on column/row headers (`FY2024*`, `FY2024 PF`,
-        # `FY2024E`, `Cash¹`) on BOTH growth and cross-metric claims!
         cm1 = _FOOTNOTE_MARKER_RE.search(meta1.col_name.strip())
         cm2 = _FOOTNOTE_MARKER_RE.search(meta2.col_name.strip())
-        if cm1 or cm2 or _COL_EST_PF_SUFFIX_RE.search(meta1.col_name) or _COL_EST_PF_SUFFIX_RE.search(meta2.col_name):
+        if (
+            cm1
+            or cm2
+            or _COL_EST_PF_SUFFIX_RE.search(meta1.col_name)
+            or _COL_EST_PF_SUFFIX_RE.search(meta2.col_name)
+        ):
             return False
         rm1 = _FOOTNOTE_MARKER_RE.search(meta1.row_label.strip())
         rm2 = _FOOTNOTE_MARKER_RE.search(meta2.row_label.strip())
         if rm1 or rm2:
             return False
         hit_metric_sets_tbl = tuple(
-            frozenset(_stem(w) if w.isalpha() and len(w) >= 4 else w for w in aset if w not in _PROSE_SCOPE_IGNORE)
+            frozenset(
+                _stem(w) if w.isalpha() and len(w) >= 4 else w for w in aset if w not in _PROSE_SCOPE_IGNORE
+            )
             for aset in (claim_allow1, claim_allow2)
             if aset
         )
         for fn_ln in (*meta1.table_footnotes, *meta2.table_footnotes):
             for m_s in re.finditer(r"[^.!?\n]+(?:[.!?]+|$)", fn_ln):
                 sp = m_s.group(0).strip()
-                if sp and not _is_benign_non_qualifier_sentence(sp, hit_metric_sets=hit_metric_sets_tbl, is_before_hits=False):
+                if sp and not _is_benign_non_qualifier_sentence(
+                    sp, hit_metric_sets=hit_metric_sets_tbl, is_before_hits=False
+                ):
                     return False
-        # H-2(b): Compare EVERY non-value cell verbatim (case/space-normalized, PRESERVING digits & dates!).
         nm1 = tuple((ci, " ".join(cv.split()).casefold()) for ci, cv in meta1.non_metric_cells)
         nm2 = tuple((ci, " ".join(cv.split()).casefold()) for ci, cv in meta2.non_metric_cells)
         if nm1 != nm2:
             return False
         if same_metric:
-            # H-2(a): Same-metric pairs inside one table MUST come from the exact same row (except genuine
-            # transposed tables where row labels are unique pure dates under the same non-date metric column).
             if meta1.source_idx == meta2.source_idx and meta1.row_idx != meta2.row_idx:
                 transposed_ok = (
                     bool(meta1.col_name.strip())
@@ -3265,7 +3832,6 @@ def _source_hits_compatible(
             if _norm_scope_tokens(meta1.row_label) != _norm_scope_tokens(meta2.row_label):
                 return False
             return _norm_scope_tokens(meta1.col_name) == _norm_scope_tokens(meta2.col_name)
-        # H-2(a): Reject cross-metric table pairs when either row label repeats in the table!
         if meta1.table_row_label_dup or meta2.table_row_label_dup:
             return False
         if meta1.col_name.strip().casefold() != meta2.col_name.strip().casefold():
@@ -3281,7 +3847,6 @@ def _source_hits_compatible(
                     return False
         return True
 
-    # 6. Prose hits in the same passage: fail-closed adjacency + M-1 full-clause scope residual comparison.
     if meta1.source_idx == meta2.source_idx and not _prose_hits_adjacent_same_scope(
         meta1.source_text, meta1.hit_start, meta1.hit_end, meta2.hit_start, meta2.hit_end
     ):
@@ -3369,17 +3934,27 @@ def _cadence_matches(target_subj: _ClaimSubject, d_earlier: DateMention, d_later
         if gran == "day" and (d_earlier.month != d_later.month or d_earlier.day != d_later.day):
             return False
     if has_qoq:
-        if gran != "quarter" or d_earlier.year is None or d_later.year is None or d_earlier.quarter is None or d_later.quarter is None:
+        if (
+            gran != "quarter"
+            or d_earlier.year is None
+            or d_later.year is None
+            or d_earlier.quarter is None
+            or d_later.quarter is None
+        ):
             return False
         if (d_later.year * 4 + d_later.quarter) - (d_earlier.year * 4 + d_earlier.quarter) != 1:
             return False
     if has_mom:
-        if gran != "month" or d_earlier.year is None or d_later.year is None or d_earlier.month is None or d_later.month is None:
+        if (
+            gran != "month"
+            or d_earlier.year is None
+            or d_later.year is None
+            or d_earlier.month is None
+            or d_later.month is None
+        ):
             return False
         if (d_later.year * 12 + d_later.month) - (d_earlier.year * 12 + d_earlier.month) != 1:
             return False
-    # Strip verified cadence phrases and matched own dates, then reject any leftover year/quarter/month wording
-    # ("this year", "in the year", "on the year", "in both years", etc.).
     rem = _INLINE_YOY_RE.sub(" ", near)
     rem = _INLINE_QOQ_RE.sub(" ", rem)
     rem = _INLINE_MOM_RE.sub(" ", rem)
@@ -3396,8 +3971,6 @@ def _has_trailing_qualifier(gap: str) -> bool:
     if _has_exclusion(gap) or _has_negation(gap):
         return True
     cleaned = _strip_clause_literals(gap, strip_cadence=True)
-    # Any word remaining in the orphaned trailing span (even `if`, `annualized`, `constant`, `excluding`, etc.)
-    # other than pure punctuation indicates a qualifier that must not be silently dropped!
     return bool(re.search(r"[^\W_]+", cleaned))
 
 
@@ -3409,8 +3982,6 @@ def _has_forecast_annualize_or_bound(subj: _ClaimSubject) -> bool:
         return True
     if _INLINE_ANNUALIZE_PHRASE_RE.search(subj.near) or _INLINE_INFINITIVE_CHANGE_RE.search(subj.near):
         return True
-    # Strip verified cadence phrases ('year over year', 'quarter over quarter', 'month over month') before checking
-    # bound words so 'over' inside 'year over year' does not falsely trigger bound rejection (L-2).
     without_cadence = _INLINE_MOM_RE.sub(" ", _INLINE_QOQ_RE.sub(" ", _INLINE_YOY_RE.sub(" ", subj.near)))
     return bool(_INLINE_BOUND_PHRASE_RE.search(without_cadence))
 
@@ -3422,15 +3993,73 @@ _INLINE_BASE_DATE_BEFORE_RE = re.compile(
 
 
 _AGAINST_RE = re.compile(
-    r"^[^.;,()\d]{0,40}?\b(?:vs\.?|versus|against|relative\s+to|compared\s+(?:to|with)|than)\s+(?P<base>[^.;,()]*)", re.IGNORECASE
+    r"^[^.;,()\d]{0,40}?\b(?:vs\.?|versus|against|relative\s+to|compared\s+(?:to|with)|than)\s+(?P<base>[^.;,()]*)",
+    re.IGNORECASE,
 )
 _EARLIER_PERIOD_WORDS = frozenset(
-    ["a", "an", "the", "same", "prior", "previous", "preceding", "last", "year", "years", "quarter", "quarters", "month", "months", "half", "period", "earlier", "ago", "before", "in", "of", "for", "its", "and", "fiscal", "calendar", "financial", "twelve", "nine", "six", "three", "pcp"]
+    [
+        "a",
+        "an",
+        "the",
+        "same",
+        "prior",
+        "previous",
+        "preceding",
+        "last",
+        "year",
+        "years",
+        "quarter",
+        "quarters",
+        "month",
+        "months",
+        "half",
+        "period",
+        "earlier",
+        "ago",
+        "before",
+        "in",
+        "of",
+        "for",
+        "its",
+        "and",
+        "fiscal",
+        "calendar",
+        "financial",
+        "twelve",
+        "nine",
+        "six",
+        "three",
+        "pcp",
+    ]
 )
-# Say nothing of what is compared with, so they need a period beside them: "FY2023 levels", but not "comparable companies".
-_VAGUE_BASE_WORDS = frozenset("level levels figure figures actual actuals result results comparable corresponding time this".split())  # noqa: SIM905
+_VAGUE_BASE_WORDS = frozenset(
+    "level levels figure figures actual actuals result results comparable corresponding time this".split()
+)
 _OTHER_BASE_WORDS = frozenset(
-    ["guidance", "budget", "budgeted", "plan", "planned", "target", "targets", "forecast", "forecasts", "consensus", "estimate", "estimates", "expectations", "street", "peers", "peer", "sector", "industry", "market", "benchmark", "index", "covenant"]
+    [
+        "guidance",
+        "budget",
+        "budgeted",
+        "plan",
+        "planned",
+        "target",
+        "targets",
+        "forecast",
+        "forecasts",
+        "consensus",
+        "estimate",
+        "estimates",
+        "expectations",
+        "street",
+        "peers",
+        "peer",
+        "sector",
+        "industry",
+        "market",
+        "benchmark",
+        "index",
+        "covenant",
+    ]
 )
 
 
@@ -3440,10 +4069,17 @@ def _measured_against_other(text: str, start: int, end: int) -> bool:
     m = _AGAINST_RE.match(text[end:]) if end > 0 else None
     if m is None:
         return False
-    base = [w.removesuffix("'s") for w in _words(_strip_clause_literals(re.sub(r"[-–]", " ", m["base"].replace("’", "'"))))]
-    if any(w in _VAGUE_BASE_WORDS for w in base) and not (dates_in(m["base"]) or any(w in _EARLIER_PERIOD_WORDS for w in base)):
+    base = [
+        w.removesuffix("'s")
+        for w in _words(_strip_clause_literals(re.sub(r"[-–]", " ", m["base"].replace("’", "'"))))
+    ]
+    if any(w in _VAGUE_BASE_WORDS for w in base) and not (
+        dates_in(m["base"]) or any(w in _EARLIER_PERIOD_WORDS for w in base)
+    ):
         return True
-    known = (_EARLIER_PERIOD_WORDS | _VAGUE_BASE_WORDS | {w.removesuffix("'s") for w in _words(text[:start])}) - _OTHER_BASE_WORDS
+    known = (
+        _EARLIER_PERIOD_WORDS | _VAGUE_BASE_WORDS | {w.removesuffix("'s") for w in _words(text[:start])}
+    ) - _OTHER_BASE_WORDS
     return any(w not in known for w in base)
 
 
@@ -3611,17 +4247,16 @@ def _strategy_a_metric_compatible(
     want_up = bool(t_words & _INLINE_UP) and not bool(t_words & _INLINE_DOWN)
     want_down = bool(t_words & _INLINE_DOWN) and not bool(t_words & _INLINE_UP)
     has_dir_word = bool(t_words & (_INLINE_UP | _INLINE_DOWN))
-    has_change_word = has_dir_word or bool(
-        t_words & {"change", "changed", "delta", "diff", "difference"}
-    )
+    has_change_word = has_dir_word or bool(t_words & {"change", "changed", "delta", "diff", "difference"})
 
-    # 1. Governed Calculator identities: exact closed tokens, types, guards, currency, claim+source periods & source segments!
     if identities and not has_dir_word:
         for ident in identities:
             if ident.op != op:
                 continue
             ident_keep = frozenset().union(*ident.target_tokens, *ident.lhs_tokens, *ident.rhs_tokens)
-            st = _exact_clause_tokens(target_subj, target, extra_figs=(f1, f2), use_own=True, keep_tokens=ident_keep)
+            st = _exact_clause_tokens(
+                target_subj, target, extra_figs=(f1, f2), use_own=True, keep_tokens=ident_keep
+            )
             if st not in ident.target_tokens:
                 continue
             sa = _exact_clause_tokens(subj1, f1, keep_tokens=ident_keep)
@@ -3631,7 +4266,6 @@ def _strategy_a_metric_compatible(
             if not (direct or swapped):
                 continue
             f_lhs, f_rhs = (f1, f2) if direct else (f2, f1)
-            # M2: Enforce unwrapped denominator zero-guard (`denom > 0` / `denom != 0`) on actual operand value!
             if ident.guard == "rhs_gt_0" and f_rhs.value <= 0:
                 continue
             if ident.guard == "rhs_ne_0" and f_rhs.value == 0:
@@ -3647,7 +4281,9 @@ def _strategy_a_metric_compatible(
             if op in ("+", "-"):
                 if f1.kind != f2.kind or target.kind != f1.kind:
                     continue
-                if (f1.currency or "") != (f2.currency or "") or (target.currency or "") != (f1.currency or ""):
+                if (f1.currency or "") != (f2.currency or "") or (target.currency or "") != (
+                    f1.currency or ""
+                ):
                     continue
                 if op == "+" and f1.kind != "amount":
                     continue
@@ -3664,25 +4300,35 @@ def _strategy_a_metric_compatible(
                 subj1, meta1, subj2, meta2, target_subj, require_annual_if_dated=ident.require_annual
             ):
                 continue
-            if _source_hits_compatible(meta1, meta2, same_metric=False, claim_allow1=allow1, claim_allow2=allow2):
+            if _source_hits_compatible(
+                meta1, meta2, same_metric=False, claim_allow1=allow1, claim_allow2=allow2
+            ):
                 return True, ident
 
-    # 2. Domain-agnostic same-metric chronological difference (`-`): requires identical signatures, source compatibility,
-    # explicit change cue, verified chronological order + evidence period match (H-B), gap check (H-A), AND sign!
     if op == "-":
         if target.kind != f1.kind or (target.currency or "") != (f1.currency or ""):
             return False, None
         sig1 = _metric_signature(subj1, f1, is_target=False)
         sig2 = _metric_signature(subj2, f2, is_target=False)
-        sigt = _metric_signature(target_subj, target, extra_figs=(f1, f2), is_target=True, allow_change_nouns=True)
+        sigt = _metric_signature(
+            target_subj, target, extra_figs=(f1, f2), is_target=True, allow_change_nouns=True
+        )
         if not (sig1 and sig1 == sig2 and (not sigt or sigt == sig1)):
             return False, None
         if not _source_hits_compatible(meta1, meta2, same_metric=True, claim_allow1=sig1, claim_allow2=sig1):
             return False, None
         if not sigt:
-            if prev_matched_subj is not None and _metric_signature(prev_matched_subj, is_target=False) != sig1:
+            if (
+                prev_matched_subj is not None
+                and _metric_signature(prev_matched_subj, is_target=False) != sig1
+            ):
                 return False, None
-            if claim_text and pair_end >= 0 and target_start >= 0 and not _gap_clean_for_trailing_delta(claim_text, pair_end, target_start, sig1):
+            if (
+                claim_text
+                and pair_end >= 0
+                and target_start >= 0
+                and not _gap_clean_for_trailing_delta(claim_text, pair_end, target_start, sig1)
+            ):
                 return False, None
         if not has_change_word:
             return False, None
@@ -3691,17 +4337,23 @@ def _strategy_a_metric_compatible(
         order = _chronological_order(subj1, subj2)
         if order == 0:
             return False, None
-        if not _source_date_matches_claim(meta1, subj1.own_dates[0]) or not _source_date_matches_claim(meta2, subj2.own_dates[0]):
+        if not _source_date_matches_claim(meta1, subj1.own_dates[0]) or not _source_date_matches_claim(
+            meta2, subj2.own_dates[0]
+        ):
             return False, None
         d_earlier = subj1.own_dates[0] if order < 0 else subj2.own_dates[0]
         d_later = subj2.own_dates[0] if order < 0 else subj1.own_dates[0]
-        if target_subj.own_dates and not (len(target_subj.own_dates) == 1 and _same_date(target_subj.own_dates[0], d_later)):
+        if target_subj.own_dates and not (
+            len(target_subj.own_dates) == 1 and _same_date(target_subj.own_dates[0], d_later)
+        ):
             return False, None
         if not _cadence_matches(target_subj, d_earlier, d_later):
             return False, None
         chrono_delta = (f2.value - f1.value) if order < 0 else (f1.value - f2.value)
         raw_clean = target.raw.lstrip()
-        explicit_sign = 1 if raw_clean.startswith("+") else (-1 if raw_clean.startswith(("-", "−", "(")) else 0)
+        explicit_sign = (
+            1 if raw_clean.startswith("+") else (-1 if raw_clean.startswith(("-", "−", "(")) else 0)
+        )
         if want_up:
             return (chrono_delta > 0 and explicit_sign >= 0), None
         if want_down:
@@ -3731,8 +4383,6 @@ def _try_inline_arithmetic(
         return None
 
     text = _strip_cited_refs(claim.text, claim.cited)
-    # H3: Use each figure's exact monotonic `claim_span` (never `text.find(fig.raw)` which merges duplicate numbers!).
-    # Medium 5: Materialize `_HitMeta` lazily ONLY here when inline arithmetic is actually attempted.
     matched_pos: list[tuple[int, int, Figure, _ClaimSubject, EvidenceRef, _HitMeta]] = []
     for fig, subj, ref, hit_ref in matched_figs:
         s, e = subj.claim_span
@@ -3744,9 +4394,20 @@ def _try_inline_arithmetic(
         + [subj.claim_span for _, subj in unmatched_figs if subj.claim_span[0] >= 0]
     )
 
-    # Pre-scan explicit binary expressions between adjacent matched figures (e.g. "($500M - $100M)").
     explicit_exprs: list[
-        tuple[int, int, Figure, _ClaimSubject, EvidenceRef, _HitMeta, str, Figure, _ClaimSubject, EvidenceRef, _HitMeta]
+        tuple[
+            int,
+            int,
+            Figure,
+            _ClaimSubject,
+            EvidenceRef,
+            _HitMeta,
+            str,
+            Figure,
+            _ClaimSubject,
+            EvidenceRef,
+            _HitMeta,
+        ]
     ] = []
     for i in range(len(matched_pos) - 1):
         s1, e1, f1, subj1, r1, m1 = matched_pos[i]
@@ -3767,14 +4428,18 @@ def _try_inline_arithmetic(
     for target, subj in unmatched_figs:
         t_start, t_end = subj.claim_span
         target_names = names_in(subj.near) | owners_in(subj.near)
-        # Nearest preceding matched figure before target (for H-1 / H-A proximity check).
-        prev_matched = max((mp for mp in matched_pos if t_start >= 0 and mp[1] <= t_start), key=lambda mp: mp[1], default=None)
+        prev_matched = max(
+            (mp for mp in matched_pos if t_start >= 0 and mp[1] <= t_start),
+            key=lambda mp: mp[1],
+            default=None,
+        )
         proved: dict[str, Any] | None = None
 
-        # Strategy A: Explicit inline arithmetic operator strictly adjacent to the target figure.
         if t_start >= 0:
             calc_known_toks = (
-                frozenset().union(*(frozenset().union(*i.target_tokens, *i.lhs_tokens, *i.rhs_tokens) for i in identities))
+                frozenset().union(
+                    *(frozenset().union(*i.target_tokens, *i.lhs_tokens, *i.rhs_tokens) for i in identities)
+                )
                 if identities
                 else frozenset()
             )
@@ -3803,7 +4468,9 @@ def _try_inline_arithmetic(
                         adjacent = True
                 if not adjacent:
                     continue
-                expr_tgap = _trailing_gap_after_pos(text, expr_close_end, all_fig_spans) if t_end <= expr_s else ""
+                expr_tgap = (
+                    _trailing_gap_after_pos(text, expr_close_end, all_fig_spans) if t_end <= expr_s else ""
+                )
                 ok_a, matched_ident = _strategy_a_metric_compatible(
                     op,
                     target,
@@ -3824,26 +4491,33 @@ def _try_inline_arithmetic(
                 if not ok_a:
                     continue
                 expr = f"a {op} b"
-                # H2: Convert percent / bps operands to decimal fractions before `*` and `/`!
                 val_a, val_b = f1.value, f2.value
                 eval_f1, eval_f2 = f1, f2
                 scaled_pct = False
                 if op in ("*", "/"):
                     if f1.kind == "percent":
                         val_a = f1.value / Decimal(100)
-                        eval_f1 = replace(f1, value=val_a, kind="amount", has_unit=False, step=f1.step / Decimal(100))
+                        eval_f1 = replace(
+                            f1, value=val_a, kind="amount", has_unit=False, step=f1.step / Decimal(100)
+                        )
                         scaled_pct = True
                     elif f1.kind == "bps":
                         val_a = f1.value / Decimal(10_000)
-                        eval_f1 = replace(f1, value=val_a, kind="amount", has_unit=False, step=f1.step / Decimal(10_000))
+                        eval_f1 = replace(
+                            f1, value=val_a, kind="amount", has_unit=False, step=f1.step / Decimal(10_000)
+                        )
                         scaled_pct = True
                     if f2.kind == "percent":
                         val_b = f2.value / Decimal(100)
-                        eval_f2 = replace(f2, value=val_b, kind="amount", has_unit=False, step=f2.step / Decimal(100))
+                        eval_f2 = replace(
+                            f2, value=val_b, kind="amount", has_unit=False, step=f2.step / Decimal(100)
+                        )
                         scaled_pct = True
                     elif f2.kind == "bps":
                         val_b = f2.value / Decimal(10_000)
-                        eval_f2 = replace(f2, value=val_b, kind="amount", has_unit=False, step=f2.step / Decimal(10_000))
+                        eval_f2 = replace(
+                            f2, value=val_b, kind="amount", has_unit=False, step=f2.step / Decimal(10_000)
+                        )
                         scaled_pct = True
                 in_map = {"a": eval_f1, "b": eval_f2}
                 try:
@@ -3867,7 +4541,6 @@ def _try_inline_arithmetic(
                         used_calc_labels.update(matched_ident.label_ids)
                     break
 
-        # Strategy B: Unambiguous two-period delta/growth between verified same-metric, same-entity, same-granularity figures.
         if (
             proved is None
             and not _has_forecast_annualize_or_bound(subj)
@@ -3880,7 +4553,9 @@ def _try_inline_arithmetic(
             want_up = bool(subj.close_mine & _INLINE_UP) and not bool(subj.close_mine & _INLINE_DOWN)
             want_down = bool(subj.close_mine & _INLINE_DOWN) and not bool(subj.close_mine & _INLINE_UP)
             has_change_cue = explicit_sign != 0 or want_up or want_down
-            if has_change_cue and not (bool(subj.close_mine & _INLINE_UP) and bool(subj.close_mine & _INLINE_DOWN)):
+            if has_change_cue and not (
+                bool(subj.close_mine & _INLINE_UP) and bool(subj.close_mine & _INLINE_DOWN)
+            ):
                 groups: dict[
                     tuple[frozenset[str], frozenset[str], str, str, str],
                     list[tuple[tuple[int, int, int], int, int, Figure, _ClaimSubject, EvidenceRef, _HitMeta]],
@@ -3889,7 +4564,6 @@ def _try_inline_arithmetic(
                     if len(subj_i.own_dates) != 1 or _has_forecast_annualize_or_bound(subj_i):
                         continue
                     d_i = subj_i.own_dates[0]
-                    # H-B: Evidence period MUST match the claim period's interval and granularity!
                     if not _source_date_matches_claim(meta_i, d_i):
                         continue
                     gran_i = _date_granularity(d_i)
@@ -3912,7 +4586,9 @@ def _try_inline_arithmetic(
                             continue
                         if not ent_g and claim.about and not target_names <= claim.about:
                             continue
-                    sigt = _metric_signature(subj, target, is_target=True, allow_pp_words=(kind_g == "percent"))
+                    sigt = _metric_signature(
+                        subj, target, is_target=True, allow_pp_words=(kind_g == "percent")
+                    )
                     if sigt:
                         if sigt != sig_g:
                             continue
@@ -3921,10 +4597,17 @@ def _try_inline_arithmetic(
                         if t_start >= 0 and ";" in text[min(last_e, t_start) : max(last_e, t_start)]:
                             continue
                     items.sort(key=lambda it: it[0])
-                    pair_items: tuple[
-                        tuple[tuple[int, int, int], int, int, Figure, _ClaimSubject, EvidenceRef, _HitMeta],
-                        tuple[tuple[int, int, int], int, int, Figure, _ClaimSubject, EvidenceRef, _HitMeta],
-                    ] | None = None
+                    pair_items: (
+                        tuple[
+                            tuple[
+                                tuple[int, int, int], int, int, Figure, _ClaimSubject, EvidenceRef, _HitMeta
+                            ],
+                            tuple[
+                                tuple[int, int, int], int, int, Figure, _ClaimSubject, EvidenceRef, _HitMeta
+                            ],
+                        ]
+                        | None
+                    ) = None
                     if subj.own_dates:
                         if len(subj.own_dates) != 1:
                             continue
@@ -3949,16 +4632,19 @@ def _try_inline_arithmetic(
                             continue
                         pair_items = (e_it, l_it)
 
-                    # M-C: Evidence hits MUST share the same source row/segment (blocks `Revenue - US` vs `Revenue - EU`).
                     if not _source_hits_compatible(
-                        pair_items[0][6], pair_items[1][6], same_metric=True, claim_allow1=sig_g, claim_allow2=sig_g
+                        pair_items[0][6],
+                        pair_items[1][6],
+                        same_metric=True,
+                        claim_allow1=sig_g,
+                        claim_allow2=sig_g,
                     ):
                         continue
-                    # H-1 / H-A: When the target clause has no metric of its own (`sigt` empty), the nearest preceding
-                    # matched figure must belong to the pair AND the entire gap between the pair and target must contain
-                    # ONLY grammar/direction/cadence/pair-metric words (blocks `and EBITDA grew strongly, up 25%`!).
                     if not sigt:
-                        if prev_matched is None or prev_matched[0] not in (pair_items[0][1], pair_items[1][1]):
+                        if prev_matched is None or prev_matched[0] not in (
+                            pair_items[0][1],
+                            pair_items[1][1],
+                        ):
                             continue
                         pair_last_end = max(pair_items[0][2], pair_items[1][2])
                         if t_start < 0 or not _gap_clean_for_trailing_delta(
@@ -3975,18 +4661,15 @@ def _try_inline_arithmetic(
                         continue
                     candidates: list[str] = []
                     if fa.kind == "percent":
-                        # Never apply relative (b-a)/a to percent inputs; allow b-a only when target explicitly states pp/bps.
                         if target.kind == "percent" and _INLINE_PP_RE.search(subj.near):
                             candidates.append("b - a")
                         elif target.kind == "bps":
                             candidates.append("(b - a) * 10000")
                     else:
-                        # H-4: Reject pp/bps wording on non-percent inputs (prevents $200M -> $250M, up 25 bps/pp!).
                         if target.kind == "bps" or _INLINE_PP_RE.search(subj.near):
                             continue
                         if target.kind == fa.kind and (target.currency or "") == (fa.currency or ""):
                             candidates.append("b - a")
-                        # H-4: Relative percentage growth requires strictly positive base (fa.value > 0) and no currency!
                         if target.kind == "percent" and not target.currency and fa.value > 0:
                             candidates.append("(b - a) / a")
                     for expr in candidates:
@@ -4008,7 +4691,11 @@ def _try_inline_arithmetic(
                             else:
                                 ok = _equals(target, val, {"a": fa, "b": fb}, expr, [ra.quote, rb.quote])
                         else:
-                            if explicit_sign == 0 or (explicit_sign > 0 and val <= 0) or (explicit_sign < 0 and val >= 0):
+                            if (
+                                explicit_sign == 0
+                                or (explicit_sign > 0 and val <= 0)
+                                or (explicit_sign < 0 and val >= 0)
+                            ):
                                 continue
                             ok = _equals(target, val, {"a": fa, "b": fb}, expr, [ra.quote, rb.quote])
                         if ok:
@@ -4016,8 +4703,16 @@ def _try_inline_arithmetic(
                                 "figure": target.raw,
                                 "expression": expr,
                                 "inputs": [
-                                    {"name": "a", "value": fa.raw[:60], "evidence": ra.model_dump(exclude_none=True)},
-                                    {"name": "b", "value": fb.raw[:60], "evidence": rb.model_dump(exclude_none=True)},
+                                    {
+                                        "name": "a",
+                                        "value": fa.raw[:60],
+                                        "evidence": ra.model_dump(exclude_none=True),
+                                    },
+                                    {
+                                        "name": "b",
+                                        "value": fb.raw[:60],
+                                        "evidence": rb.model_dump(exclude_none=True),
+                                    },
                                 ],
                                 "result": _show(val),
                             }
@@ -4032,10 +4727,16 @@ def _try_inline_arithmetic(
 
 
 def _names(s: Source, cited: str) -> bool:
-    return cited in (s.object_ref, s.artifact_id) or s.object_ref.startswith(f"{cited}#") or s.doc.endswith(f":{cited}")
+    return (
+        cited in (s.object_ref, s.artifact_id)
+        or s.object_ref.startswith(f"{cited}#")
+        or s.doc.endswith(f":{cited}")
+    )
 
 
-_HEADING_BOLD_RE = re.compile(r"^(?:\*{1,3}([^*\n]{1,120})\*{1,3}|__{1,2}([^_\n]{1,120})__{1,2})(?:[ \t]+(\([^)\n]{1,40}\)))?:?$")
+_HEADING_BOLD_RE = re.compile(
+    r"^(?:\*{1,3}([^*\n]{1,120})\*{1,3}|__{1,2}([^_\n]{1,120})__{1,2})(?:[ \t]+(\([^)\n]{1,40}\)))?:?$"
+)
 _HEADING_NUM_RE = re.compile(r"^(?:\d+(?:\.\d+)*[.)][ \t]+)([^\n|]{1,120})$")
 _HEADING_SETEXT_RE = re.compile(r"^(?:=+|-+)$")
 _PLAIN_TITLE_LINE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 &/'’().,:#–—-]{0,120}$")
@@ -4098,7 +4799,12 @@ def _build_heading_index(text: str) -> tuple[list[int], list[tuple[str, ...]], l
             continue
         if i + 1 < n:
             nxt_ln_s = raw_lines[i + 1].strip()
-            if nxt_ln_s and len(nxt_ln_s) <= 200 and _HEADING_SETEXT_RE.match(nxt_ln_s) and not _HEADING_SETEXT_RE.match(ln):
+            if (
+                nxt_ln_s
+                and len(nxt_ln_s) <= 200
+                and _HEADING_SETEXT_RE.match(nxt_ln_s)
+                and not _HEADING_SETEXT_RE.match(ln)
+            ):
                 lvl = 1 if nxt_ln_s.startswith("=") else 2
                 while stack and stack[-1][0] >= lvl:
                     stack.pop()
@@ -4111,7 +4817,12 @@ def _build_heading_index(text: str) -> tuple[list[int], list[tuple[str, ...]], l
             continue
         prev_s = raw_lines[i - 1].strip() if i > 0 else ""
         prev_blank = i == 0 or not prev_s
-        prev_incomplete = (not prev_blank) and not prev_s.endswith((".", "!", "?")) and "|" not in prev_s and not prev_s.startswith("#")
+        prev_incomplete = (
+            (not prev_blank)
+            and not prev_s.endswith((".", "!", "?"))
+            and "|" not in prev_s
+            and not prev_s.startswith("#")
+        )
         has_following_content = any(raw_lines[j].strip() for j in range(i + 1, n))
         m_bold = _HEADING_BOLD_RE.match(ln)
         if m_bold and has_following_content and not prev_incomplete:
@@ -4151,7 +4862,12 @@ def _build_heading_index(text: str) -> tuple[list[int], list[tuple[str, ...]], l
                 nxt_idx += 1
             if nxt_idx < n:
                 nxt_ln = raw_lines[nxt_idx].strip()
-                if "|" in nxt_ln or nxt_idx > i + 1 or nxt_ln.endswith(".") or nxt_ln.startswith(("#", "**", "__", "-", "*")):
+                if (
+                    "|" in nxt_ln
+                    or nxt_idx > i + 1
+                    or nxt_ln.endswith(".")
+                    or nxt_ln.startswith(("#", "**", "__", "-", "*"))
+                ):
                     while stack and stack[-1][0] >= 8:
                         stack.pop()
                     stack.append((8, ln.rstrip(":")))
@@ -4253,8 +4969,6 @@ def _table_captions_above(text: str, table_start: int) -> tuple[str, ...]:
         elif cln.startswith("#") or "|" in cln or "\t" in raw_ln:
             break
         elif cln.endswith("."):
-            # Prose sentences directly above a table are checked as section_notes (`is_scope_header=False`),
-            # so narrow benign sentences like `The report was approved in March 2025.` don't trip header-mode rules.
             blanks = 0
         else:
             caps.append(cln)
@@ -4348,7 +5062,9 @@ def _build_table_block_index(
 
     eh_top_subs: list[tuple[str, ...]] = list(preceding_col_subs)
     if not eh_top_subs:
-        prev_chunks: list[str] = list(preceding_sheet_texts) if preceding_sheet_texts else ([extra_header] if extra_header else [])
+        prev_chunks: list[str] = (
+            list(preceding_sheet_texts) if preceding_sheet_texts else ([extra_header] if extra_header else [])
+        )
         for ch_txt in prev_chunks:
             if not ch_txt:
                 continue
@@ -4408,10 +5124,13 @@ def _build_table_block_index(
                     if not seen_data and cells not in top_col_subs_seen and len(top_col_subs) < 64:
                         top_col_subs_seen.add(cells)
                         top_col_subs.append(cells)
-                    if not _is_pure_unit_subrow(cells) and cells not in active_col_sub_seen and len(active_col_sub_rows) < 64:
+                    if (
+                        not _is_pure_unit_subrow(cells)
+                        and cells not in active_col_sub_seen
+                        and len(active_col_sub_rows) < 64
+                    ):
                         active_col_sub_seen.add(cells)
                         active_col_sub_rows.append(cells)
-                # L-1 + L-3: O(1) memory per non-data row while preserving scope sub-headers across unit & >3 section rows!
                 cur_nd_run.append(cells)
                 if len(cur_nd_run) > 3:
                     cur_nd_run = cur_nd_run[-3:]
@@ -4428,7 +5147,6 @@ def _build_table_block_index(
                     label_counts[lbl_key] = label_counts.get(lbl_key, 0) + 1
 
         if timed_out:
-            # M-1: Never publish `blk_lookup` for an incomplete block (avoids `IndexError` on deadline exit!).
             return _TableBlockIndex(tuple(blocks), row_lookup)
 
         blocks.append(
@@ -4484,13 +5202,14 @@ def _hit_sentence_bounds(
         nxt_end = text.find("\n", nxt_start, sec_hi)
         nxt_end = sec_hi if nxt_end < 0 else nxt_end
         nxt_ln = text[nxt_start:nxt_end].strip()
-        # Check `"\t" in nxt_ln` (stripped!) so tab-indented continuations (`\t- at the...`) are NOT treated as TSV tables!
         if not nxt_ln or "|" in nxt_ln or "\t" in nxt_ln or nxt_ln.startswith("#"):
             break
         is_bullet_nxt = nxt_ln.startswith(("- ", "* ", "• "))
         if is_bullet_nxt:
             bullet_body = nxt_ln[2:].strip()
-            if starts_as_bullet or (bullet_body and _CLEAN_METRIC_CLAUSE_RE.fullmatch(bullet_body.rstrip(".!?").strip())):
+            if starts_as_bullet or (
+                bullet_body and _CLEAN_METRIC_CLAUSE_RE.fullmatch(bullet_body.rstrip(".!?").strip())
+            ):
                 break
         elif _CLEAN_METRIC_CLAUSE_RE.fullmatch(nxt_ln.rstrip(".!?").strip()) or re.match(
             r"^[A-Za-z][A-Za-z0-9 &/'’()-]{0,35}\s*:\s*[$€£¥+\-−]?\d", nxt_ln
@@ -4525,7 +5244,11 @@ def _materialize_hit_meta(href: _HitRef, *, deadline: float | None = None) -> _H
     cell_ctx = href.cell_ctx
     col_name = (
         cell_ctx.columns[cell_ctx.col_index]
-        if (cell_ctx is not None and cell_ctx.col_index is not None and cell_ctx.col_index < len(cell_ctx.columns))
+        if (
+            cell_ctx is not None
+            and cell_ctx.col_index is not None
+            and cell_ctx.col_index < len(cell_ctx.columns)
+        )
         else ""
     )
     row_label = cell_ctx.row_label if cell_ctx is not None else ""
@@ -4546,8 +5269,6 @@ def _materialize_hit_meta(href: _HitRef, *, deadline: float | None = None) -> _H
         tbl_start, tbl_idx, row_idx, tbl_caps, non_data_pref = -1, -1, -1, (), ()
         top_col_subs, sec_rows, col_is_hdr_val, lbl_dup, tbl_footnotes = (), (), (), False, ()
 
-    # H-2(b): Collect EVERY non-value cell in the row (keeping digits & dates: `Fund 1`, `1042`, `2027 notes`,
-    # `31 March 2024`, `Nine months`, `YTD September`)!
     non_metric_cells: list[tuple[int, str]] = []
     if cell_ctx is not None and cell_ctx.cells:
         for ci, cval in enumerate(cell_ctx.cells):
@@ -4563,7 +5284,6 @@ def _materialize_hit_meta(href: _HitRef, *, deadline: float | None = None) -> _H
                 continue
             non_metric_cells.append((ci, cv))
 
-    # H-2(c) + M-5: Extract column sub-headers (including inherited chunk-1 sub-headers) & section banners!
     col_subs: list[str] = []
     sec_banners: list[str] = []
     if cell_ctx is not None:
@@ -4583,11 +5303,17 @@ def _materialize_hit_meta(href: _HitRef, *, deadline: float | None = None) -> _H
     hpath, sec_lo, sec_hi = p.heading_context_at(hit.start)
     loc_frag = s.object_ref.split("#", 1)[1] if "#" in s.object_ref else ""
     sheet_or_loc = "|".join(
-        x for x in (f"sheet={s.sheet}" if s.sheet else "", f"page={s.page}" if s.page is not None else "", loc_frag) if x
+        x
+        for x in (
+            f"sheet={s.sheet}" if s.sheet else "",
+            f"page={s.page}" if s.page is not None else "",
+            loc_frag,
+        )
+        if x
     )
-    hit_sent, full_sent, sent_bounds = _hit_sentence_bounds(s.text, hit.start, hit.end, sec_lo=sec_lo, sec_hi=sec_hi)
-    # M-1: Extract raw (pre-`fold_width`) column header, row label, and value cell from `s.text` so Unicode
-    # superscripts (`Cash¹`, `FY2024¹`, `$100M¹`) are NEVER erased by `fold_width` before footnote detection!
+    hit_sent, full_sent, sent_bounds = _hit_sentence_bounds(
+        s.text, hit.start, hit.end, sec_lo=sec_lo, sec_hi=sec_hi
+    )
     raw_col_name = col_name
     raw_row_label = row_label
     value_marker = ""
@@ -4663,7 +5389,9 @@ def _materialize_hit_meta(href: _HitRef, *, deadline: float | None = None) -> _H
         passage_dates=p.passage_dates_fp(),
         passage_note_dates=p.passage_note_dates_fp(),
         doc_all_texts=tuple(t for _, _, t in p.doc_all_entries) if p.doc_all_entries else (s.text,),
-        doc_all_entries=p.doc_all_entries if p.doc_all_entries else ((s.title, _base_sheet_name(s.sheet), s.text),),
+        doc_all_entries=p.doc_all_entries
+        if p.doc_all_entries
+        else ((s.title, _base_sheet_name(s.sheet), s.text),),
         table_footnotes=tbl_footnotes,
         value_marker=value_marker,
         heading=hpath[-1] if hpath else "",
@@ -4699,8 +5427,6 @@ def _find_figure(
     about: frozenset[str] = frozenset(),
     deadline: float | None = None,
 ) -> tuple[EvidenceRef | None, tuple[DateMention, ...], _HitRef]:
-    # "$1B" is $1.49B rounded, but nobody should be told that as confirmed: beyond 5% the checker looks at the rounding,
-    # unless the claim itself says "about".
     if "about" not in subj.bounds:
         part = replace(part, step=min(part.step, abs(part.value) / 10))
     for src_idx, p in enumerate(passages):
@@ -4728,9 +5454,13 @@ def _find_figure(
                 cell_ctx = p.tables.cell_context(hit.start, hit.end) if p.tables is not None else None
                 dates = hit_info.col_dates
                 if cell_ctx is not None:
-                    dates += hit_info.hit_dates  # the row's own period: "Q3 revenue"
+                    dates += hit_info.hit_dates
                 elif subj.mine_dates and hit_info.hit_dates:
-                    dates += tuple(hd for hd in hit_info.hit_dates if any(matching_dates(md, [hd]) for md in subj.mine_dates))
+                    dates += tuple(
+                        hd
+                        for hd in hit_info.hit_dates
+                        if any(matching_dates(md, [hd]) for md in subj.mine_dates)
+                    )
                 seen_keys: set[tuple[Any, ...]] = set()
                 src_dates: list[DateMention] = []
                 for sd in (*hit_info.col_dates, *hit_info.hit_dates):
@@ -4790,124 +5520,609 @@ def _find_quote(
 _Taint = Literal["none", "data", "ratio", "factor", "factor_pow", "rate", "expr", "zero"]
 _USABLE_TAINT = frozenset({"data", "ratio", "rate"})
 _PY_BUILTINS = frozenset(dir(builtins))
-_SANDBOX_FORBIDDEN = frozenset({
-    "eval", "exec", "compile", "__import__", "import_module", "reload",
-    "getattr", "setattr", "delattr", "globals", "locals", "vars",
-    "SimpleNamespace", "Mock", "MagicMock", "patch", "mock",
-    "pprint", "pformat", "writelines", "input",
-    "system", "popen", "Popen", "check_output", "check_call",
-    "warn", "warn_explicit", "showwarning", "exit", "_exit", "quit",
-    "set_printoptions", "printoptions", "print_help", "print_usage", "partial",
-    "displayhook", "excepthook", "unraisablehook",
-    "timeit", "repeat", "Timer",
-    "methodcaller", "attrgetter", "itemgetter",
-    "breakpoint", "help", "settrace", "setprofile", "addaudithook",
-    "get_option", "reset_option", "describe_option",
-    "interact", "InteractiveConsole", "run_path", "run_module",
-    "getoutput", "getstatusoutput", "spawn", "fork", "execve", "execl",
-    "executescript", "create_function", "create_aggregate", "create_window_function",
-    "create_collation", "set_authorizer", "enable_load_extension", "load_extension",
-    "backup", "iterdump", "row_factory", "text_factory",
-})
-_SANDBOX_FORBIDDEN_ATTRS = frozenset({
-    "__dict__", "__globals__", "__builtins__", "__code__", "__class__", "__subclasses__", "modules",
-    "stdout", "stderr", "set_option", "option_context", "set_printoptions", "printoptions",
-    "warn", "exit", "_exit", "print_help", "print_usage",
-    "displayhook", "excepthook", "unraisablehook",
-    "timeit", "repeat", "Timer",
-    "methodcaller", "attrgetter", "itemgetter",
-    "breakpoint", "help", "settrace", "setprofile", "addaudithook",
-    "get_option", "reset_option", "describe_option",
-    "executescript", "create_function", "create_aggregate", "create_window_function",
-    "create_collation", "set_authorizer", "enable_load_extension", "load_extension",
-    "backup", "iterdump", "row_factory", "text_factory",
-})
-_SANDBOX_SAFE_CALL_MODULES = frozenset({
-    "pandas", "numpy", "polars", "pyarrow", "math", "cmath", "statistics", "decimal", "fractions",
-    "datetime", "calendar", "collections", "itertools", "functools", "re", "json", "csv",
-    "sqlite3", "duckdb", "psycopg", "psycopg2", "openpyxl", "xlsxwriter", "scipy", "statsmodels",
-    "sklearn", "tabulate", "pathlib", "contextlib", "io", "conclave_helpers",
-    "pypdf", "pypdf2", "pdfplumber", "fitz", "docx", "pptx", "tabula", "camelot",
-    "bisect", "heapq", "copy", "string", "textwrap", "unicodedata", "glob", "fnmatch",
-})
-_SANDBOX_PLOT_MODULES = frozenset({
-    "matplotlib", "matplotlib.pyplot", "matplotlib.ticker", "matplotlib.dates", "seaborn",
-})
-_SANDBOX_SAFE_PLOT_CALLS = frozenset({
-    "figure", "subplots", "subplot", "bar", "barh", "plot", "scatter", "hist", "pie", "boxplot", "violinplot",
-    "fill_between", "axhline", "axvline", "title", "suptitle", "xlabel", "ylabel", "xlim", "ylim",
-    "xticks", "yticks", "legend", "grid", "tight_layout", "savefig", "close", "clf", "cla", "show",
-    "set_title", "set_xlabel", "set_ylabel", "set_xlim", "set_ylim", "set_xticks", "set_yticks",
-    "set_xticklabels", "set_yticklabels", "tick_params", "annotate", "text", "twinx", "twiny",
-    "bar_label", "invert_yaxis", "invert_xaxis", "set_major_formatter", "set_minor_formatter",
-    "FormatStrFormatter", "FuncFormatter", "ScalarFormatter", "PercentFormatter", "MaxNLocator",
-    "lineplot", "barplot", "scatterplot", "histplot", "heatmap", "set_theme", "set_style",
-    "add_subplot", "subplots_adjust", "margins", "autoscale", "axis", "gca", "gcf", "use",
-})
-_SANDBOX_VOID_PLOT_CALLS = frozenset({
-    "savefig", "close", "clf", "cla", "tight_layout", "grid", "show", "subplots_adjust",
-    "invert_yaxis", "invert_xaxis", "use",
-})
+_SANDBOX_FORBIDDEN = frozenset(
+    {
+        "eval",
+        "exec",
+        "compile",
+        "__import__",
+        "import_module",
+        "reload",
+        "getattr",
+        "setattr",
+        "delattr",
+        "globals",
+        "locals",
+        "vars",
+        "SimpleNamespace",
+        "Mock",
+        "MagicMock",
+        "patch",
+        "mock",
+        "pprint",
+        "pformat",
+        "writelines",
+        "input",
+        "system",
+        "popen",
+        "Popen",
+        "check_output",
+        "check_call",
+        "warn",
+        "warn_explicit",
+        "showwarning",
+        "exit",
+        "_exit",
+        "quit",
+        "set_printoptions",
+        "printoptions",
+        "print_help",
+        "print_usage",
+        "partial",
+        "displayhook",
+        "excepthook",
+        "unraisablehook",
+        "timeit",
+        "repeat",
+        "Timer",
+        "methodcaller",
+        "attrgetter",
+        "itemgetter",
+        "breakpoint",
+        "help",
+        "settrace",
+        "setprofile",
+        "addaudithook",
+        "get_option",
+        "reset_option",
+        "describe_option",
+        "interact",
+        "InteractiveConsole",
+        "run_path",
+        "run_module",
+        "getoutput",
+        "getstatusoutput",
+        "spawn",
+        "fork",
+        "execve",
+        "execl",
+        "executescript",
+        "create_function",
+        "create_aggregate",
+        "create_window_function",
+        "create_collation",
+        "set_authorizer",
+        "enable_load_extension",
+        "load_extension",
+        "backup",
+        "iterdump",
+        "row_factory",
+        "text_factory",
+    }
+)
+_SANDBOX_FORBIDDEN_ATTRS = frozenset(
+    {
+        "__dict__",
+        "__globals__",
+        "__builtins__",
+        "__code__",
+        "__class__",
+        "__subclasses__",
+        "modules",
+        "stdout",
+        "stderr",
+        "set_option",
+        "option_context",
+        "set_printoptions",
+        "printoptions",
+        "warn",
+        "exit",
+        "_exit",
+        "print_help",
+        "print_usage",
+        "displayhook",
+        "excepthook",
+        "unraisablehook",
+        "timeit",
+        "repeat",
+        "Timer",
+        "methodcaller",
+        "attrgetter",
+        "itemgetter",
+        "breakpoint",
+        "help",
+        "settrace",
+        "setprofile",
+        "addaudithook",
+        "get_option",
+        "reset_option",
+        "describe_option",
+        "executescript",
+        "create_function",
+        "create_aggregate",
+        "create_window_function",
+        "create_collation",
+        "set_authorizer",
+        "enable_load_extension",
+        "load_extension",
+        "backup",
+        "iterdump",
+        "row_factory",
+        "text_factory",
+    }
+)
+_SANDBOX_SAFE_CALL_MODULES = frozenset(
+    {
+        "pandas",
+        "numpy",
+        "polars",
+        "pyarrow",
+        "math",
+        "cmath",
+        "statistics",
+        "decimal",
+        "fractions",
+        "datetime",
+        "calendar",
+        "collections",
+        "itertools",
+        "functools",
+        "re",
+        "json",
+        "csv",
+        "sqlite3",
+        "duckdb",
+        "psycopg",
+        "psycopg2",
+        "openpyxl",
+        "xlsxwriter",
+        "scipy",
+        "statsmodels",
+        "sklearn",
+        "tabulate",
+        "pathlib",
+        "contextlib",
+        "io",
+        "conclave_helpers",
+        "pypdf",
+        "pypdf2",
+        "pdfplumber",
+        "fitz",
+        "docx",
+        "pptx",
+        "tabula",
+        "camelot",
+        "bisect",
+        "heapq",
+        "copy",
+        "string",
+        "textwrap",
+        "unicodedata",
+        "glob",
+        "fnmatch",
+    }
+)
+_SANDBOX_PLOT_MODULES = frozenset(
+    {
+        "matplotlib",
+        "matplotlib.pyplot",
+        "matplotlib.ticker",
+        "matplotlib.dates",
+        "seaborn",
+    }
+)
+_SANDBOX_SAFE_PLOT_CALLS = frozenset(
+    {
+        "figure",
+        "subplots",
+        "subplot",
+        "bar",
+        "barh",
+        "plot",
+        "scatter",
+        "hist",
+        "pie",
+        "boxplot",
+        "violinplot",
+        "fill_between",
+        "axhline",
+        "axvline",
+        "title",
+        "suptitle",
+        "xlabel",
+        "ylabel",
+        "xlim",
+        "ylim",
+        "xticks",
+        "yticks",
+        "legend",
+        "grid",
+        "tight_layout",
+        "savefig",
+        "close",
+        "clf",
+        "cla",
+        "show",
+        "set_title",
+        "set_xlabel",
+        "set_ylabel",
+        "set_xlim",
+        "set_ylim",
+        "set_xticks",
+        "set_yticks",
+        "set_xticklabels",
+        "set_yticklabels",
+        "tick_params",
+        "annotate",
+        "text",
+        "twinx",
+        "twiny",
+        "bar_label",
+        "invert_yaxis",
+        "invert_xaxis",
+        "set_major_formatter",
+        "set_minor_formatter",
+        "FormatStrFormatter",
+        "FuncFormatter",
+        "ScalarFormatter",
+        "PercentFormatter",
+        "MaxNLocator",
+        "lineplot",
+        "barplot",
+        "scatterplot",
+        "histplot",
+        "heatmap",
+        "set_theme",
+        "set_style",
+        "add_subplot",
+        "subplots_adjust",
+        "margins",
+        "autoscale",
+        "axis",
+        "gca",
+        "gcf",
+        "use",
+    }
+)
+_SANDBOX_VOID_PLOT_CALLS = frozenset(
+    {
+        "savefig",
+        "close",
+        "clf",
+        "cla",
+        "tight_layout",
+        "grid",
+        "show",
+        "subplots_adjust",
+        "invert_yaxis",
+        "invert_xaxis",
+        "use",
+    }
+)
 _SANDBOX_SAFE_OS_FUNCS = frozenset({"makedirs", "mkdir", "listdir", "scandir", "getcwd", "fspath"})
-_SANDBOX_SAFE_OS_PATH_FUNCS = frozenset({
-    "join", "exists", "isfile", "isdir", "basename", "dirname", "splitext", "split", "abspath", "normpath", "relpath", "getsize",
-})
+_SANDBOX_SAFE_OS_PATH_FUNCS = frozenset(
+    {
+        "join",
+        "exists",
+        "isfile",
+        "isdir",
+        "basename",
+        "dirname",
+        "splitext",
+        "split",
+        "abspath",
+        "normpath",
+        "relpath",
+        "getsize",
+    }
+)
 _SANDBOX_SAFE_WARNINGS_FUNCS = frozenset({"filterwarnings", "simplefilter"})
-_SANDBOX_SAFE_BUILTINS = frozenset({
-    "int", "float", "str", "bool", "bytes", "list", "dict", "set", "frozenset", "tuple",
-    "len", "sum", "min", "max", "abs", "round", "sorted", "reversed", "enumerate", "zip",
-    "range", "map", "filter", "any", "all", "iter", "next", "slice", "format", "repr",
-    "chr", "ord", "divmod", "pow", "isinstance", "issubclass", "type", "hasattr", "id",
-    "hash", "bin", "hex", "oct", "complex", "object", "open", "load",
-})
-_SANDBOX_SAFE_UNT_METHODS = frozenset({
-    "append", "appendleft", "extend", "extendleft", "insert", "update", "setdefault", "add",
-    "sort", "reverse", "format", "join", "get", "pop", "keys", "values", "items", "copy", "clear",
-    "strip", "lstrip", "rstrip", "lower", "upper", "title", "split", "rsplit", "splitlines",
-    "replace", "startswith", "endswith", "find", "count", "index", "encode", "decode",
-    "close", "seek", "mkdir", "resolve", "with_suffix", "with_name", "exists", "is_file", "is_dir",
-    "strftime", "isoformat", "date", "time", "total_seconds", "group", "groups", "groupdict",
-    "match", "search", "findall", "finditer", "sub", "fullmatch",
-})
-_SAFE_PANDAS_DISPLAY_ATTRS = frozenset({
-    "max_rows", "max_columns", "width", "max_colwidth", "precision", "min_rows", "max_seq_items", "expand_frame_repr",
-})
-_SAFE_PANDAS_OPTION_KEYS = frozenset({f"display.{a}" for a in _SAFE_PANDAS_DISPLAY_ATTRS} | {"display.float_format"})
+_SANDBOX_SAFE_BUILTINS = frozenset(
+    {
+        "int",
+        "float",
+        "str",
+        "bool",
+        "bytes",
+        "list",
+        "dict",
+        "set",
+        "frozenset",
+        "tuple",
+        "len",
+        "sum",
+        "min",
+        "max",
+        "abs",
+        "round",
+        "sorted",
+        "reversed",
+        "enumerate",
+        "zip",
+        "range",
+        "map",
+        "filter",
+        "any",
+        "all",
+        "iter",
+        "next",
+        "slice",
+        "format",
+        "repr",
+        "chr",
+        "ord",
+        "divmod",
+        "pow",
+        "isinstance",
+        "issubclass",
+        "type",
+        "hasattr",
+        "id",
+        "hash",
+        "bin",
+        "hex",
+        "oct",
+        "complex",
+        "object",
+        "open",
+        "load",
+    }
+)
+_SANDBOX_SAFE_UNT_METHODS = frozenset(
+    {
+        "append",
+        "appendleft",
+        "extend",
+        "extendleft",
+        "insert",
+        "update",
+        "setdefault",
+        "add",
+        "sort",
+        "reverse",
+        "format",
+        "join",
+        "get",
+        "pop",
+        "keys",
+        "values",
+        "items",
+        "copy",
+        "clear",
+        "strip",
+        "lstrip",
+        "rstrip",
+        "lower",
+        "upper",
+        "title",
+        "split",
+        "rsplit",
+        "splitlines",
+        "replace",
+        "startswith",
+        "endswith",
+        "find",
+        "count",
+        "index",
+        "encode",
+        "decode",
+        "close",
+        "seek",
+        "mkdir",
+        "resolve",
+        "with_suffix",
+        "with_name",
+        "exists",
+        "is_file",
+        "is_dir",
+        "strftime",
+        "isoformat",
+        "date",
+        "time",
+        "total_seconds",
+        "group",
+        "groups",
+        "groupdict",
+        "match",
+        "search",
+        "findall",
+        "finditer",
+        "sub",
+        "fullmatch",
+    }
+)
+_SAFE_PANDAS_DISPLAY_ATTRS = frozenset(
+    {
+        "max_rows",
+        "max_columns",
+        "width",
+        "max_colwidth",
+        "precision",
+        "min_rows",
+        "max_seq_items",
+        "expand_frame_repr",
+    }
+)
+_SAFE_PANDAS_OPTION_KEYS = frozenset(
+    {f"display.{a}" for a in _SAFE_PANDAS_DISPLAY_ATTRS} | {"display.float_format"}
+)
 _SANDBOX_SAFE_MAP_BUILTINS = frozenset({"int", "float", "str", "abs", "round", "bool", "len"})
-_SANDBOX_SAFE_WITH_CALLS = frozenset({"open", "suppress", "nullcontext", "closing", "ExcelFile", "ExcelWriter", "connect", "option_context"})
-_SANDBOX_SAFE_KWARGS = frozenset({
-    "axis", "skipna", "ddof", "errors", "ascending", "header", "encoding",
-    "sheet_name", "usecols", "dtype", "na_values", "parse_dates", "how", "on", "left_on", "right_on",
-    "keep", "subset", "drop", "numeric_only", "level", "sort", "observed", "dropna",
-    "as_index", "decimals", "ndigits", "reverse", "min_periods", "window", "periods", "freq", "closed",
-    "label", "normalize", "bins", "q", "include_lowest", "right", "duplicates", "method",
-    "limit", "pct", "na_option", "ignore_index", "verify_integrity", "copy",
-    "data_only", "read_only", "newline", "quotechar", "quoting", "skiprows", "nrows", "thousands",
-    "decimal", "comment", "index_col", "squeeze", "engine", "orient", "lines", "sort_index",
-    "row", "column", "min_row", "max_row", "min_col", "max_col", "values_only",
-    "max_rows", "max_cols", "line_width", "show_dimensions", "index_names", "justify",
-    "col_space", "sparsify", "buf",
-    "id_vars", "value_vars", "var_name", "value_name", "col_level",
-    "case", "na", "regex", "flags", "inclusive", "pat", "n", "expand",
-    "kind", "x", "y", "figsize", "title", "xlabel", "ylabel", "legend", "grid", "color", "alpha", "ax",
-    "rot", "stacked", "margins", "margins_name", "aggfunc",
-    "indent", "ensure_ascii", "sort_keys", "allow_nan", "start",
-})
-_SANDBOX_LOADERS = frozenset({
-    "open", "load", "load_table", "load_workbook", "ExcelFile",
-    "read_csv", "read_excel", "read_parquet", "read_json", "read_table",
-    "read_fwf", "read_sql", "read_sql_query", "read_html", "read_feather", "read_text", "read_bytes",
-    "loadtxt", "genfromtxt", "connect", "PdfReader", "Document", "Presentation",
-})
+_SANDBOX_SAFE_WITH_CALLS = frozenset(
+    {"open", "suppress", "nullcontext", "closing", "ExcelFile", "ExcelWriter", "connect", "option_context"}
+)
+_SANDBOX_SAFE_KWARGS = frozenset(
+    {
+        "axis",
+        "skipna",
+        "ddof",
+        "errors",
+        "ascending",
+        "header",
+        "encoding",
+        "sheet_name",
+        "usecols",
+        "dtype",
+        "na_values",
+        "parse_dates",
+        "how",
+        "on",
+        "left_on",
+        "right_on",
+        "keep",
+        "subset",
+        "drop",
+        "numeric_only",
+        "level",
+        "sort",
+        "observed",
+        "dropna",
+        "as_index",
+        "decimals",
+        "ndigits",
+        "reverse",
+        "min_periods",
+        "window",
+        "periods",
+        "freq",
+        "closed",
+        "label",
+        "normalize",
+        "bins",
+        "q",
+        "include_lowest",
+        "right",
+        "duplicates",
+        "method",
+        "limit",
+        "pct",
+        "na_option",
+        "ignore_index",
+        "verify_integrity",
+        "copy",
+        "data_only",
+        "read_only",
+        "newline",
+        "quotechar",
+        "quoting",
+        "skiprows",
+        "nrows",
+        "thousands",
+        "decimal",
+        "comment",
+        "index_col",
+        "squeeze",
+        "engine",
+        "orient",
+        "lines",
+        "sort_index",
+        "row",
+        "column",
+        "min_row",
+        "max_row",
+        "min_col",
+        "max_col",
+        "values_only",
+        "max_rows",
+        "max_cols",
+        "line_width",
+        "show_dimensions",
+        "index_names",
+        "justify",
+        "col_space",
+        "sparsify",
+        "buf",
+        "id_vars",
+        "value_vars",
+        "var_name",
+        "value_name",
+        "col_level",
+        "case",
+        "na",
+        "regex",
+        "flags",
+        "inclusive",
+        "pat",
+        "n",
+        "expand",
+        "kind",
+        "x",
+        "y",
+        "figsize",
+        "title",
+        "xlabel",
+        "ylabel",
+        "legend",
+        "grid",
+        "color",
+        "alpha",
+        "ax",
+        "rot",
+        "stacked",
+        "margins",
+        "margins_name",
+        "aggfunc",
+        "indent",
+        "ensure_ascii",
+        "sort_keys",
+        "allow_nan",
+        "start",
+    }
+)
+_SANDBOX_LOADERS = frozenset(
+    {
+        "open",
+        "load",
+        "load_table",
+        "load_workbook",
+        "ExcelFile",
+        "read_csv",
+        "read_excel",
+        "read_parquet",
+        "read_json",
+        "read_table",
+        "read_fwf",
+        "read_sql",
+        "read_sql_query",
+        "read_html",
+        "read_feather",
+        "read_text",
+        "read_bytes",
+        "loadtxt",
+        "genfromtxt",
+        "connect",
+        "PdfReader",
+        "Document",
+        "Presentation",
+    }
+)
 _TRUSTED_LOADER_MODULES: dict[str, frozenset[str]] = {
     "conclave_helpers": frozenset({"load_table"}),
-    "pandas": frozenset({
-        "read_csv", "read_excel", "read_parquet", "read_json", "read_table",
-        "read_fwf", "read_sql", "read_sql_query", "read_html", "read_feather", "ExcelFile",
-    }),
-    "polars": frozenset({
-        "read_csv", "read_excel", "read_parquet", "read_json", "read_ndjson", "scan_csv", "scan_parquet",
-    }),
+    "pandas": frozenset(
+        {
+            "read_csv",
+            "read_excel",
+            "read_parquet",
+            "read_json",
+            "read_table",
+            "read_fwf",
+            "read_sql",
+            "read_sql_query",
+            "read_html",
+            "read_feather",
+            "ExcelFile",
+        }
+    ),
+    "polars": frozenset(
+        {
+            "read_csv",
+            "read_excel",
+            "read_parquet",
+            "read_json",
+            "read_ndjson",
+            "scan_csv",
+            "scan_parquet",
+        }
+    ),
     "pyarrow": frozenset({"read_table", "read_csv", "parquet", "csv"}),
     "pyarrow.parquet": frozenset({"read_table"}),
     "pyarrow.csv": frozenset({"read_csv"}),
@@ -4930,56 +6145,356 @@ _SANDBOX_STRINGIO = frozenset({"StringIO", "BytesIO"})
 _SANDBOX_SCALES = frozenset(
     Decimal(str(n))
     for n in (
-        1, 2, 3, 4, 5, 6, 7, 10, 12, 24, 52, 100, 252, 360, 365,
-        1_000, 10_000, 1_000_000, 1_000_000_000,
-        "0.01", "0.001", "0.0001", "0.000001", "0.000000001",
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        10,
+        12,
+        24,
+        52,
+        100,
+        252,
+        360,
+        365,
+        1_000,
+        10_000,
+        1_000_000,
+        1_000_000_000,
+        "0.01",
+        "0.001",
+        "0.0001",
+        "0.000001",
+        "0.000000001",
     )
 )
 _SANDBOX_RATE_SCALES = frozenset(Decimal(str(n)) for n in (1, 2, 3, 4, 12, 100, 360, 365, 10_000))
-_SANDBOX_MUTATING_METHODS = frozenset({
-    "add", "sub", "subtract", "mul", "multiply", "div", "divide", "truediv", "floordiv", "mod", "pow",
-    "radd", "rsub", "rmul", "rdiv", "rtruediv", "rfloordiv", "rmod", "rpow",
-    "fillna", "fill", "put", "isetitem", "clip", "replace", "assign", "where", "mask", "insert",
-    "appendleft", "extendleft", "apply", "applymap", "map", "map_elements", "agg", "aggregate",
-    "transform", "pipe", "eval", "query", "merge", "join", "reindex", "shift", "combine", "combine_first",
-})
-_SANDBOX_FILTER_PREDICATE_METHODS = frozenset({
-    "isin", "between", "gt", "ge", "lt", "le", "eq", "ne", "contains", "match", "fullmatch",
-})
-_SANDBOX_SAFE_READ_METHODS = frozenset({
-    "sum", "mean", "median", "min", "max", "std", "var", "count", "nunique", "prod", "cumsum", "cumprod",
-    "cummax", "cummin", "pct_change", "diff", "quantile", "describe", "value_counts", "idxmax", "idxmin",
-    "first", "last", "any", "all", "item", "tolist", "to_list", "to_dict", "to_numpy", "to_frame", "to_series",
-    "to_records", "to_string", "to_markdown", "to_csv", "to_json", "to_html", "round", "abs", "astype", "copy", "squeeze", "transpose",
-    "sort_values", "sort_index", "sort", "nlargest", "nsmallest", "head", "tail", "xs", "filter", "select_dtypes",
-    "dropna", "notna", "notnull", "isna", "isnull", "drop", "drop_duplicates", "duplicated", "rename",
-    "reset_index", "set_index", "groupby", "rolling", "expanding", "ewm", "resample", "pivot", "pivot_table",
-    "melt", "stack", "unstack", "explode", "iterrows", "itertuples", "items", "keys", "values",
-    "unique", "mode", "rank", "corr", "cov", "skew", "kurt", "kurtosis", "sem", "size", "ngroups", "get_group",
-    "extract", "slice", "len", "cat", "pad", "isalnum", "isalpha", "isdigit", "isnumeric", "isspace", "islower", "isupper",
-    "ffill", "bfill", "to_period", "to_timestamp", "strftime", "month_name", "day_name", "asfreq",
-    "plot", "hist", "boxplot", "barh", "bar", "line", "scatter", "pie", "area", "kde", "density", "hexbin",
-    "fetchone", "fetchall", "fetchmany", "fetchdf", "cursor", "df", "pl", "arrow", "read", "readline", "readlines", "parse", "extract_text",
-    "extract_tables", "strip", "lstrip", "rstrip", "lower", "upper", "title", "split", "rsplit", "splitlines",
-    "startswith", "endswith", "find", "index", "encode", "decode", "iter_rows", "iter_cols", "cell",
-    "select", "with_columns", "group_by", "collect", "to_pandas", "get_sheet_by_name", "close", "seek", "commit", "rollback", "info",
-    "most_common", "alias", "cast", "fill_null", "is_in", "is_not_null", "is_null", "over",
-})
-_SANDBOX_INPLACE_ARG0_FUNCS = frozenset({
-    "put", "copyto", "putmask", "place", "heappush", "heappushpop", "heapreplace",
-    "setitem", "delitem", "iadd", "isub", "imul", "itruediv", "ifloordiv", "imod", "ipow",
-    "ior", "iand", "ixor", "iconcat", "ilshift", "irshift",
-    "insort", "insort_left", "insort_right",
-    "append", "appendleft", "extend", "extendleft", "insert", "update", "setdefault", "add", "fill", "isetitem",
-})
-_SANDBOX_STRICT_MUTATOR_ATTRS = frozenset({
-    "append", "appendleft", "extend", "extendleft", "insert", "update", "setdefault",
-    "fill", "put", "isetitem", "setitem", "delitem",
-    "iadd", "isub", "imul", "itruediv", "ifloordiv", "imod", "ipow",
-    "ior", "iand", "ixor", "iconcat", "ilshift", "irshift",
-    "insort", "insort_left", "insort_right",
-    "copyto", "putmask", "place", "heappush", "heappushpop", "heapreplace",
-})
+_SANDBOX_MUTATING_METHODS = frozenset(
+    {
+        "add",
+        "sub",
+        "subtract",
+        "mul",
+        "multiply",
+        "div",
+        "divide",
+        "truediv",
+        "floordiv",
+        "mod",
+        "pow",
+        "radd",
+        "rsub",
+        "rmul",
+        "rdiv",
+        "rtruediv",
+        "rfloordiv",
+        "rmod",
+        "rpow",
+        "fillna",
+        "fill",
+        "put",
+        "isetitem",
+        "clip",
+        "replace",
+        "assign",
+        "where",
+        "mask",
+        "insert",
+        "appendleft",
+        "extendleft",
+        "apply",
+        "applymap",
+        "map",
+        "map_elements",
+        "agg",
+        "aggregate",
+        "transform",
+        "pipe",
+        "eval",
+        "query",
+        "merge",
+        "join",
+        "reindex",
+        "shift",
+        "combine",
+        "combine_first",
+    }
+)
+_SANDBOX_FILTER_PREDICATE_METHODS = frozenset(
+    {
+        "isin",
+        "between",
+        "gt",
+        "ge",
+        "lt",
+        "le",
+        "eq",
+        "ne",
+        "contains",
+        "match",
+        "fullmatch",
+    }
+)
+_SANDBOX_SAFE_READ_METHODS = frozenset(
+    {
+        "sum",
+        "mean",
+        "median",
+        "min",
+        "max",
+        "std",
+        "var",
+        "count",
+        "nunique",
+        "prod",
+        "cumsum",
+        "cumprod",
+        "cummax",
+        "cummin",
+        "pct_change",
+        "diff",
+        "quantile",
+        "describe",
+        "value_counts",
+        "idxmax",
+        "idxmin",
+        "first",
+        "last",
+        "any",
+        "all",
+        "item",
+        "tolist",
+        "to_list",
+        "to_dict",
+        "to_numpy",
+        "to_frame",
+        "to_series",
+        "to_records",
+        "to_string",
+        "to_markdown",
+        "to_csv",
+        "to_json",
+        "to_html",
+        "round",
+        "abs",
+        "astype",
+        "copy",
+        "squeeze",
+        "transpose",
+        "sort_values",
+        "sort_index",
+        "sort",
+        "nlargest",
+        "nsmallest",
+        "head",
+        "tail",
+        "xs",
+        "filter",
+        "select_dtypes",
+        "dropna",
+        "notna",
+        "notnull",
+        "isna",
+        "isnull",
+        "drop",
+        "drop_duplicates",
+        "duplicated",
+        "rename",
+        "reset_index",
+        "set_index",
+        "groupby",
+        "rolling",
+        "expanding",
+        "ewm",
+        "resample",
+        "pivot",
+        "pivot_table",
+        "melt",
+        "stack",
+        "unstack",
+        "explode",
+        "iterrows",
+        "itertuples",
+        "items",
+        "keys",
+        "values",
+        "unique",
+        "mode",
+        "rank",
+        "corr",
+        "cov",
+        "skew",
+        "kurt",
+        "kurtosis",
+        "sem",
+        "size",
+        "ngroups",
+        "get_group",
+        "extract",
+        "slice",
+        "len",
+        "cat",
+        "pad",
+        "isalnum",
+        "isalpha",
+        "isdigit",
+        "isnumeric",
+        "isspace",
+        "islower",
+        "isupper",
+        "ffill",
+        "bfill",
+        "to_period",
+        "to_timestamp",
+        "strftime",
+        "month_name",
+        "day_name",
+        "asfreq",
+        "plot",
+        "hist",
+        "boxplot",
+        "barh",
+        "bar",
+        "line",
+        "scatter",
+        "pie",
+        "area",
+        "kde",
+        "density",
+        "hexbin",
+        "fetchone",
+        "fetchall",
+        "fetchmany",
+        "fetchdf",
+        "cursor",
+        "df",
+        "pl",
+        "arrow",
+        "read",
+        "readline",
+        "readlines",
+        "parse",
+        "extract_text",
+        "extract_tables",
+        "strip",
+        "lstrip",
+        "rstrip",
+        "lower",
+        "upper",
+        "title",
+        "split",
+        "rsplit",
+        "splitlines",
+        "startswith",
+        "endswith",
+        "find",
+        "index",
+        "encode",
+        "decode",
+        "iter_rows",
+        "iter_cols",
+        "cell",
+        "select",
+        "with_columns",
+        "group_by",
+        "collect",
+        "to_pandas",
+        "get_sheet_by_name",
+        "close",
+        "seek",
+        "commit",
+        "rollback",
+        "info",
+        "most_common",
+        "alias",
+        "cast",
+        "fill_null",
+        "is_in",
+        "is_not_null",
+        "is_null",
+        "over",
+    }
+)
+_SANDBOX_INPLACE_ARG0_FUNCS = frozenset(
+    {
+        "put",
+        "copyto",
+        "putmask",
+        "place",
+        "heappush",
+        "heappushpop",
+        "heapreplace",
+        "setitem",
+        "delitem",
+        "iadd",
+        "isub",
+        "imul",
+        "itruediv",
+        "ifloordiv",
+        "imod",
+        "ipow",
+        "ior",
+        "iand",
+        "ixor",
+        "iconcat",
+        "ilshift",
+        "irshift",
+        "insort",
+        "insort_left",
+        "insort_right",
+        "append",
+        "appendleft",
+        "extend",
+        "extendleft",
+        "insert",
+        "update",
+        "setdefault",
+        "add",
+        "fill",
+        "isetitem",
+    }
+)
+_SANDBOX_STRICT_MUTATOR_ATTRS = frozenset(
+    {
+        "append",
+        "appendleft",
+        "extend",
+        "extendleft",
+        "insert",
+        "update",
+        "setdefault",
+        "fill",
+        "put",
+        "isetitem",
+        "setitem",
+        "delitem",
+        "iadd",
+        "isub",
+        "imul",
+        "itruediv",
+        "ifloordiv",
+        "imod",
+        "ipow",
+        "ior",
+        "iand",
+        "ixor",
+        "iconcat",
+        "ilshift",
+        "irshift",
+        "insort",
+        "insort_left",
+        "insort_right",
+        "copyto",
+        "putmask",
+        "place",
+        "heappush",
+        "heappushpop",
+        "heapreplace",
+    }
+)
 _SAFE_PRINT_DATE_RE = re.compile(
     r"(?<![$€£¥%\d.])\b(?:"
     r"(?:FY|CY)\s*\d{2,4}(?:[-/]\d{2,4})?|Q[1-4](?:\s*(?:19|20)\d{2})?|H[12](?:\s*(?:19|20)\d{2})?|(?:19|20)\d{2}"
@@ -5012,18 +6527,42 @@ def _str_has_suspicious_digits(text: str) -> bool:
 
 _SANDBOX_MAX_STEPS = 10_000
 _SQL_COMMENT_RE = re.compile(r"--[^\n]*|/\*.*?\*/", re.DOTALL)
-# L-3: Linear-time non-backtracking `%`-format specifier regex (never stalls on `'%' + '0'*100000`).
-_FMT_SPEC_MOD_RE = re.compile(r"%(?:\([^)]{1,64}\))?[#0\- +]{0,5}(?:\d{1,4}|\*)?(?:\.\d{1,4}|\.\*)?[hlL]?[diouxXeEfFgGcrsa%]")
+_FMT_SPEC_MOD_RE = re.compile(
+    r"%(?:\([^)]{1,64}\))?[#0\- +]{0,5}(?:\d{1,4}|\*)?(?:\.\d{1,4}|\.\*)?[hlL]?[diouxXeEfFgGcrsa%]"
+)
 _FMT_SPEC_BRACE_RE = re.compile(r"\{[^{}]{0,64}\}")
-# M-2: Safe Python format_spec for f-strings (blocks fill-char digit stitching like `f'{n*3:4<3}'`!).
-_SAFE_FSTR_SPEC_RE = re.compile(r"^(?:[ \t0]?[<>=^])?[+\- ]?#?0?(?:[1-9]\d?)?(?:[_,])?(?:\.\d{1,2})?[deEfFgGns%]?$")
-# M-3: Clean identifier / column name (`rev_2024`, `level_1`, `q1_rev`, `Revenue 2024`) vs forged figure (`$344.2M`, `344.2`).
+_SAFE_FSTR_SPEC_RE = re.compile(
+    r"^(?:[ \t0]?[<>=^])?[+\- ]?#?0?(?:[1-9]\d?)?(?:[_,])?(?:\.\d{1,2})?[deEfFgGns%]?$"
+)
 _SAFE_COL_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
-_SANDBOX_COL_SELECTOR_METHODS = frozenset({
-    "sort_values", "groupby", "group_by", "set_index", "drop", "drop_duplicates", "duplicated",
-    "xs", "select", "select_dtypes", "filter", "pivot", "pivot_table", "melt", "merge", "join",
-    "nlargest", "nsmallest", "dropna", "get_sheet_by_name", "value_counts", "stack", "unstack", "explode",
-})
+_SANDBOX_COL_SELECTOR_METHODS = frozenset(
+    {
+        "sort_values",
+        "groupby",
+        "group_by",
+        "set_index",
+        "drop",
+        "drop_duplicates",
+        "duplicated",
+        "xs",
+        "select",
+        "select_dtypes",
+        "filter",
+        "pivot",
+        "pivot_table",
+        "melt",
+        "merge",
+        "join",
+        "nlargest",
+        "nsmallest",
+        "dropna",
+        "get_sheet_by_name",
+        "value_counts",
+        "stack",
+        "unstack",
+        "explode",
+    }
+)
 _SANDBOX_SCALE_FUNCS = frozenset({"mul", "multiply", "div", "divide", "truediv", "true_divide"})
 
 
@@ -5062,33 +6601,135 @@ def _is_pure_non_numeric_bucket_cb(cb_node: ast.AST) -> bool:
     return _leaves_ok(cb_node.body)
 
 
-_SQL_SAFE_FILE_FUNCS = frozenset({
-    "read_csv", "read_csv_auto", "read_parquet", "read_json", "read_json_auto", "read_ndjson", "read_ndjson_auto", "read_xlsx",
-})
-_SQL_FILE_PATH_RE = re.compile(r"\.(?:csv|tsv|parquet|pq|json|jsonl|ndjson|xlsx|xls|db|sqlite|duckdb)$", re.IGNORECASE)
-_SQL_FORBIDDEN_KEYWORDS = frozenset({
-    "values", "insert", "update", "delete", "create", "drop", "alter", "attach", "detach",
-    "copy", "pragma", "load", "install", "call", "set", "export", "import", "prepare", "execute",
-    "pivot", "unpivot", "generate_series", "range", "unnest", "json_each", "json_tree",
-})
-_SQL_CLAUSE_STOPS = frozenset({
-    "where", "group", "having", "order", "limit", "offset", "window", "qualify", "fetch",
-    "union", "intersect", "except",
-})
-_SQL_JOIN_MODIFIERS = frozenset({
-    "inner", "left", "right", "full", "outer", "cross", "natural", "anti", "semi", "positional", "lateral", "as",
-})
-_SQL_SCALE_NUMS = frozenset({
-    "1", "1.0", "100", "100.0", "1000", "1000.0", "10000", "10000.0",
-    "1000000", "1000000.0", "1000000000", "1000000000.0",
-    "1e3", "1e6", "1e9", "1e-2", "1e-3", "1e-6", "0.01", "0.001",
-})
-_SQL_TYPE_PREC_NAMES = frozenset({
-    "decimal", "numeric", "dec", "fixed", "varchar", "char", "character", "nvarchar", "nchar", "varbinary",
-})
-_SQL_WINDOW_STR_INT_FUNCS = frozenset({
-    "lag", "lead", "substr", "substring", "left", "right", "nth_value", "ntile", "split_part", "trunc",
-})
+_SQL_SAFE_FILE_FUNCS = frozenset(
+    {
+        "read_csv",
+        "read_csv_auto",
+        "read_parquet",
+        "read_json",
+        "read_json_auto",
+        "read_ndjson",
+        "read_ndjson_auto",
+        "read_xlsx",
+    }
+)
+_SQL_FILE_PATH_RE = re.compile(
+    r"\.(?:csv|tsv|parquet|pq|json|jsonl|ndjson|xlsx|xls|db|sqlite|duckdb)$", re.IGNORECASE
+)
+_SQL_FORBIDDEN_KEYWORDS = frozenset(
+    {
+        "values",
+        "insert",
+        "update",
+        "delete",
+        "create",
+        "drop",
+        "alter",
+        "attach",
+        "detach",
+        "copy",
+        "pragma",
+        "load",
+        "install",
+        "call",
+        "set",
+        "export",
+        "import",
+        "prepare",
+        "execute",
+        "pivot",
+        "unpivot",
+        "generate_series",
+        "range",
+        "unnest",
+        "json_each",
+        "json_tree",
+    }
+)
+_SQL_CLAUSE_STOPS = frozenset(
+    {
+        "where",
+        "group",
+        "having",
+        "order",
+        "limit",
+        "offset",
+        "window",
+        "qualify",
+        "fetch",
+        "union",
+        "intersect",
+        "except",
+    }
+)
+_SQL_JOIN_MODIFIERS = frozenset(
+    {
+        "inner",
+        "left",
+        "right",
+        "full",
+        "outer",
+        "cross",
+        "natural",
+        "anti",
+        "semi",
+        "positional",
+        "lateral",
+        "as",
+    }
+)
+_SQL_SCALE_NUMS = frozenset(
+    {
+        "1",
+        "1.0",
+        "100",
+        "100.0",
+        "1000",
+        "1000.0",
+        "10000",
+        "10000.0",
+        "1000000",
+        "1000000.0",
+        "1000000000",
+        "1000000000.0",
+        "1e3",
+        "1e6",
+        "1e9",
+        "1e-2",
+        "1e-3",
+        "1e-6",
+        "0.01",
+        "0.001",
+    }
+)
+_SQL_TYPE_PREC_NAMES = frozenset(
+    {
+        "decimal",
+        "numeric",
+        "dec",
+        "fixed",
+        "varchar",
+        "char",
+        "character",
+        "nvarchar",
+        "nchar",
+        "varbinary",
+    }
+)
+_SQL_WINDOW_STR_INT_FUNCS = frozenset(
+    {
+        "lag",
+        "lead",
+        "substr",
+        "substring",
+        "left",
+        "right",
+        "nth_value",
+        "ntile",
+        "split_part",
+        "trunc",
+    }
+)
 
 
 def _extract_const_sql_str(node: ast.AST, flow: _SandboxFlow | None = None) -> str | None:
@@ -5127,7 +6768,6 @@ def _tokenize_sql(raw_sql: str) -> list[tuple[str, str]] | None:
             i = end_c + 2
             continue
         if ch == "'":
-            # H-1 (v21): Reject escaped/prefixed string literals (`e'\''`, `x'...'`, `b'...'`, `u&'...'`).
             if i > 0 and (raw_sql[i - 1].isalpha() or raw_sql[i - 1] in "_&"):
                 return None
             j = i + 1
@@ -5170,10 +6810,16 @@ def _tokenize_sql(raw_sql: str) -> list[tuple[str, str]] | None:
             toks.append(("QIDENT", "".join(buf)))
             i = j
             continue
-        if ch == "$" and i + 1 < n and (
-            raw_sql[i + 1] == "$" or (raw_sql[i + 1].isalpha() and re.match(r"^\$[A-Za-z_][A-Za-z0-9_]*\$", raw_sql[i : i + 36]))
+        if (
+            ch == "$"
+            and i + 1 < n
+            and (
+                raw_sql[i + 1] == "$"
+                or (
+                    raw_sql[i + 1].isalpha() and re.match(r"^\$[A-Za-z_][A-Za-z0-9_]*\$", raw_sql[i : i + 36])
+                )
+            )
         ):
-            # Low 2 (v18): Reject dollar-quoted SQL strings (`$$344.2$$`, `$tag$...$tag$`).
             return None
         if ch.isdigit() or (ch == "." and i + 1 < n and raw_sql[i + 1].isdigit()):
             m = re.match(r"(?:\d[\d_]*(?:\.[\d_]*)?|\.\d[\d_]*)(?:[eE][+-]?[\d_]+)?", raw_sql[i:])
@@ -5181,8 +6827,6 @@ def _tokenize_sql(raw_sql: str) -> list[tuple[str, str]] | None:
                 return None
             num_tok = m.group(0)
             end_i = i + len(num_tok)
-            # H-4 (v18): Reject numeric literals immediately followed by identifier chars (`1_270` -> normalized,
-            # `1foo` -> rejected) so underscore-separated numbers can NEVER split into `NUM 1` + `IDENT _270`!
             if end_i < n and (raw_sql[end_i].isalpha() or raw_sql[end_i] == "_"):
                 return None
             toks.append(("NUM", num_tok.replace("_", "")))
@@ -5268,7 +6912,9 @@ def _validate_sql_from_tokens(
                     on_d -= 1
                     if on_d < 0:
                         return False
-                elif on_d == 0 and ((ok == "PUNCT" and ov == ",") or (ok == "IDENT" and ov.lower() == "join")):
+                elif on_d == 0 and (
+                    (ok == "PUNCT" and ov == ",") or (ok == "IDENT" and ov.lower() == "join")
+                ):
                     break
                 i += 1
             continue
@@ -5367,8 +7013,6 @@ def _validate_sql_from_tokens(
         while ti + 1 < len(item) and item[ti] == ("PUNCT", ".") and item[ti + 1][0] in ("IDENT", "QIDENT"):
             tbl_parts.append(item[ti + 1][1])
             ti += 2
-        # H-1 (v20): Strictly allow ONLY optional `[AS] alias` after a table name in `FROM`/`JOIN` — rejects
-        # DuckDB prefix alias `from t: d2`, `from "t": d2`, `join u: d2 on true`, and any stray punctuation/calls!
         tail = item[ti:]
         if tail and tail[0][0] == "IDENT" and tail[0][1].lower() == "as":
             tail = tail[1:]
@@ -5382,9 +7026,8 @@ def _validate_sql_from_tokens(
                 return False
         elif is_duckdb and flow is not None:
             last_part = tbl_parts[-1]
-            if (
-                (tbl_name in flow.assigned and flow.taint.get(tbl_name) not in _USABLE_TAINT)
-                or (last_part in flow.assigned and flow.taint.get(last_part) not in _USABLE_TAINT)
+            if (tbl_name in flow.assigned and flow.taint.get(tbl_name) not in _USABLE_TAINT) or (
+                last_part in flow.assigned and flow.taint.get(last_part) not in _USABLE_TAINT
             ):
                 return False
     return saw_item
@@ -5394,10 +7037,24 @@ _SQL_NUMERIC_QIDENT_RE = re.compile(r"^[+\-]?(?:\d[\d_,]*(?:\.[\d_]*)?|\.\d[\d_]
 _SQL_YEAR_QIDENT_RE = re.compile(r"^(?:19|20)\d{2}$")
 _SQL_QUANTILE_DATA_FUNCS = frozenset({"quantile", "quantile_cont", "quantile_disc"})
 _SQL_PERCENTILE_ORDERED_FUNCS = frozenset({"percentile_cont", "percentile_disc"})
-_SQL_STR_TO_INT_FUNCS = frozenset({
-    "unicode", "ascii", "ord", "codepoint", "length", "len", "strlen",
-    "char_length", "character_length", "octet_length", "bit_length", "instr", "strpos", "position",
-})
+_SQL_STR_TO_INT_FUNCS = frozenset(
+    {
+        "unicode",
+        "ascii",
+        "ord",
+        "codepoint",
+        "length",
+        "len",
+        "strlen",
+        "char_length",
+        "character_length",
+        "octet_length",
+        "bit_length",
+        "instr",
+        "strpos",
+        "position",
+    }
+)
 _SQL_ZERO_ARG_CONST_FUNCS = frozenset({"pi", "e", "random", "rand"})
 
 
@@ -5463,8 +7120,6 @@ def _validate_sql_projection_tokens(
             or (tk == "PUNCT" and tv == "$" and i + 1 < n and proj[i + 1][0] in ("IDENT", "NUM"))
             or (tk == "PUNCT" and tv == "@" and i + 1 < n and proj[i + 1][0] == "IDENT")
         ):
-            # H-1 (v19): Reject DuckDB prefix alias `alias: expr` (`select revenue: 344.2 from t`, `fx: 1.27`),
-            # where a single `:` immediately follows an identifier/quoted-identifier/string!
             if (
                 tk == "PUNCT"
                 and tv == ":"
@@ -5480,8 +7135,10 @@ def _validate_sql_projection_tokens(
                 paren_fns[-1][2] += 1
             continue
         if tk == "PUNCT" and tv == "*":
-            if i == 0 or proj[i - 1] in (("PUNCT", ","), ("PUNCT", "("), ("PUNCT", ".")) or (
-                proj[i - 1][0] == "IDENT" and proj[i - 1][1].lower() == "distinct"
+            if (
+                i == 0
+                or proj[i - 1] in (("PUNCT", ","), ("PUNCT", "("), ("PUNCT", "."))
+                or (proj[i - 1][0] == "IDENT" and proj[i - 1][1].lower() == "distinct")
             ):
                 has_ident = True
             continue
@@ -5494,7 +7151,12 @@ def _validate_sql_projection_tokens(
         if tk == "IDENT":
             if tv_low in _SQL_ZERO_ARG_CONST_FUNCS and i + 1 < n and proj[i + 1] == ("PUNCT", "("):
                 return False, has_placeholder
-            if tv_low in ("true", "false") and i + 2 < n and proj[i + 1] == ("PUNCT", ":") and proj[i + 2] == ("PUNCT", ":"):
+            if (
+                tv_low in ("true", "false")
+                and i + 2 < n
+                and proj[i + 1] == ("PUNCT", ":")
+                and proj[i + 2] == ("PUNCT", ":")
+            ):
                 return False, has_placeholder
             if tv_low == "case":
                 case_states.append("case")
@@ -5511,12 +7173,43 @@ def _validate_sql_projection_tokens(
             if tv_low == "end" and case_states:
                 case_states.pop()
                 continue
-            if tv_low not in ("distinct", "all", "as", "and", "or", "not", "is", "null", "true", "false", "cast", "in", "between", "like", "ilike", "over", "partition", "by", "order", "asc", "desc", "filter", "within", "group", "where", "rows", "range", "preceding", "following", "current", "row", "unbounded"):
+            if tv_low not in (
+                "distinct",
+                "all",
+                "as",
+                "and",
+                "or",
+                "not",
+                "is",
+                "null",
+                "true",
+                "false",
+                "cast",
+                "in",
+                "between",
+                "like",
+                "ilike",
+                "over",
+                "partition",
+                "by",
+                "order",
+                "asc",
+                "desc",
+                "filter",
+                "within",
+                "group",
+                "where",
+                "rows",
+                "range",
+                "preceding",
+                "following",
+                "current",
+                "row",
+                "unbounded",
+            ):
                 has_ident = True
             continue
         if tk == "QIDENT":
-            # H-4 (v18) + Low 4 (v19): Block numeric QIDENTs (`"1.27"`) & forged aliases (`"Revenue $999.9M"`),
-            # while allowing quoted 4-digit year column names like `sum("2024")` (NOT adjacent to `*`/`/`/`+`/`-`)!
             tv_s = tv.strip()
             if _SQL_NUMERIC_QIDENT_RE.fullmatch(tv_s):
                 prev_op = proj[i - 1] if i > 0 else ("", "")
@@ -5542,8 +7235,9 @@ def _validate_sql_projection_tokens(
             paren_fns.pop()
             continue
         if tk == "NUM":
-            encl_fn, encl_open, arg_idx = (paren_fns[-1][0], paren_fns[-1][1], paren_fns[-1][2]) if paren_fns else ("", -1, 0)
-            # H-1 (v19): Only allow integer positional placeholders (`:1`, `$1`), NEVER DuckDB `alias: 344.2`!
+            encl_fn, encl_open, arg_idx = (
+                (paren_fns[-1][0], paren_fns[-1][1], paren_fns[-1][2]) if paren_fns else ("", -1, 0)
+            )
             if (
                 i > 0
                 and proj[i - 1] in (("PUNCT", "$"), ("PUNCT", ":"))
@@ -5554,22 +7248,59 @@ def _validate_sql_projection_tokens(
             if case_states and case_states[-1] == "when":
                 continue
             if any(
-                fn == "filter" and op_i + 1 < n and proj[op_i + 1][0] == "IDENT" and proj[op_i + 1][1].lower() == "where"
+                fn == "filter"
+                and op_i + 1 < n
+                and proj[op_i + 1][0] == "IDENT"
+                and proj[op_i + 1][1].lower() == "where"
                 for fn, op_i, _ in paren_fns
             ):
                 continue
-            if encl_fn == "over" and i + 1 < n and proj[i + 1][0] == "IDENT" and proj[i + 1][1].lower() in ("preceding", "following") and tv.isdigit() and 0 <= int(tv) <= 1_000:
+            if (
+                encl_fn == "over"
+                and i + 1 < n
+                and proj[i + 1][0] == "IDENT"
+                and proj[i + 1][1].lower() in ("preceding", "following")
+                and tv.isdigit()
+                and 0 <= int(tv) <= 1_000
+            ):
                 continue
             if case_states and case_states[-1] in ("then", "else") and tv in ("0", "0.0", "1", "1.0"):
-                prev_is_kw = i > 0 and proj[i - 1][0] == "IDENT" and proj[i - 1][1].lower() in ("then", "else")
-                nxt_is_end = i + 1 < n and proj[i + 1][0] == "IDENT" and proj[i + 1][1].lower() in ("when", "else", "end")
+                prev_is_kw = (
+                    i > 0 and proj[i - 1][0] == "IDENT" and proj[i - 1][1].lower() in ("then", "else")
+                )
+                nxt_is_end = (
+                    i + 1 < n
+                    and proj[i + 1][0] == "IDENT"
+                    and proj[i + 1][1].lower() in ("when", "else", "end")
+                )
                 if prev_is_kw and nxt_is_end:
                     continue
-            if encl_fn == "round" and tv in ("0", "1", "2", "3", "4", "5", "6") and i > 0 and proj[i - 1] == ("PUNCT", ",") and i + 1 < n and proj[i + 1] == ("PUNCT", ")"):
+            if (
+                encl_fn == "round"
+                and tv in ("0", "1", "2", "3", "4", "5", "6")
+                and i > 0
+                and proj[i - 1] == ("PUNCT", ",")
+                and i + 1 < n
+                and proj[i + 1] == ("PUNCT", ")")
+            ):
                 continue
-            if encl_fn in ("coalesce", "ifnull", "nullif") and tv in ("0", "0.0") and i > 0 and proj[i - 1] == ("PUNCT", ",") and i + 1 < n and proj[i + 1] == ("PUNCT", ")"):
+            if (
+                encl_fn in ("coalesce", "ifnull", "nullif")
+                and tv in ("0", "0.0")
+                and i > 0
+                and proj[i - 1] == ("PUNCT", ",")
+                and i + 1 < n
+                and proj[i + 1] == ("PUNCT", ")")
+            ):
                 continue
-            if encl_fn == "count" and tv in ("0", "1") and i > 0 and proj[i - 1] == ("PUNCT", "(") and i + 1 < n and proj[i + 1] == ("PUNCT", ")"):
+            if (
+                encl_fn == "count"
+                and tv in ("0", "1")
+                and i > 0
+                and proj[i - 1] == ("PUNCT", "(")
+                and i + 1 < n
+                and proj[i + 1] == ("PUNCT", ")")
+            ):
                 continue
             if (encl_fn in _SQL_QUANTILE_DATA_FUNCS and arg_idx >= 1) or (
                 encl_fn in _SQL_PERCENTILE_ORDERED_FUNCS and arg_idx == 0
@@ -5586,9 +7317,22 @@ def _validate_sql_projection_tokens(
                     return False, has_placeholder
                 if tv.isdigit() and 0 <= int(tv) <= 1_000:
                     continue
-            if encl_fn in _SQL_TYPE_PREC_NAMES and tv.isdigit() and 0 <= int(tv) <= 1_000 and (
-                (encl_open >= 2 and proj[encl_open - 2][0] == "IDENT" and proj[encl_open - 2][1].lower() == "as")
-                or (encl_open >= 3 and proj[encl_open - 2] == ("PUNCT", ":") and proj[encl_open - 3] == ("PUNCT", ":"))
+            if (
+                encl_fn in _SQL_TYPE_PREC_NAMES
+                and tv.isdigit()
+                and 0 <= int(tv) <= 1_000
+                and (
+                    (
+                        encl_open >= 2
+                        and proj[encl_open - 2][0] == "IDENT"
+                        and proj[encl_open - 2][1].lower() == "as"
+                    )
+                    or (
+                        encl_open >= 3
+                        and proj[encl_open - 2] == ("PUNCT", ":")
+                        and proj[encl_open - 3] == ("PUNCT", ":")
+                    )
+                )
             ):
                 continue
             if tv in ("1", "1.0") and item_has_div[i]:
@@ -5603,7 +7347,11 @@ def _validate_sql_projection_tokens(
                 next2_t = proj[i + 2] if i + 2 < n else ("", "")
                 ok_left_mul = prev_t[0] == "PUNCT" and prev_t[1] in ("*", "/") and prev2_t[0] != "NUM"
                 ok_right_mul = next_t[0] == "PUNCT" and next_t[1] in ("*", "/") and next2_t[0] != "NUM"
-                if (ok_left_mul or ok_right_mul) and prev_t[1] not in ("+", "-") and next_t[1] not in ("+", "-"):
+                if (
+                    (ok_left_mul or ok_right_mul)
+                    and prev_t[1] not in ("+", "-")
+                    and next_t[1] not in ("+", "-")
+                ):
                     continue
             return False, has_placeholder
     if paren_fns or case_states or not has_ident:
@@ -5636,8 +7384,6 @@ def _is_safe_sql_literal(
         return False, "", False
     if toks[0][0] != "IDENT" or toks[0][1].lower() not in ("with", "select"):
         return False, "", False
-    # Track every `FROM` token (excluding inline `EXTRACT/TRIM/SUBSTRING(... FROM ...)`) so NO `FROM`-first query
-    # (`select (from d2)`, `union all from d2`, `except from d2`) can EVER escape `_validate_sql_from_tokens`!
     all_clause_from_indices: set[int] = set()
     scan_parens: list[str] = []
     for idx_t, (tk, tv) in enumerate(toks):
@@ -5652,9 +7398,13 @@ def _is_safe_sql_literal(
             if tv_l in _SQL_FORBIDDEN_KEYWORDS or tv_l == "table":
                 return False, "", False
             if tv_l == "from":
-                if idx_t == 0 or toks[idx_t - 1] == ("PUNCT", "(") or (
-                    toks[idx_t - 1][0] == "IDENT"
-                    and toks[idx_t - 1][1].lower() in ("union", "intersect", "except", "all", "distinct")
+                if (
+                    idx_t == 0
+                    or toks[idx_t - 1] == ("PUNCT", "(")
+                    or (
+                        toks[idx_t - 1][0] == "IDENT"
+                        and toks[idx_t - 1][1].lower() in ("union", "intersect", "except", "all", "distinct")
+                    )
                 ):
                     return False, "", False
                 if not (scan_parens and scan_parens[-1] in _SQL_INLINE_FROM_FUNCS):
@@ -5708,11 +7458,15 @@ def _is_safe_sql_literal(
             if c_hi < s_idx or (
                 is_recursive_with
                 and c_lo < s_idx < c_hi
-                and any(toks[u][0] == "IDENT" and toks[u][1].lower() == "union" for u in range(c_lo + 1, s_idx))
+                and any(
+                    toks[u][0] == "IDENT" and toks[u][1].lower() == "union" for u in range(c_lo + 1, s_idx)
+                )
                 and not (
                     is_duckdb
                     and flow is not None
-                    and any(k.lower() == cname and flow.taint.get(k) not in _USABLE_TAINT for k in flow.assigned)
+                    and any(
+                        k.lower() == cname and flow.taint.get(k) not in _USABLE_TAINT for k in flow.assigned
+                    )
                 )
             ):
                 vis_ctes.add(cname)
@@ -5733,7 +7487,12 @@ def _is_safe_sql_literal(
                 tv_low = tv.lower()
                 if from_idx < 0 and tv_low == "from":
                     from_idx = j
-                elif tv_low == "group" and j > s_idx + 1 and toks[j - 1][0] == "IDENT" and toks[j - 1][1].lower() == "within":
+                elif (
+                    tv_low == "group"
+                    and j > s_idx + 1
+                    and toks[j - 1][0] == "IDENT"
+                    and toks[j - 1][1].lower() == "within"
+                ):
                     pass
                 elif from_idx >= 0 and tv_low in _SQL_CLAUSE_STOPS:
                     from_end = j
@@ -5776,23 +7535,83 @@ def _is_safe_file_path_arg(node: ast.AST, flow: _SandboxFlow) -> bool:
         s = node.value.lstrip()
         if not s or s.startswith(("{", "[", "<")) or "\n" in s:
             return False
-        return bool(re.search(r"\.(?:json|jsonl|ndjson|html|htm|csv|tsv|txt|xml)$", s.rstrip(), re.IGNORECASE))
+        return bool(
+            re.search(r"\.(?:json|jsonl|ndjson|html|htm|csv|tsv|txt|xml)$", s.rstrip(), re.IGNORECASE)
+        )
     return False
-_SANDBOX_SAFE_INPLACE_METHODS = frozenset({
-    "sort_values", "sort_index", "dropna", "drop", "drop_duplicates", "rename", "reset_index", "set_index",
-})
-_SANDBOX_EXPORT_METHODS = frozenset({
-    "to_csv", "to_excel", "to_parquet", "to_json", "to_feather", "to_html", "to_sql", "to_pickle",
-    "to_xml", "to_latex", "to_stata", "to_hdf", "to_orc", "to_clipboard",
-    "write_csv", "write_parquet", "write_json", "write_ndjson", "write_excel", "write_ipc",
-    "savetxt", "save", "savez", "savez_compressed", "dump", "tofile", "tobytes", "savefig",
-})
-_SANDBOX_STR_OR_EXPORT_METHODS = frozenset({"to_csv", "to_json", "to_html", "to_string", "to_markdown", "to_xml", "to_latex"})
+
+
+_SANDBOX_SAFE_INPLACE_METHODS = frozenset(
+    {
+        "sort_values",
+        "sort_index",
+        "dropna",
+        "drop",
+        "drop_duplicates",
+        "rename",
+        "reset_index",
+        "set_index",
+    }
+)
+_SANDBOX_EXPORT_METHODS = frozenset(
+    {
+        "to_csv",
+        "to_excel",
+        "to_parquet",
+        "to_json",
+        "to_feather",
+        "to_html",
+        "to_sql",
+        "to_pickle",
+        "to_xml",
+        "to_latex",
+        "to_stata",
+        "to_hdf",
+        "to_orc",
+        "to_clipboard",
+        "write_csv",
+        "write_parquet",
+        "write_json",
+        "write_ndjson",
+        "write_excel",
+        "write_ipc",
+        "savetxt",
+        "save",
+        "savez",
+        "savez_compressed",
+        "dump",
+        "tofile",
+        "tobytes",
+        "savefig",
+    }
+)
+_SANDBOX_STR_OR_EXPORT_METHODS = frozenset(
+    {"to_csv", "to_json", "to_html", "to_string", "to_markdown", "to_xml", "to_latex"}
+)
 _SANDBOX_WRITE_METHODS = frozenset({"write_text", "write_bytes"})
-_SANDBOX_SAFE_STANDALONE_METHODS = frozenset({
-    "close", "seek", "commit", "rollback", "sort", "reverse", "append", "appendleft", "extend", "extendleft",
-    "insert", "update", "setdefault", "mkdir", "info",
-}) | _SANDBOX_EXPORT_METHODS | _SANDBOX_SAFE_INPLACE_METHODS
+_SANDBOX_SAFE_STANDALONE_METHODS = (
+    frozenset(
+        {
+            "close",
+            "seek",
+            "commit",
+            "rollback",
+            "sort",
+            "reverse",
+            "append",
+            "appendleft",
+            "extend",
+            "extendleft",
+            "insert",
+            "update",
+            "setdefault",
+            "mkdir",
+            "info",
+        }
+    )
+    | _SANDBOX_EXPORT_METHODS
+    | _SANDBOX_SAFE_INPLACE_METHODS
+)
 _SQL_UNIT_ALIAS_RE = re.compile(
     r"\bas\s+[\"`\[]?(?:unit|units|currency|ccy|curr|suffix|symbol|sym|scale|uom)[\"`\]]?\b",
     re.IGNORECASE,
@@ -5839,14 +7658,11 @@ def _extract_export_path_str(node: ast.AST, flow: _SandboxFlow) -> str | None:
             return rp
         return f"{lp.rstrip('/')}/{rp}"
     if isinstance(node, ast.Call):
-        is_path_ctor = (
-            (isinstance(node.func, ast.Name) and node.func.id in flow.trusted_path_cls)
-            or (
-                isinstance(node.func, ast.Attribute)
-                and isinstance(node.func.value, ast.Name)
-                and node.func.value.id in flow.trusted_path_mods
-                and node.func.attr in ("Path", "PosixPath", "PurePath")
-            )
+        is_path_ctor = (isinstance(node.func, ast.Name) and node.func.id in flow.trusted_path_cls) or (
+            isinstance(node.func, ast.Attribute)
+            and isinstance(node.func.value, ast.Name)
+            and node.func.value.id in flow.trusted_path_mods
+            and node.func.attr in ("Path", "PosixPath", "PurePath")
         )
         is_os_join = (
             isinstance(node.func, ast.Attribute)
@@ -5879,7 +7695,11 @@ def _is_safe_export_target(node: ast.AST, flow: _SandboxFlow) -> bool:
 
 
 def _num_literal(node: ast.AST) -> Decimal | None:
-    if isinstance(node, ast.Constant) and not isinstance(node.value, bool) and isinstance(node.value, (int, float)):
+    if (
+        isinstance(node, ast.Constant)
+        and not isinstance(node.value, bool)
+        and isinstance(node.value, (int, float))
+    ):
         try:
             return Decimal(str(node.value))
         except InvalidOperation:
@@ -5907,10 +7727,18 @@ def _is_empty_container(node: ast.AST) -> bool:
     if isinstance(node, (ast.List, ast.Dict, ast.Set)):
         return not (node.elts if isinstance(node, (ast.List, ast.Set)) else node.keys)
     if isinstance(node, ast.Call):
-        fn = node.func.id if isinstance(node.func, ast.Name) else (node.func.attr if isinstance(node.func, ast.Attribute) else "")
-        if isinstance(node.func, ast.Name) and fn in ("list", "dict", "set") and not node.args and not node.keywords:
+        fn = (
+            node.func.id
+            if isinstance(node.func, ast.Name)
+            else (node.func.attr if isinstance(node.func, ast.Attribute) else "")
+        )
+        if (
+            isinstance(node.func, ast.Name)
+            and fn in ("list", "dict", "set")
+            and not node.args
+            and not node.keywords
+        ):
             return True
-        # M-5: Recognize `defaultdict(float)` / `collections.defaultdict(int)` / `Counter()` as empty accumulators!
         if fn == "Counter" and not node.args and not node.keywords:
             return True
         if fn == "defaultdict" and not node.keywords and len(node.args) <= 1:
@@ -5921,15 +7749,21 @@ def _is_empty_container(node: ast.AST) -> bool:
                 return True
             if isinstance(a0, ast.Constant) and a0.value is None:
                 return True
-            if isinstance(a0, ast.Lambda) and not a0.args.args and (
-                _num_literal(a0.body) == 0 or _is_empty_container(a0.body)
+            if (
+                isinstance(a0, ast.Lambda)
+                and not a0.args.args
+                and (_num_literal(a0.body) == 0 or _is_empty_container(a0.body))
             ):
                 return True
     return False
 
 
 def _is_open_write(node: ast.Call, *, path_open: bool = False) -> bool:
-    name = node.func.id if isinstance(node.func, ast.Name) else (node.func.attr if isinstance(node.func, ast.Attribute) else "")
+    name = (
+        node.func.id
+        if isinstance(node.func, ast.Name)
+        else (node.func.attr if isinstance(node.func, ast.Attribute) else "")
+    )
     if name in _SANDBOX_WRITE_METHODS:
         return True
     if name != "open":
@@ -5938,14 +7772,26 @@ def _is_open_write(node: ast.Call, *, path_open: bool = False) -> bool:
         isinstance(node.func, ast.Attribute)
         and isinstance(node.func.value, ast.Call)
         and (
-            (isinstance(node.func.value.func, ast.Name) and node.func.value.func.id in ("Path", "PosixPath", "PurePath"))
-            or (isinstance(node.func.value.func, ast.Attribute) and node.func.value.func.attr in ("Path", "PosixPath", "PurePath"))
+            (
+                isinstance(node.func.value.func, ast.Name)
+                and node.func.value.func.id in ("Path", "PosixPath", "PurePath")
+            )
+            or (
+                isinstance(node.func.value.func, ast.Attribute)
+                and node.func.value.func.attr in ("Path", "PosixPath", "PurePath")
+            )
         )
     )
     if is_path_call:
-        mode_node = node.args[0] if node.args else next((kw.value for kw in node.keywords if kw.arg == "mode"), None)
+        mode_node = (
+            node.args[0] if node.args else next((kw.value for kw in node.keywords if kw.arg == "mode"), None)
+        )
     else:
-        mode_node = node.args[1] if len(node.args) >= 2 else next((kw.value for kw in node.keywords if kw.arg == "mode"), None)
+        mode_node = (
+            node.args[1]
+            if len(node.args) >= 2
+            else next((kw.value for kw in node.keywords if kw.arg == "mode"), None)
+        )
     if mode_node is None:
         return False
     if not (isinstance(mode_node, ast.Constant) and isinstance(mode_node.value, str)):
@@ -5967,9 +7813,20 @@ def _root_name(node: ast.AST) -> str | None:
     return cur.id if isinstance(cur, ast.Name) else None
 
 
-_SAFE_ADJ_UNIT_FIELDS = frozenset({
-    "unit", "units", "currency", "ccy", "curr", "suffix", "symbol", "sym", "scale", "uom",
-})
+_SAFE_ADJ_UNIT_FIELDS = frozenset(
+    {
+        "unit",
+        "units",
+        "currency",
+        "ccy",
+        "curr",
+        "suffix",
+        "symbol",
+        "sym",
+        "scale",
+        "uom",
+    }
+)
 
 
 def _is_unit_field_fval(fv: ast.FormattedValue, flow: _SandboxFlow) -> bool:
@@ -5979,7 +7836,11 @@ def _is_unit_field_fval(fv: ast.FormattedValue, flow: _SandboxFlow) -> bool:
     if fv.format_spec is not None or "*" in flow.mutated_unit_fields:
         return False
     val = fv.value
-    if isinstance(val, ast.Subscript) and isinstance(val.slice, ast.Constant) and isinstance(val.slice.value, str):
+    if (
+        isinstance(val, ast.Subscript)
+        and isinstance(val.slice, ast.Constant)
+        and isinstance(val.slice.value, str)
+    ):
         fld = val.slice.value.strip().casefold()
         recv = val.value
     elif isinstance(val, ast.Attribute):
@@ -6067,7 +7928,9 @@ class _SandboxFlow:
     def _tick(self) -> bool:
         """Enforce global AST work + wall-clock budget across all clones/loops/helpers (M5)."""
         self.budget[0] += 1
-        if self.budget[0] > _SANDBOX_MAX_STEPS or (self.budget[1] is not None and time.monotonic() >= self.budget[1]):
+        if self.budget[0] > _SANDBOX_MAX_STEPS or (
+            self.budget[1] is not None and time.monotonic() >= self.budget[1]
+        ):
             self.rejected = True
             return False
         return True
@@ -6175,8 +8038,6 @@ class _SandboxFlow:
                     for b in branches
                 )
             ):
-                # Conditional empty accumulator (`t = 0; for ...: if cond: t += r['rev']`) stays tainted (M-E),
-                # while any branch writing an untainted value (`non_init_untainted`) collapses to `"none"`.
                 self.taint[name] = "data"
             else:
                 self.taint[name] = "none"
@@ -6184,40 +8045,55 @@ class _SandboxFlow:
                     self.zero_vars.discard(name)
                 if not all(name in b.one_vars for b in branches):
                     self.one_vars.discard(name)
-        # Intersect trusted loader/module/container bindings so any branch rebinding or untainting propagates cleanly!
         self.imported = set.union(*(b.imported for b in branches))
         self.imported_modules = {
-            k: v for k, v in branches[0].imported_modules.items() if all(b.imported_modules.get(k) == v for b in branches[1:])
+            k: v
+            for k, v in branches[0].imported_modules.items()
+            if all(b.imported_modules.get(k) == v for b in branches[1:])
         }
         self.imported_from_mod = {
-            k: v for k, v in branches[0].imported_from_mod.items() if all(b.imported_from_mod.get(k) == v for b in branches[1:])
+            k: v
+            for k, v in branches[0].imported_from_mod.items()
+            if all(b.imported_from_mod.get(k) == v for b in branches[1:])
         }
         self.trusted_mod_aliases = {
-            k: v for k, v in branches[0].trusted_mod_aliases.items() if all(b.trusted_mod_aliases.get(k) == v for b in branches[1:])
+            k: v
+            for k, v in branches[0].trusted_mod_aliases.items()
+            if all(b.trusted_mod_aliases.get(k) == v for b in branches[1:])
         }
         self.trusted_loader_fns = set.intersection(*(b.trusted_loader_fns for b in branches))
         self.trusted_path_cls = set.intersection(*(b.trusted_path_cls for b in branches))
         self.trusted_path_mods = set.intersection(*(b.trusted_path_mods for b in branches))
         self.path_vars = set.intersection(*(b.path_vars for b in branches))
         self.safe_path_str_vars = {
-            k: v for k, v in branches[0].safe_path_str_vars.items() if all(b.safe_path_str_vars.get(k) == v for b in branches[1:])
+            k: v
+            for k, v in branches[0].safe_path_str_vars.items()
+            if all(b.safe_path_str_vars.get(k) == v for b in branches[1:])
         }
         self.sql_str_vars = {
-            k: v for k, v in branches[0].sql_str_vars.items() if all(b.sql_str_vars.get(k) == v for b in branches[1:])
+            k: v
+            for k, v in branches[0].sql_str_vars.items()
+            if all(b.sql_str_vars.get(k) == v for b in branches[1:])
         }
         self.safe_sqlite_conns = set.intersection(*(b.safe_sqlite_conns for b in branches))
         self.inmem_duckdb_conns = set.union(*(b.inmem_duckdb_conns for b in branches))
         self.small_int_vars = {
-            k: v for k, v in branches[0].small_int_vars.items() if all(b.small_int_vars.get(k) == v for b in branches[1:])
+            k: v
+            for k, v in branches[0].small_int_vars.items()
+            if all(b.small_int_vars.get(k) == v for b in branches[1:])
         }
         self.excel_writer_vars = set.intersection(*(b.excel_writer_vars for b in branches))
         self.plot_objs = set.intersection(*(b.plot_objs for b in branches))
         self.empty_containers = set.intersection(*(b.empty_containers for b in branches))
         self.helper_fns = {
-            k: v for k, v in branches[0].helper_fns.items() if all(b.helper_fns.get(k) is v for b in branches[1:])
+            k: v
+            for k, v in branches[0].helper_fns.items()
+            if all(b.helper_fns.get(k) is v for b in branches[1:])
         }
         self.lambda_fns = {
-            k: v for k, v in branches[0].lambda_fns.items() if all(b.lambda_fns.get(k) is v for b in branches[1:])
+            k: v
+            for k, v in branches[0].lambda_fns.items()
+            if all(b.lambda_fns.get(k) is v for b in branches[1:])
         }
         for b in branches:
             for k, owners in b.container_owners.items():
@@ -6264,7 +8140,11 @@ class _SandboxFlow:
     def _record_dict_unit_keys(self, node: ast.AST) -> None:
         if isinstance(node, ast.Dict):
             for k in node.keys:
-                if isinstance(k, ast.Constant) and isinstance(k.value, str) and k.value.strip().casefold() in _SAFE_ADJ_UNIT_FIELDS:
+                if (
+                    isinstance(k, ast.Constant)
+                    and isinstance(k.value, str)
+                    and k.value.strip().casefold() in _SAFE_ADJ_UNIT_FIELDS
+                ):
                     self.mutated_unit_fields.add(k.value.strip().casefold())
         elif isinstance(node, ast.DictComp):
             self.mutated_unit_fields.add("*")
@@ -6307,7 +8187,11 @@ class _SandboxFlow:
         if isinstance(node, ast.Name):
             return node.id in self.stringio_vars
         if isinstance(node, ast.Call):
-            fn = node.func.id if isinstance(node.func, ast.Name) else (node.func.attr if isinstance(node.func, ast.Attribute) else "")
+            fn = (
+                node.func.id
+                if isinstance(node.func, ast.Name)
+                else (node.func.attr if isinstance(node.func, ast.Attribute) else "")
+            )
             return fn in _SANDBOX_STRINGIO or (isinstance(node.func, ast.Name) and fn in self.stringio_cls)
         return False
 
@@ -6318,7 +8202,12 @@ class _SandboxFlow:
         for sub_n in ast.walk(node):
             if isinstance(sub_n, ast.Name) and isinstance(sub_n.ctx, ast.Load):
                 nm = sub_n.id
-                if nm not in self.imported and nm not in _PY_BUILTINS and nm not in self.helper_fns and nm not in self.lambda_fns:
+                if (
+                    nm not in self.imported
+                    and nm not in _PY_BUILTINS
+                    and nm not in self.helper_fns
+                    and nm not in self.lambda_fns
+                ):
                     found.add(nm)
         expanded = set(found)
         for r in found:
@@ -6333,9 +8222,20 @@ class _SandboxFlow:
             return node.id in self.index_vars
         if isinstance(node, ast.BinOp) and isinstance(node.op, (ast.Add, ast.Sub)):
             ln, rn = _num_literal(node.left), _num_literal(node.right)
-            if self._is_index_expr(node.left) and rn is not None and rn == int(rn) and -1000 <= int(rn) <= 1000:
+            if (
+                self._is_index_expr(node.left)
+                and rn is not None
+                and rn == int(rn)
+                and -1000 <= int(rn) <= 1000
+            ):
                 return True
-            if isinstance(node.op, ast.Add) and self._is_index_expr(node.right) and ln is not None and ln == int(ln) and -1000 <= int(ln) <= 1000:
+            if (
+                isinstance(node.op, ast.Add)
+                and self._is_index_expr(node.right)
+                and ln is not None
+                and ln == int(ln)
+                and -1000 <= int(ln) <= 1000
+            ):
                 return True
         return False
 
@@ -6348,14 +8248,31 @@ class _SandboxFlow:
         if isinstance(node, ast.Name) and node.id in self.str_vars:
             return True
         if isinstance(node, ast.BinOp):
-            if isinstance(node.op, ast.Mod) and isinstance(node.left, ast.Constant) and isinstance(node.left.value, str):
+            if (
+                isinstance(node.op, ast.Mod)
+                and isinstance(node.left, ast.Constant)
+                and isinstance(node.left.value, str)
+            ):
                 return True
-            if isinstance(node.op, ast.Add) and (self._is_str_expr(node.left) or self._is_str_expr(node.right)):
+            if isinstance(node.op, ast.Add) and (
+                self._is_str_expr(node.left) or self._is_str_expr(node.right)
+            ):
                 return True
         if isinstance(node, ast.Call):
             if isinstance(node.func, ast.Name) and node.func.id in ("str", "repr", "format", "chr", "ascii"):
                 return True
-            if isinstance(node.func, ast.Attribute) and node.func.attr in ("format", "join", "to_string", "to_markdown", "strip", "lstrip", "rstrip", "lower", "upper", "title"):
+            if isinstance(node.func, ast.Attribute) and node.func.attr in (
+                "format",
+                "join",
+                "to_string",
+                "to_markdown",
+                "strip",
+                "lstrip",
+                "rstrip",
+                "lower",
+                "upper",
+                "title",
+            ):
                 return True
         return False
 
@@ -6365,12 +8282,9 @@ class _SandboxFlow:
         self.taint[name] = t
         is_empty_init = False
         if rhs is not None:
-            # Reject aliasing `print`, `display`, or `open` to another variable (`p = print`, `o = open`).
             if isinstance(rhs, ast.Name) and rhs.id in ("print", "display", "open"):
                 self.rejected = True
                 return
-            # L-1: Track aliases to pandas display options (`o = pd.options.display`, `opts = pd.options`) and
-            # `set_option` / `option_context` (`so = pd.set_option`) so aliased formatters are validated too!
             if isinstance(rhs, ast.Attribute):
                 r_root = _root_name(rhs.value)
                 if rhs.attr in ("display", "options") and (
@@ -6387,7 +8301,14 @@ class _SandboxFlow:
             if isinstance(rhs, (ast.Dict, ast.DictComp, ast.List, ast.Tuple, ast.Set)) or (
                 isinstance(rhs, ast.Call)
                 and (
-                    (isinstance(rhs.func, ast.Name) and (rhs.func.id in ("dict", "list", "tuple", "set") or rhs.func.id in self.helper_fns or rhs.func.id in self.lambda_fns))
+                    (
+                        isinstance(rhs.func, ast.Name)
+                        and (
+                            rhs.func.id in ("dict", "list", "tuple", "set")
+                            or rhs.func.id in self.helper_fns
+                            or rhs.func.id in self.lambda_fns
+                        )
+                    )
                     or (isinstance(rhs.func, ast.Attribute) and rhs.func.attr in ("Series", "DataFrame"))
                 )
             ):
@@ -6397,7 +8318,11 @@ class _SandboxFlow:
             if isinstance(rhs, ast.Subscript) and (_root_name(rhs) in self.constructed_containers):
                 self.constructed_containers.add(name)
             p_str = _extract_export_path_str(rhs, self)
-            if p_str is not None and not any(seg in _FORBIDDEN_EXPORT_SEGMENTS for seg in p_str.replace("\\", "/").lower().split("/") if seg and seg != "."):
+            if p_str is not None and not any(
+                seg in _FORBIDDEN_EXPORT_SEGMENTS
+                for seg in p_str.replace("\\", "/").lower().split("/")
+                if seg and seg != "."
+            ):
                 self.safe_path_str_vars[name] = p_str
             sql_s = _extract_const_sql_str(rhs, self)
             if sql_s is not None:
@@ -6406,7 +8331,12 @@ class _SandboxFlow:
                 self.safe_sqlite_conns.add(name)
             if self._is_inmem_duckdb_expr(rhs):
                 self.inmem_duckdb_conns.add(name)
-            if isinstance(rhs, ast.Constant) and not isinstance(rhs.value, bool) and isinstance(rhs.value, int) and 0 <= rhs.value <= 1_000:
+            if (
+                isinstance(rhs, ast.Constant)
+                and not isinstance(rhs.value, bool)
+                and isinstance(rhs.value, int)
+                and 0 <= rhs.value <= 1_000
+            ):
                 self.small_int_vars[name] = rhs.value
             if self._is_plot_expr(rhs):
                 self.plot_objs.add(name)
@@ -6438,7 +8368,6 @@ class _SandboxFlow:
                 if rhs.id in self.lambda_fns:
                     self.lambda_fns[name] = self.lambda_fns[rhs.id]
             else:
-                # M-1: Universally track aliases across nested containers, comprehensions, dict(...), np.asarray, helpers!
                 expanded = self._collect_all_roots(rhs)
                 if expanded:
                     self.container_owners[name] = expanded
@@ -6473,7 +8402,6 @@ class _SandboxFlow:
             s = node.value
             if len(s) > 64:
                 return False
-            # Plain str `float_format` in pandas uses `%`-formatting ONLY — never strip `{...}` braces!
             real_specs = [m for m in _FMT_SPEC_MOD_RE.finditer(s) if m.group(0) != "%%"]
             if not real_specs:
                 return False
@@ -6539,12 +8467,10 @@ class _SandboxFlow:
             self._set_var(target.id, t, rhs)
         elif isinstance(target, (ast.Tuple, ast.List)):
             if isinstance(rhs, (ast.Tuple, ast.List)) and len(rhs.elts) == len(target.elts):
-                # Evaluate ALL RHS elements before mutating ANY LHS target (fixes swaps like `a, b = b, a`!).
                 evaluated = [(elt_r, self.eval_expr(elt_r)) for elt_r in rhs.elts]
                 for elt_t, (elt_r, elt_val_t) in zip(target.elts, evaluated, strict=True):
                     self._assign_target(elt_t, elt_val_t, elt_r)
             else:
-                # M-1: Unpacking `a, b = t` inherits `t`'s container_owners!
                 rhs_roots = self._collect_all_roots(rhs) if rhs is not None else set()
                 is_plot_unpack = rhs is not None and self._is_plot_expr(rhs)
                 for elt in target.elts:
@@ -6561,9 +8487,6 @@ class _SandboxFlow:
             self._assign_target(target.value, t, rhs)
         elif isinstance(target, (ast.Subscript, ast.Attribute)):
             vname = _root_name(target)
-            # M-4 (fail-closed): Reject ANY attribute store whose root is NOT tainted data (blocks
-            # `d=[pd.options.display]; d[0].float_format=...`, `S=pd.Series; S.sum=...`, `type(df['rev']).sum=...`),
-            # permitting ONLY direct `<imported>.options.display.<safe_attr> = <safe_val>` or `<tainted_var>.<attr>`.
             if isinstance(target, ast.Attribute):
                 is_direct_pd_display = (
                     isinstance(target.value, ast.Attribute)
@@ -6578,39 +8501,51 @@ class _SandboxFlow:
                         target.attr in _SAFE_PANDAS_DISPLAY_ATTRS
                         and rhs is not None
                         and (
-                            (isinstance(rhs, ast.Constant) and (rhs.value is None or isinstance(rhs.value, (int, bool))))
+                            (
+                                isinstance(rhs, ast.Constant)
+                                and (rhs.value is None or isinstance(rhs.value, (int, bool)))
+                            )
                             or _num_literal(rhs) is not None
                         )
-                    ) or (target.attr == "float_format" and rhs is not None and self._is_safe_float_format_expr(rhs))
+                    ) or (
+                        target.attr == "float_format"
+                        and rhs is not None
+                        and self._is_safe_float_format_expr(rhs)
+                    )
                     if not is_safe_display_opt:
                         self.rejected = True
                     return
-                if not (isinstance(target.value, ast.Name) and self.taint.get(target.value.id) in _USABLE_TAINT):
+                if not (
+                    isinstance(target.value, ast.Name) and self.taint.get(target.value.id) in _USABLE_TAINT
+                ):
                     self.rejected = True
                     return
-            elif vname is not None and (vname in self.imported or vname in _PY_BUILTINS or vname in self.display_opt_vars):
+            elif vname is not None and (
+                vname in self.imported or vname in _PY_BUILTINS or vname in self.display_opt_vars
+            ):
                 self.rejected = True
                 return
             if vname is not None:
                 if isinstance(target, ast.Subscript):
-                    # L-2: Track ONLY unit-field or dynamic-key writes in `mutated_unit_fields` (never poisoning
-                    # unrelated `df['x'] = ...` scripts while blocking `df['unit'] = ...` and `df[dyn] = ...`!).
                     sl = target.slice
                     if isinstance(sl, ast.Constant) and isinstance(sl.value, str):
                         fld = sl.value.strip().casefold()
                         if fld in _SAFE_ADJ_UNIT_FIELDS:
                             self.mutated_unit_fields.add(fld)
-                    elif not isinstance(sl, (ast.Slice, ast.Compare)) and not (
-                        isinstance(sl, ast.Constant) and isinstance(sl.value, int)
-                    ) and not self._is_index_expr(sl):
+                    elif (
+                        not isinstance(sl, (ast.Slice, ast.Compare))
+                        and not (isinstance(sl, ast.Constant) and isinstance(sl.value, int))
+                        and not self._is_index_expr(sl)
+                    ):
                         self.mutated_unit_fields.add("*")
                     if not self._is_safe_subscript_key(target.slice):
                         self._untaint_with_aliases(vname)
                         return
-                if t in _USABLE_TAINT and (vname in self.empty_containers or self.taint.get(vname) in _USABLE_TAINT):
+                if t in _USABLE_TAINT and (
+                    vname in self.empty_containers or self.taint.get(vname) in _USABLE_TAINT
+                ):
                     self.taint[vname] = "data"
                     self.empty_containers.discard(vname)
-                    # M-1: `h['a'] = df` makes `h` alias `df` so subsequent `h['a']['rev'] = 3442/10` untaints `df`!
                     if rhs is not None:
                         self.container_owners.setdefault(vname, set()).update(self._collect_all_roots(rhs))
                 else:
@@ -6626,7 +8561,6 @@ class _SandboxFlow:
                 return self.taint.get(node.id, "none")
             if node.id in self.imported or node.id in _PY_BUILTINS or node.id in self.helper_fns:
                 return "none"
-            # Free session variable loaded in an earlier notebook cell (is_primary already requires s.inputs).
             return "data"
         if isinstance(node, ast.UnaryOp):
             if isinstance(node.op, (ast.UAdd, ast.USub, ast.Invert)):
@@ -6637,13 +8571,9 @@ class _SandboxFlow:
                     return t
             return "none"
         if isinstance(node, ast.Attribute):
-            # M-4: Reading dangerous option/output functions as bare values (`[pd.set_option]`, `map(pd.set_option, ...)`)
-            # is always rejected (direct calls `pd.set_option(...)` are handled by `_eval_call` before visiting `node.func`!).
             if node.attr in _SANDBOX_FORBIDDEN_ATTRS:
                 self.rejected = True
                 return "none"
-            # M-1: Reading a mutator method/function as a value (`f = rows.append`, `si = operator.setitem`,
-            # `la = list.append`) without calling it directly either untaints its receiver or rejects outright!
             if node.attr in _SANDBOX_STRICT_MUTATOR_ATTRS:
                 r = _root_name(node.value)
                 if r in self.imported or r in _PY_BUILTINS:
@@ -6654,23 +8584,18 @@ class _SandboxFlow:
                 return "none"
             return "data" if self.eval_expr(node.value) in _USABLE_TAINT else "none"
         if isinstance(node, ast.Subscript):
-            # Evaluate slice for walrus side effects, but taint flows ONLY from the indexed collection ([999][len(df)%1]).
             self.eval_expr(node.slice)
             return "data" if self.eval_expr(node.value) in _USABLE_TAINT else "none"
         if isinstance(node, ast.IfExp):
-            # Evaluate condition for walrus side effects; both branches must be tainted (closes 999 if len(df) else 0).
             self.eval_expr(node.test)
             bt, ot = self.eval_expr(node.body), self.eval_expr(node.orelse)
             return "data" if (bt in _USABLE_TAINT and ot in _USABLE_TAINT) else "none"
         if isinstance(node, ast.BoolOp):
-            # Every operand must be tainted (closes len(df) and 999).
             vals = [self.eval_expr(v) for v in node.values]
             return "data" if vals and all(v in _USABLE_TAINT for v in vals) else "none"
         if isinstance(node, ast.Compare):
-            # Evaluate operands so walrus assignments inside comparisons (`(x := 3442/10) > 0`) are always tracked!
             lt_c = self.eval_expr(node.left)
             comp_ts = [self.eval_expr(comp) for comp in node.comparators]
-            # H-1(e) + M-2b: Propagate Polars column-filter expressions (`pl.col('year') == 2024`) as `"expr"` (NOT `"data"`!).
             if lt_c == "expr" or any(ct == "expr" for ct in comp_ts):
                 all_ok_c = True
                 for nd, nt in ((node.left, lt_c), *zip(node.comparators, comp_ts, strict=True)):
@@ -6712,29 +8637,35 @@ class _SandboxFlow:
             fvals = [v for v in node.values if isinstance(v, ast.FormattedValue)]
             if not fvals:
                 return "none"
-            # M-2 / M5: Reject digit stitching in f-strings:
-            # 1) literal digits adjacent to placeholders (`f'${n}44.2M'`),
-            # 2) adjacent placeholders or separated only by `.`/`,` (`f'${n*3}{n*4}.{n*2}M'`),
-            # 3) non-standard format_spec fill chars (`f'{n*3:4<3}'`).
             for idx_v, v in enumerate(node.values):
                 if isinstance(v, ast.Constant) and isinstance(v.value, str):
                     adj_l = idx_v > 0 and isinstance(node.values[idx_v - 1], ast.FormattedValue)
-                    adj_r = idx_v + 1 < len(node.values) and isinstance(node.values[idx_v + 1], ast.FormattedValue)
+                    adj_r = idx_v + 1 < len(node.values) and isinstance(
+                        node.values[idx_v + 1], ast.FormattedValue
+                    )
                     if adj_l and adj_r and v.value in ("", ".", ","):
                         return "none"
                     if _fmt_str_has_bad_digits(v.value, adj_left=adj_l, adj_right=adj_r):
                         return "none"
-                elif isinstance(v, ast.FormattedValue) and idx_v > 0 and isinstance(node.values[idx_v - 1], ast.FormattedValue):
+                elif (
+                    isinstance(v, ast.FormattedValue)
+                    and idx_v > 0
+                    and isinstance(node.values[idx_v - 1], ast.FormattedValue)
+                ):
                     prev_fv = node.values[idx_v - 1]
-                    # M-2 + M-3 + L-2: Allow adjacent `{r['rev']}{r['unit']}` OR tabular space-aligned columns
-                    # `f"{name:<20}{rev:>12,.1f}"` (space fill, width >= 4) while blocking `f"${n*3}{n*4}.{n*2}M"`!
+
                     def _is_tabular_col_pad(fv_node: ast.FormattedValue, want_align: str) -> bool:
                         if fv_node.format_spec is None or not (
                             isinstance(fv_node.format_spec, ast.JoinedStr)
-                            and all(isinstance(x, ast.Constant) and isinstance(x.value, str) for x in fv_node.format_spec.values)
+                            and all(
+                                isinstance(x, ast.Constant) and isinstance(x.value, str)
+                                for x in fv_node.format_spec.values
+                            )
                         ):
                             return False
-                        sp_s = "".join(str(x.value) for x in fv_node.format_spec.values if isinstance(x, ast.Constant))
+                        sp_s = "".join(
+                            str(x.value) for x in fv_node.format_spec.values if isinstance(x, ast.Constant)
+                        )
                         m_al = re.match(r"^[ \t]?([<>^])([1-9]\d?)", sp_s)
                         return bool(m_al and m_al.group(1) in (want_align, "^") and int(m_al.group(2)) >= 4)
 
@@ -6746,10 +8677,15 @@ class _SandboxFlow:
                 if fv.format_spec is not None:
                     if not (
                         isinstance(fv.format_spec, ast.JoinedStr)
-                        and all(isinstance(x, ast.Constant) and isinstance(x.value, str) for x in fv.format_spec.values)
+                        and all(
+                            isinstance(x, ast.Constant) and isinstance(x.value, str)
+                            for x in fv.format_spec.values
+                        )
                     ):
                         return "none"
-                    spec_str = "".join(str(x.value) for x in fv.format_spec.values if isinstance(x, ast.Constant))
+                    spec_str = "".join(
+                        str(x.value) for x in fv.format_spec.values if isinstance(x, ast.Constant)
+                    )
                     if spec_str and not _SAFE_FSTR_SPEC_RE.fullmatch(spec_str):
                         return "none"
                 if self.eval_expr(fv.value) not in _USABLE_TAINT:
@@ -6761,7 +8697,9 @@ class _SandboxFlow:
             return self._eval_call(node)
         return "none"
 
-    def _eval_comp(self, elt: ast.AST, generators: list[ast.comprehension], *, key: ast.AST | None = None) -> _Taint:
+    def _eval_comp(
+        self, elt: ast.AST, generators: list[ast.comprehension], *, key: ast.AST | None = None
+    ) -> _Taint:
         sub = self._clone()
         sub.ever_untainted = set()
         sub.walrus_vars = set()
@@ -6782,7 +8720,6 @@ class _SandboxFlow:
         if key is not None:
             key_ok = sub._is_safe_subscript_key(key)
         elt_t = sub.eval_expr(elt)
-        # Propagate comprehension side effects: in-place mutations (`[d.append(3442/10) ...]`) and walrus bindings!
         if sub.rejected:
             self.rejected = True
         if sub.has_exported_file:
@@ -6796,17 +8733,15 @@ class _SandboxFlow:
             return "none"
         if elt_t in _USABLE_TAINT:
             return "data"
-        # Allow row-counting generator expressions like sum(1 for r in rows if ...).
         if any_iter_tainted and _num_literal(elt) == 1:
             return "data"
         return "none"
 
     def _eval_binop(self, node: ast.BinOp) -> _Taint:
-        if isinstance(node.op, (ast.Sub, ast.Div, ast.FloorDiv)) and self._canon_key(node.left) == self._canon_key(node.right):
+        if isinstance(node.op, (ast.Sub, ast.Div, ast.FloorDiv)) and self._canon_key(
+            node.left
+        ) == self._canon_key(node.right):
             return "none"
-        # M-3: Flatten string `+` chains BEFORE recursing so long chains stay O(N) and allow safe separators
-        # (`r['name'] + ': ' + str(r['rev'])`, `'Total ' + str(t) + ' for ' + str(len(df)) + ' rows'`) while
-        # blocking `str(a) + str(b)` and `str(a) + '.' + str(b)`.
         if isinstance(node.op, ast.Add) and (self._is_str_expr(node.left) or self._is_str_expr(node.right)):
             parts = _flatten_add_chain(node)
             has_tainted_part = False
@@ -6830,8 +8765,11 @@ class _SandboxFlow:
         lt, rt = self.eval_expr(node.left), self.eval_expr(node.right)
         ln, rn = _num_literal(node.left), _num_literal(node.right)
 
-        # "%" string formatting: "Revenue is $%.1fM" % rev (M-2 / L-3: bounded regex, blocks adjacent `%d%d` and `'$%d44.2M'`)
-        if isinstance(node.op, ast.Mod) and isinstance(node.left, ast.Constant) and isinstance(node.left.value, str):
+        if (
+            isinstance(node.op, ast.Mod)
+            and isinstance(node.left, ast.Constant)
+            and isinstance(node.left.value, str)
+        ):
             fmt_s = node.left.value
             if len(fmt_s) > 8_192:
                 return "none"
@@ -6862,7 +8800,6 @@ class _SandboxFlow:
                 return "data"
             if lt in _USABLE_TAINT and rt in _USABLE_TAINT:
                 return "data"
-            # Only literal 1 may be added/subtracted with a tainted value (a / b - 1, 1 - a / b, (1 + r) ** k - 1).
             if isinstance(node.op, ast.Sub):
                 if lt in ("ratio", "factor_pow") and rn == 1:
                     return "rate"
@@ -6876,13 +8813,17 @@ class _SandboxFlow:
             return "none"
 
         if isinstance(node.op, (ast.Mult, ast.Div, ast.FloorDiv, ast.Mod)):
-            if isinstance(node.op, ast.Mult) and (self._is_str_expr(node.left) or self._is_str_expr(node.right)):
+            if isinstance(node.op, ast.Mult) and (
+                self._is_str_expr(node.left) or self._is_str_expr(node.right)
+            ):
                 return "none"
             if ln == 0 or rn == 0:
                 return "none"
             if lt == "expr" or rt == "expr":
                 other_t, other_n = (rt, rn) if lt == "expr" else (lt, ln)
-                if other_t in ("expr", *_USABLE_TAINT) or (other_n is not None and abs(other_n) in _SANDBOX_SCALES):
+                if other_t in ("expr", *_USABLE_TAINT) or (
+                    other_n is not None and abs(other_n) in _SANDBOX_SCALES
+                ):
                     return "expr"
                 return "none"
             if lt != "none" and rt != "none":
@@ -6897,7 +8838,11 @@ class _SandboxFlow:
             return "data" if abs(num) in _SANDBOX_SCALES else "none"
 
         if isinstance(node.op, (ast.BitAnd, ast.BitOr, ast.BitXor)):
-            if (lt == "expr" or rt == "expr") and lt in ("expr", *_USABLE_TAINT) and rt in ("expr", *_USABLE_TAINT):
+            if (
+                (lt == "expr" or rt == "expr")
+                and lt in ("expr", *_USABLE_TAINT)
+                and rt in ("expr", *_USABLE_TAINT)
+            ):
                 return "expr"
             return "none"
 
@@ -6924,8 +8869,16 @@ class _SandboxFlow:
                 if any(isinstance(t, (ast.Subscript, ast.Attribute)) for t in tgts):
                     return True
             if isinstance(sub, ast.Call):
-                fn = sub.func.attr if isinstance(sub.func, ast.Attribute) else (sub.func.id if isinstance(sub.func, ast.Name) else "")
-                if fn in _SANDBOX_STRICT_MUTATOR_ATTRS or fn in _SANDBOX_INPLACE_ARG0_FUNCS or fn in ("pop", "clear", "sort", "reverse", "remove", "discard"):
+                fn = (
+                    sub.func.attr
+                    if isinstance(sub.func, ast.Attribute)
+                    else (sub.func.id if isinstance(sub.func, ast.Name) else "")
+                )
+                if (
+                    fn in _SANDBOX_STRICT_MUTATOR_ATTRS
+                    or fn in _SANDBOX_INPLACE_ARG0_FUNCS
+                    or fn in ("pop", "clear", "sort", "reverse", "remove", "discard")
+                ):
                     return True
         return False
 
@@ -6952,7 +8905,9 @@ class _SandboxFlow:
             sub._set_var(a.arg, "data")
             param_names.add(a.arg)
             if idx_p == 0 and receiver_root is not None and a.arg in pos_params[:1]:
-                sub.container_owners[a.arg] = set(self.container_owners.get(receiver_root, {receiver_root})) | {receiver_root}
+                sub.container_owners[a.arg] = set(
+                    self.container_owners.get(receiver_root, {receiver_root})
+                ) | {receiver_root}
         if lam.args.vararg:
             sub._set_var(lam.args.vararg.arg, "data")
             param_names.add(lam.args.vararg.arg)
@@ -6960,13 +8915,16 @@ class _SandboxFlow:
             sub._set_var(lam.args.kwarg.arg, "data")
             param_names.add(lam.args.kwarg.arg)
         res = sub.eval_expr(lam.body)
-        # M-1 / M-2a / M5: Propagate callback side effects (both globals AND receiver parameter mutations!) back to caller!
         if sub.rejected or (forbid_mutation and sub.ever_untainted):
             self.rejected = True
         if sub.has_exported_file:
             self.has_exported_file = True
         self.mutated_unit_fields |= sub.mutated_unit_fields
-        if receiver_root is not None and pos_params and (pos_params[0] in sub.ever_untainted or sub.taint.get(pos_params[0]) == "none"):
+        if (
+            receiver_root is not None
+            and pos_params
+            and (pos_params[0] in sub.ever_untainted or sub.taint.get(pos_params[0]) == "none")
+        ):
             self._untaint_with_aliases(receiver_root)
         for bad_v in sub.ever_untainted:
             if bad_v not in param_names:
@@ -6982,7 +8940,9 @@ class _SandboxFlow:
     ) -> _Taint:
         """Evaluate any callback (`lambda`, lambda var, or helper `def`) on tainted input and propagate mutations (M-1, M-2a, M5)."""
         if isinstance(cb_node, ast.Lambda):
-            return self._eval_lambda_on_tainted(cb_node, receiver_root=receiver_root, forbid_mutation=forbid_mutation)
+            return self._eval_lambda_on_tainted(
+                cb_node, receiver_root=receiver_root, forbid_mutation=forbid_mutation
+            )
         if isinstance(cb_node, ast.Name) and cb_node.id in self.lambda_fns:
             return self._eval_lambda_on_tainted(
                 self.lambda_fns[cb_node.id], receiver_root=receiver_root, forbid_mutation=forbid_mutation
@@ -7005,7 +8965,9 @@ class _SandboxFlow:
                 sub._set_var(a.arg, "data")
                 param_names.add(a.arg)
                 if idx_p == 0 and receiver_root is not None and a.arg in pos_params[:1]:
-                    sub.container_owners[a.arg] = set(self.container_owners.get(receiver_root, {receiver_root})) | {receiver_root}
+                    sub.container_owners[a.arg] = set(
+                        self.container_owners.get(receiver_root, {receiver_root})
+                    ) | {receiver_root}
             if fn_def.args.vararg:
                 sub._set_var(fn_def.args.vararg.arg, "data")
                 param_names.add(fn_def.args.vararg.arg)
@@ -7014,14 +8976,21 @@ class _SandboxFlow:
                 param_names.add(fn_def.args.kwarg.arg)
             helper_returns: list[tuple[_Taint, bool]] = []
             for st in fn_def.body:
-                sub._exec_stmt(st, is_last=False, in_helper=True, in_branch=True, helper_returns=helper_returns)
+                sub._exec_stmt(
+                    st, is_last=False, in_helper=True, in_branch=True, helper_returns=helper_returns
+                )
             if sub.rejected or (forbid_mutation and (sub.non_init_untainted or sub.ever_untainted)):
                 self.rejected = True
             if sub.has_exported_file:
                 self.has_exported_file = True
             self.mutated_unit_fields |= sub.mutated_unit_fields
-            if receiver_root is not None and pos_params and (
-                pos_params[0] in (sub.non_init_untainted | sub.ever_untainted) or sub.taint.get(pos_params[0]) == "none"
+            if (
+                receiver_root is not None
+                and pos_params
+                and (
+                    pos_params[0] in (sub.non_init_untainted | sub.ever_untainted)
+                    or sub.taint.get(pos_params[0]) == "none"
+                )
             ):
                 self._untaint_with_aliases(receiver_root)
             for bad_v in sub.non_init_untainted | sub.ever_untainted:
@@ -7041,7 +9010,11 @@ class _SandboxFlow:
             return True
         if isinstance(node, ast.Constant):
             if isinstance(node.value, str):
-                return _str_is_forged_label(node.value) if allow_ident_str else _str_has_suspicious_digits(node.value)
+                return (
+                    _str_is_forged_label(node.value)
+                    if allow_ident_str
+                    else _str_has_suspicious_digits(node.value)
+                )
             if isinstance(node.value, bool) or node.value is None:
                 return False
             if isinstance(node.value, (int, float)):
@@ -7081,7 +9054,10 @@ class _SandboxFlow:
                 and self.imported_modules.get(node.func.value.id) == "sqlite3"
             ):
                 return not self._is_memory_connect(node)
-            if isinstance(node.func, ast.Name) and self.imported_from_mod.get(node.func.id) == ("sqlite3", "connect"):
+            if isinstance(node.func, ast.Name) and self.imported_from_mod.get(node.func.id) == (
+                "sqlite3",
+                "connect",
+            ):
                 return not self._is_memory_connect(node)
         return False
 
@@ -7089,7 +9065,10 @@ class _SandboxFlow:
         if not isinstance(node, ast.Call):
             return False
         if isinstance(node.func, ast.Attribute) and node.func.attr == "connect":
-            return isinstance(node.func.value, ast.Name) and self.imported_modules.get(node.func.value.id) == "duckdb"
+            return (
+                isinstance(node.func.value, ast.Name)
+                and self.imported_modules.get(node.func.value.id) == "duckdb"
+            )
         if isinstance(node.func, ast.Name):
             return self.imported_from_mod.get(node.func.id) == ("duckdb", "connect")
         return False
@@ -7124,7 +9103,8 @@ class _SandboxFlow:
             return all(self._is_safe_sql_filter_params(e) for e in node.elts)
         if isinstance(node, ast.Dict):
             return all(
-                (k is None or self._is_safe_sql_filter_params(k)) and (v is not None and self._is_safe_sql_filter_params(v))
+                (k is None or self._is_safe_sql_filter_params(k))
+                and (v is not None and self._is_safe_sql_filter_params(v))
                 for k, v in zip(node.keys, node.values, strict=True)
             )
         return self.eval_expr(node) in _USABLE_TAINT
@@ -7132,12 +9112,15 @@ class _SandboxFlow:
     def _is_memory_connect(self, node: ast.Call) -> bool:
         if not node.args and not node.keywords:
             return True
-        target = node.args[0] if node.args else next((kw.value for kw in node.keywords if kw.arg == "database"), None)
+        target = (
+            node.args[0]
+            if node.args
+            else next((kw.value for kw in node.keywords if kw.arg == "database"), None)
+        )
         if target is None:
             return True
         if self._is_path_expr(target):
             return False
-        # Require a non-empty, non-memory string literal path (blocks `p = ':memory:'; sqlite3.connect(p)`).
         if isinstance(target, ast.Constant) and isinstance(target.value, str):
             low = target.value.strip().lower()
             return low == "" or low == ":memory:" or "mode=memory" in low
@@ -7157,10 +9140,14 @@ class _SandboxFlow:
                 and (re.search(r"\d", node.left.value) or re.search(r"\d", node.right.value))
             ):
                 return True
-            return self._output_literal_has_bad_digits(node.left) or self._output_literal_has_bad_digits(node.right)
+            return self._output_literal_has_bad_digits(node.left) or self._output_literal_has_bad_digits(
+                node.right
+            )
         if isinstance(node, ast.JoinedStr):
             return any(
-                isinstance(v, ast.Constant) and isinstance(v.value, str) and _str_has_suspicious_digits(v.value)
+                isinstance(v, ast.Constant)
+                and isinstance(v.value, str)
+                and _str_has_suspicious_digits(v.value)
                 for v in node.values
             )
         return False
@@ -7169,10 +9156,14 @@ class _SandboxFlow:
         sep_stitch = False
         for kw in node.keywords:
             if kw.arg in ("sep", "end"):
-                if not (isinstance(kw.value, ast.Constant) and isinstance(kw.value.value, str)) or re.search(r"\d", kw.value.value):
+                if not (isinstance(kw.value, ast.Constant) and isinstance(kw.value.value, str)) or re.search(
+                    r"\d", kw.value.value
+                ):
                     self.rejected = True
                     return
-                if kw.arg == "end" and (not any(ch.isspace() for ch in kw.value.value) or "." in kw.value.value):
+                if kw.arg == "end" and (
+                    not any(ch.isspace() for ch in kw.value.value) or "." in kw.value.value
+                ):
                     self.rejected = True
                     return
                 if kw.arg == "sep" and (kw.value.value in ("", ".", ",") or "." in kw.value.value):
@@ -7186,7 +9177,6 @@ class _SandboxFlow:
             if self._output_literal_has_bad_digits(arg):
                 self.rejected = True
                 return
-        # M-2: Block `print(n*3, n*4, '.', n*2, sep='')` digit stitching across multiple arguments!
         if sep_stitch and len(node.args) >= 2:
             self.rejected = True
 
@@ -7202,12 +9192,13 @@ class _SandboxFlow:
             if isinstance(node.func, ast.Name)
             else (node.func.attr if isinstance(node.func, ast.Attribute) else "")
         )
-        is_path_open = isinstance(node.func, ast.Attribute) and fn_name == "open" and self._is_path_expr(node.func.value)
+        is_path_open = (
+            isinstance(node.func, ast.Attribute) and fn_name == "open" and self._is_path_expr(node.func.value)
+        )
         if fn_name in _SANDBOX_FORBIDDEN or _is_open_write(node, path_open=is_path_open):
             self.rejected = True
             return "none"
 
-        # M-2: Allow benign 0-arg `sys.stdout.flush()` / `sys.stderr.flush()` without weakening `_SANDBOX_FORBIDDEN_ATTRS`.
         if (
             fn_name == "flush"
             and not node.args
@@ -7221,10 +9212,13 @@ class _SandboxFlow:
             self._last_call_is_void = True
             return "none"
 
-        # Output calls (`print`/`display`/`write`) are ONLY permitted as direct top-level statements (or inside a
-        # top-level-called printing helper like `main()`, M-5); block `rich.print` etc. (M-2).
         is_print = isinstance(node.func, ast.Name) and node.func.id in ("print", "display")
-        is_attr_print = isinstance(node.func, ast.Attribute) and node.func.attr in ("print", "pprint", "echo", "secho")
+        is_attr_print = isinstance(node.func, ast.Attribute) and node.func.attr in (
+            "print",
+            "pprint",
+            "echo",
+            "secho",
+        )
         is_write = isinstance(node.func, ast.Attribute) and node.func.attr in ("write", "display")
         if is_attr_print:
             self.rejected = True
@@ -7237,19 +9231,23 @@ class _SandboxFlow:
             self._last_call_is_void = True
             return "none"
 
-        # M-5: Safe `warnings.filterwarnings` / `warnings.simplefilter` (digit-free string args only).
         is_warnings_cfg = (
-            (isinstance(node.func, ast.Name) and self.imported_from_mod.get(fn_name) in (("warnings", "filterwarnings"), ("warnings", "simplefilter")))
-            or (
-                isinstance(node.func, ast.Attribute)
-                and isinstance(node.func.value, ast.Name)
-                and self.imported_modules.get(node.func.value.id) == "warnings"
-                and fn_name in _SANDBOX_SAFE_WARNINGS_FUNCS
-            )
+            isinstance(node.func, ast.Name)
+            and self.imported_from_mod.get(fn_name)
+            in (("warnings", "filterwarnings"), ("warnings", "simplefilter"))
+        ) or (
+            isinstance(node.func, ast.Attribute)
+            and isinstance(node.func.value, ast.Name)
+            and self.imported_modules.get(node.func.value.id) == "warnings"
+            and fn_name in _SANDBOX_SAFE_WARNINGS_FUNCS
         )
         if is_warnings_cfg:
             for a in (*node.args, *(kw.value for kw in node.keywords)):
-                if isinstance(a, ast.Constant) and isinstance(a.value, str) and _str_has_suspicious_digits(a.value):
+                if (
+                    isinstance(a, ast.Constant)
+                    and isinstance(a.value, str)
+                    and _str_has_suspicious_digits(a.value)
+                ):
                     self.rejected = True
                     return "none"
                 if not isinstance(a, (ast.Constant, ast.Name, ast.Attribute)):
@@ -7258,35 +9256,46 @@ class _SandboxFlow:
             self._last_call_is_void = True
             return "none"
 
-        # M-5: Safe directory creation (`os.makedirs`, `os.mkdir`, `Path(...).mkdir`).
         is_os_mkdir = (
-            (isinstance(node.func, ast.Name) and self.imported_from_mod.get(fn_name) in (("os", "makedirs"), ("os", "mkdir")))
-            or (
-                isinstance(node.func, ast.Attribute)
-                and isinstance(node.func.value, ast.Name)
-                and self.imported_modules.get(node.func.value.id) == "os"
-                and fn_name in ("makedirs", "mkdir")
-            )
+            isinstance(node.func, ast.Name)
+            and self.imported_from_mod.get(fn_name) in (("os", "makedirs"), ("os", "mkdir"))
+        ) or (
+            isinstance(node.func, ast.Attribute)
+            and isinstance(node.func.value, ast.Name)
+            and self.imported_modules.get(node.func.value.id) == "os"
+            and fn_name in ("makedirs", "mkdir")
         )
-        is_path_mkdir = isinstance(node.func, ast.Attribute) and fn_name == "mkdir" and self._is_path_expr(node.func.value)
+        is_path_mkdir = (
+            isinstance(node.func, ast.Attribute)
+            and fn_name == "mkdir"
+            and self._is_path_expr(node.func.value)
+        )
         if is_os_mkdir or is_path_mkdir:
             if is_os_mkdir:
-                p_arg = node.args[0] if node.args else next((kw.value for kw in node.keywords if kw.arg in ("name", "path")), None)
+                p_arg = (
+                    node.args[0]
+                    if node.args
+                    else next((kw.value for kw in node.keywords if kw.arg in ("name", "path")), None)
+                )
                 if p_arg is None or not _is_safe_export_target(p_arg, self):
                     self.rejected = True
                     return "none"
             for a in (*node.args, *(kw.value for kw in node.keywords)):
-                if isinstance(a, ast.Constant) and isinstance(a.value, str) and _str_has_suspicious_digits(a.value):
+                if (
+                    isinstance(a, ast.Constant)
+                    and isinstance(a.value, str)
+                    and _str_has_suspicious_digits(a.value)
+                ):
                     self.rejected = True
                     return "none"
             self._last_call_is_void = True
             return "none"
 
-        # M-5 + L-3: Safe matplotlib / seaborn plotting calls (`plt.bar`, `axes[0].bar`, `matplotlib.use('Agg')`,
-        # `plt.savefig`, etc.). Only truly void calls set `_last_call_is_void`; value-returning calls like
-        # `plt.ylim(0, 3442/10)` are allowed ONLY on non-final lines (never displayed as final expression!).
         is_plot_call = isinstance(node.func, ast.Attribute) and (
-            (isinstance(node.func.value, ast.Name) and self.imported_modules.get(node.func.value.id, "") in _SANDBOX_PLOT_MODULES)
+            (
+                isinstance(node.func.value, ast.Name)
+                and self.imported_modules.get(node.func.value.id, "") in _SANDBOX_PLOT_MODULES
+            )
             or self._is_plot_expr(node.func.value)
         )
         if is_plot_call:
@@ -7295,11 +9304,19 @@ class _SandboxFlow:
                 return "none"
             for a in (*node.args, *(kw.value for kw in node.keywords)):
                 self.eval_expr(a)
-                if isinstance(a, ast.Constant) and isinstance(a.value, str) and _str_has_suspicious_digits(a.value):
+                if (
+                    isinstance(a, ast.Constant)
+                    and isinstance(a.value, str)
+                    and _str_has_suspicious_digits(a.value)
+                ):
                     self.rejected = True
                     return "none"
             if fn_name == "savefig":
-                t_arg = node.args[0] if node.args else next((kw.value for kw in node.keywords if kw.arg == "fname"), None)
+                t_arg = (
+                    node.args[0]
+                    if node.args
+                    else next((kw.value for kw in node.keywords if kw.arg == "fname"), None)
+                )
                 if t_arg is None or not _is_safe_export_target(t_arg, self):
                     self.rejected = True
                     return "none"
@@ -7310,17 +9327,21 @@ class _SandboxFlow:
                 self._last_call_is_nonfinal_ok = True
             return "none"
 
-        # M-4: Export methods (`to_csv`, `to_excel`, `to_string(buf=...)`, etc.) MUST target a safe file path (NEVER
-        # `/dev/stdout`, `/proc/self/fd/1`, `sys.stdout`, int fd, or unknown var); arg-less `to_csv()`/`to_string()`
-        # returns a string rather than exporting and falls through to normal taint checking!
         export_target = (
             node.args[0]
             if node.args
-            else next((kw.value for kw in node.keywords if kw.arg in ("path_or_buf", "buf", "excel_writer", "path", "fname", "file", "fp")), None)
+            else next(
+                (
+                    kw.value
+                    for kw in node.keywords
+                    if kw.arg in ("path_or_buf", "buf", "excel_writer", "path", "fname", "file", "fp")
+                ),
+                None,
+            )
         )
         if fn_name in _SANDBOX_EXPORT_METHODS or (fn_name == "to_string" and export_target is not None):
             if fn_name in _SANDBOX_STR_OR_EXPORT_METHODS and export_target is None:
-                pass  # String-returning call (e.g. `df.to_csv()`, `df.to_string()`): handle below via read methods!
+                pass
             elif fn_name == "to_sql":
                 for kw in node.keywords:
                     if kw.arg == "buf":
@@ -7337,8 +9358,6 @@ class _SandboxFlow:
                 self._last_call_is_void = True
                 return "none"
 
-        # M-4 + L-1: Allow ONLY exact verified-safe pandas display option keys (`_SAFE_PANDAS_OPTION_KEYS` —
-        # blocks regex option keys like `'display.fl.at'`, aliased `pandas._config.set_option`, and `*args`/`**kwargs`).
         if fn_name in ("set_option", "option_context") or (
             isinstance(node.func, ast.Name) and fn_name in self.option_setter_fns
         ):
@@ -7361,7 +9380,10 @@ class _SandboxFlow:
                         self.rejected = True
                         return "none"
                 elif not (
-                    (isinstance(v_node, ast.Constant) and (v_node.value is None or isinstance(v_node.value, (int, bool))))
+                    (
+                        isinstance(v_node, ast.Constant)
+                        and (v_node.value is None or isinstance(v_node.value, (int, bool)))
+                    )
                     or _num_literal(v_node) is not None
                 ):
                     self.rejected = True
@@ -7369,30 +9391,32 @@ class _SandboxFlow:
             self._last_call_is_void = True
             return "none"
 
-        # In-place module/function/type mutations (`np.put`, `operator.setitem`, `operator.iadd`, `bisect.insort`,
-        # `list.append(rows, ...)`, `dict.update(rows[0], ...)`): untaint ALL target roots in arg 0 (M-1 / M-A).
-        if fn_name in _SANDBOX_INPLACE_ARG0_FUNCS and node.args and (
-            isinstance(node.func, ast.Name)
-            or (
-                isinstance(node.func, ast.Attribute)
-                and isinstance(node.func.value, ast.Name)
-                and (node.func.value.id in self.imported or node.func.value.id in _PY_BUILTINS)
+        if (
+            fn_name in _SANDBOX_INPLACE_ARG0_FUNCS
+            and node.args
+            and (
+                isinstance(node.func, ast.Name)
+                or (
+                    isinstance(node.func, ast.Attribute)
+                    and isinstance(node.func.value, ast.Name)
+                    and (node.func.value.id in self.imported or node.func.value.id in _PY_BUILTINS)
+                )
             )
         ):
             target_roots = self._collect_all_roots(node.args[0])
             val_args = [*node.args[1:], *(kw.value for kw in node.keywords)]
-            if target_roots and (not val_args or any(self.eval_expr(a) not in _USABLE_TAINT for a in val_args)):
+            if target_roots and (
+                not val_args or any(self.eval_expr(a) not in _USABLE_TAINT for a in val_args)
+            ):
                 for tr in target_roots:
                     self._untaint_with_aliases(tr)
             return "none"
 
-        # User-defined helper functions & lambdas take precedence over loader names.
         if isinstance(node.func, ast.Name) and fn_name in self.helper_fns:
             return self._eval_helper_call(self.helper_fns[fn_name], node, allow_top_print=allow_top_print)
         if isinstance(node.func, ast.Name) and fn_name in self.lambda_fns:
             lam = self.lambda_fns[fn_name]
             return self._eval_lambda_call(lam, node)
-        # M-4: Apply callable allowlist to EVERY direct-name call (not only standalone ones!).
         if isinstance(node.func, ast.Name):
             if fn_name in self.imported_from_mod:
                 src_mod, orig_nm = self.imported_from_mod[fn_name]
@@ -7420,7 +9444,6 @@ class _SandboxFlow:
             ):
                 self.rejected = True
                 return "none"
-        # M-4: Apply callable allowlist to EVERY module attribute call (`sys.displayhook`, `timeit.timeit`, etc.!).
         if isinstance(node.func, ast.Attribute):
             if isinstance(node.func.value, ast.Name) and node.func.value.id in self.imported_modules:
                 full_mod = self.imported_modules[node.func.value.id]
@@ -7444,37 +9467,44 @@ class _SandboxFlow:
                     self.rejected = True
                     return "none"
                 return "none"
-            elif isinstance(node.func.value, ast.Attribute) and isinstance(node.func.value.value, ast.Name) and node.func.value.value.id in self.imported_modules:
+            elif (
+                isinstance(node.func.value, ast.Attribute)
+                and isinstance(node.func.value.value, ast.Name)
+                and node.func.value.value.id in self.imported_modules
+            ):
                 full_mod = self.imported_modules[node.func.value.value.id]
                 top_mod = full_mod.split(".")[0]
                 if full_mod not in _SANDBOX_SAFE_CALL_MODULES and top_mod not in _SANDBOX_SAFE_CALL_MODULES:
                     self.rejected = True
                     return "none"
 
-        # File/table data loaders: require a verified import or un-rebound builtin `open`/`load` (never
-        # StringIO/BytesIO, inline JSON/HTML literals/vars, `:memory:` DBs, non-literal/constant SQL, or post-export).
         all_call_args = [*node.args, *(kw.value for kw in node.keywords)]
         has_stringio_arg = any(self._is_stringio_expr(a) for a in all_call_args)
 
         def _loader_arg_blocked() -> bool:
             if self.has_exported_file or has_stringio_arg:
                 return True
-            if fn_name == "connect" and self._is_memory_connect(node) and not self._is_duckdb_connect_call(node):
+            if (
+                fn_name == "connect"
+                and self._is_memory_connect(node)
+                and not self._is_duckdb_connect_call(node)
+            ):
                 return True
-            # M-2 / M-3 / M5: Reject loader callbacks, forged column names, and forged `params=`, while allowing
-            # legitimate row-index integers like `read_excel(header=2)` and identifier column names like `rev_2024`!
             for kw in node.keywords:
                 if kw.arg in ("converters", "true_values", "false_values", "date_parser", "dialect"):
                     self._ast_has_forged_literal(kw.value)
                     return True
                 if kw.arg == "header":
                     hn = _num_literal(kw.value)
-                    if isinstance(kw.value, ast.Constant) and (kw.value.value is None or isinstance(kw.value.value, bool)):
+                    if isinstance(kw.value, ast.Constant) and (
+                        kw.value.value is None or isinstance(kw.value.value, bool)
+                    ):
                         continue
                     if hn is not None and hn == int(hn) and 0 <= int(hn) <= 50:
                         continue
                     if isinstance(kw.value, (ast.List, ast.Tuple)) and all(
-                        (en := _num_literal(e)) is not None and en == int(en) and 0 <= int(en) <= 20 for e in kw.value.elts
+                        (en := _num_literal(e)) is not None and en == int(en) and 0 <= int(en) <= 20
+                        for e in kw.value.elts
                     ):
                         continue
                     return True
@@ -7482,24 +9512,43 @@ class _SandboxFlow:
                     self._record_unit_fields_in_ast(kw.value)
                     if self._ast_has_forged_literal(kw.value, allow_ident_str=True):
                         return True
-                if kw.arg == "params" and fn_name not in ("read_sql", "read_sql_query") and self._ast_has_forged_literal(kw.value):
+                if (
+                    kw.arg == "params"
+                    and fn_name not in ("read_sql", "read_sql_query")
+                    and self._ast_has_forged_literal(kw.value)
+                ):
                     return True
                 if isinstance(kw.value, ast.Lambda) or (
-                    isinstance(kw.value, ast.Name) and (kw.value.id in self.helper_fns or kw.value.id in self.lambda_fns)
+                    isinstance(kw.value, ast.Name)
+                    and (kw.value.id in self.helper_fns or kw.value.id in self.lambda_fns)
                 ):
                     self._inspect_callback(kw.value)
                     return True
             for a in node.args[1:]:
-                if isinstance(a, ast.Lambda) or (isinstance(a, ast.Name) and (a.id in self.helper_fns or a.id in self.lambda_fns)):
+                if isinstance(a, ast.Lambda) or (
+                    isinstance(a, ast.Name) and (a.id in self.helper_fns or a.id in self.lambda_fns)
+                ):
                     self._inspect_callback(a)
                     return True
             if fn_name in ("read_json", "read_html"):
-                src_arg = node.args[0] if node.args else next((kw.value for kw in node.keywords if kw.arg in ("path_or_buf", "io")), None)
+                src_arg = (
+                    node.args[0]
+                    if node.args
+                    else next((kw.value for kw in node.keywords if kw.arg in ("path_or_buf", "io")), None)
+                )
                 if src_arg is None or not _is_safe_file_path_arg(src_arg, self):
                     return True
             if fn_name in ("read_sql", "read_sql_query", "read_sql_table"):
-                q_arg = node.args[0] if node.args else next((kw.value for kw in node.keywords if kw.arg == "sql"), None)
-                con_arg = node.args[1] if len(node.args) >= 2 else next((kw.value for kw in node.keywords if kw.arg == "con"), None)
+                q_arg = (
+                    node.args[0]
+                    if node.args
+                    else next((kw.value for kw in node.keywords if kw.arg == "sql"), None)
+                )
+                con_arg = (
+                    node.args[1]
+                    if len(node.args) >= 2
+                    else next((kw.value for kw in node.keywords if kw.arg == "con"), None)
+                )
                 is_duck_con = con_arg is None or not self._is_safe_sqlite_conn_expr(con_arg)
                 is_inmem_duck = con_arg is not None and self._is_inmem_duckdb_expr(con_arg)
                 has_proj_ph = False
@@ -7513,7 +9562,6 @@ class _SandboxFlow:
                         return True
                     if _SQL_UNIT_ALIAS_RE.search(sql_txt):
                         self.mutated_unit_fields.add("*")
-                # M-4: Require the SQL connection itself to be tainted (untainted/mutated conn fails closed!).
                 if con_arg is None or self.eval_expr(con_arg) not in _USABLE_TAINT:
                     return True
                 params_kw = next((kw.value for kw in node.keywords if kw.arg == "params"), None)
@@ -7529,9 +9577,7 @@ class _SandboxFlow:
 
         if isinstance(node.func, ast.Name):
             if fn_name in self.trusted_loader_fns or (
-                fn_name in ("open", "load")
-                and fn_name not in self.assigned
-                and fn_name not in self.imported
+                fn_name in ("open", "load") and fn_name not in self.assigned and fn_name not in self.imported
             ):
                 return "none" if _loader_arg_blocked() else "data"
         elif isinstance(node.func, ast.Attribute):
@@ -7542,18 +9588,18 @@ class _SandboxFlow:
             if fn_name in ("read_text", "read_bytes", "open") and self._is_path_expr(node.func.value):
                 return "none" if self.has_exported_file else "data"
 
-        # Method call on an object: obj.method(...)
         if isinstance(node.func, ast.Attribute):
             obj_t = self.eval_expr(node.func.value)
             root_var = _root_name(node.func.value)
             if fn_name == "format":
-                vals = [self.eval_expr(a) for a in node.args] + [self.eval_expr(kw.value) for kw in node.keywords]
+                vals = [self.eval_expr(a) for a in node.args] + [
+                    self.eval_expr(kw.value) for kw in node.keywords
+                ]
                 if not (isinstance(node.func.value, ast.Constant) and isinstance(node.func.value.value, str)):
                     return "none"
                 fmt_str = node.func.value.value
                 if len(fmt_str) > 8_192:
                     return "none"
-                # Replace escaped `{{` / `}}` with safe placeholder tokens before inspecting `{...}` fields.
                 masked = fmt_str.replace("{{", "\x00").replace("}}", "\x01")
                 if "{" not in masked:
                     return "none"
@@ -7576,11 +9622,17 @@ class _SandboxFlow:
                             return "none"
                     cur_f = mf.end()
                 tail_f = masked[cur_f:].replace("\x00", "{").replace("\x01", "}")
-                if "{" in tail_f or "}" in tail_f or _fmt_str_has_bad_digits(tail_f, adj_left=True, adj_right=False):
+                if (
+                    "{" in tail_f
+                    or "}" in tail_f
+                    or _fmt_str_has_bad_digits(tail_f, adj_left=True, adj_right=False)
+                ):
                     return "none"
                 return "data" if vals and all(v in _USABLE_TAINT for v in vals) else "none"
             if fn_name == "join" and obj_t not in _USABLE_TAINT:
-                vals = [self.eval_expr(a) for a in node.args] + [self.eval_expr(kw.value) for kw in node.keywords]
+                vals = [self.eval_expr(a) for a in node.args] + [
+                    self.eval_expr(kw.value) for kw in node.keywords
+                ]
                 if not (isinstance(node.func.value, ast.Constant) and isinstance(node.func.value.value, str)):
                     return "none"
                 sep_s = node.func.value.value
@@ -7588,13 +9640,19 @@ class _SandboxFlow:
                     return "none"
                 if sep_s == "," and any(
                     isinstance(sub_n, (ast.JoinedStr, ast.List, ast.Tuple))
-                    and any(self._is_str_expr(e) for e in (sub_n.elts if isinstance(sub_n, (ast.List, ast.Tuple)) else [sub_n]))
+                    and any(
+                        self._is_str_expr(e)
+                        for e in (sub_n.elts if isinstance(sub_n, (ast.List, ast.Tuple)) else [sub_n])
+                    )
                     for a in node.args
                     for sub_n in ast.walk(a)
                 ):
                     return "none"
                 return "data" if vals and all(v in _USABLE_TAINT for v in vals) else "none"
-            if fn_name in ("append", "appendleft", "extend", "extendleft", "insert", "update", "setdefault") and root_var is not None:
+            if (
+                fn_name in ("append", "appendleft", "extend", "extendleft", "insert", "update", "setdefault")
+                and root_var is not None
+            ):
                 if (
                     fn_name == "insert"
                     and len(node.args) >= 2
@@ -7609,13 +9667,20 @@ class _SandboxFlow:
                     for kw_u in node.keywords:
                         if kw_u.arg and kw_u.arg.strip().casefold() in _SAFE_ADJ_UNIT_FIELDS:
                             self.mutated_unit_fields.add(kw_u.arg.strip().casefold())
-                vals = [self.eval_expr(a) for a in node.args] + [self.eval_expr(kw.value) for kw in node.keywords]
-                if vals and all(v in _USABLE_TAINT for v in vals) and (root_var in self.empty_containers or obj_t in _USABLE_TAINT):
+                vals = [self.eval_expr(a) for a in node.args] + [
+                    self.eval_expr(kw.value) for kw in node.keywords
+                ]
+                if (
+                    vals
+                    and all(v in _USABLE_TAINT for v in vals)
+                    and (root_var in self.empty_containers or obj_t in _USABLE_TAINT)
+                ):
                     self.taint[root_var] = "data"
                     self.empty_containers.discard(root_var)
-                    # M-1: Propagate alias ownership on `h.append(rows[0])` so `h[0]['rev'] = ...` untaints `rows`!
                     for a_node in (*node.args, *(kw.value for kw in node.keywords)):
-                        self.container_owners.setdefault(root_var, set()).update(self._collect_all_roots(a_node))
+                        self.container_owners.setdefault(root_var, set()).update(
+                            self._collect_all_roots(a_node)
+                        )
                 else:
                     self._untaint_with_aliases(root_var)
                 if fn_name != "setdefault":
@@ -7627,41 +9692,58 @@ class _SandboxFlow:
                     self._untaint_with_aliases(root_var)
                 return "none"
             if fn_name == "cell" and root_var is not None:
-                val_kw = next((kw.value for kw in node.keywords if kw.arg == "value"), node.args[2] if len(node.args) >= 3 else None)
+                val_kw = next(
+                    (kw.value for kw in node.keywords if kw.arg == "value"),
+                    node.args[2] if len(node.args) >= 3 else None,
+                )
                 if val_kw is not None and self.eval_expr(val_kw) not in _USABLE_TAINT:
                     self._untaint_with_aliases(root_var)
                     return "none"
-            # H-1 + M-2b + M-4: Validate SQL on cursor/connection methods (`execute`/`executemany`/`sql`/`query`)
-            # AND module-level `duckdb.sql`/`query`/`execute`! Any connection NOT provably disk `sqlite3` defaults
-            # to `is_duckdb=True`; in-memory `duckdb.connect()` & module calls require tainted DF or quoted file!
-            is_sql_mod = isinstance(node.func.value, ast.Name) and self.imported_modules.get(node.func.value.id, "") in (
-                "duckdb", "sqlite3"
+            is_sql_mod = isinstance(node.func.value, ast.Name) and self.imported_modules.get(
+                node.func.value.id, ""
+            ) in ("duckdb", "sqlite3")
+            is_mod_duckdb = (
+                isinstance(node.func.value, ast.Name)
+                and self.imported_modules.get(node.func.value.id, "") == "duckdb"
             )
-            is_mod_duckdb = isinstance(node.func.value, ast.Name) and self.imported_modules.get(node.func.value.id, "") == "duckdb"
             is_inmem_duck = self._is_inmem_duckdb_expr(node.func.value)
-            is_duck_con_call = is_mod_duckdb or is_inmem_duck or not self._is_safe_sqlite_conn_expr(node.func.value)
+            is_duck_con_call = (
+                is_mod_duckdb or is_inmem_duck or not self._is_safe_sqlite_conn_expr(node.func.value)
+            )
             if fn_name in ("execute", "executemany") or (
                 fn_name in ("sql", "query")
-                and (is_sql_mod or is_inmem_duck or (obj_t in _USABLE_TAINT and self._is_duckdb_connect_call(node.func.value)) or (
-                    obj_t in _USABLE_TAINT and fn_name == "sql"
-                ))
+                and (
+                    is_sql_mod
+                    or is_inmem_duck
+                    or (obj_t in _USABLE_TAINT and self._is_duckdb_connect_call(node.func.value))
+                    or (obj_t in _USABLE_TAINT and fn_name == "sql")
+                )
             ):
-                q_node = node.args[0] if node.args else next((kw.value for kw in node.keywords if kw.arg in ("sql", "query")), None)
+                q_node = (
+                    node.args[0]
+                    if node.args
+                    else next((kw.value for kw in node.keywords if kw.arg in ("sql", "query")), None)
+                )
                 sql_ok, sql_txt, has_proj_ph = (
                     _is_safe_sql_literal(
-                        q_node, flow=self, is_duckdb=is_duck_con_call, is_mod_duckdb=(is_mod_duckdb or is_inmem_duck)
+                        q_node,
+                        flow=self,
+                        is_duckdb=is_duck_con_call,
+                        is_mod_duckdb=(is_mod_duckdb or is_inmem_duck),
                     )
                     if q_node is not None
                     else (False, "", False)
                 )
                 if not sql_ok:
-                    # Non-SELECT SQL (COPY/UPDATE/INSERT/CREATE) or untainted DuckDB DataFrame query -> reject!
                     self.has_exported_file = True
                     self.rejected = True
                     return "none"
                 if _SQL_UNIT_ALIAS_RE.search(sql_txt):
                     self.mutated_unit_fields.add("*")
-                for extra_a in (*node.args[1:], *(kw.value for kw in node.keywords if kw.arg not in ("sql", "query"))):
+                for extra_a in (
+                    *node.args[1:],
+                    *(kw.value for kw in node.keywords if kw.arg not in ("sql", "query")),
+                ):
                     if has_proj_ph:
                         if self._ast_has_forged_literal(extra_a):
                             return "none"
@@ -7671,27 +9753,42 @@ class _SandboxFlow:
                     self._last_call_is_nonfinal_ok = True
                     return "data" if not self.has_exported_file else "none"
                 return "none"
-            # H-1(e) + M-3: Clean Polars column-expression methods (`pl.col('rev').sum()`, `.alias('x')`, `.is_in([...])`) stay `"expr"`!
             if obj_t == "expr":
                 if fn_name in _SANDBOX_SAFE_READ_METHODS or fn_name in _SANDBOX_FILTER_PREDICATE_METHODS:
-                    is_pred = fn_name in _SANDBOX_FILTER_PREDICATE_METHODS or fn_name in ("is_in", "is_between")
+                    is_pred = fn_name in _SANDBOX_FILTER_PREDICATE_METHODS or fn_name in (
+                        "is_in",
+                        "is_between",
+                    )
                     for a in node.args:
                         at_e = self.eval_expr(a)
                         if at_e in ("expr", *_USABLE_TAINT):
                             continue
-                        if is_pred and isinstance(a, (ast.List, ast.Tuple, ast.Set)) and all(
-                            isinstance(e, ast.Constant) and (e.value is None or isinstance(e.value, (bool, str, int, float)))
-                            for e in a.elts
+                        if (
+                            is_pred
+                            and isinstance(a, (ast.List, ast.Tuple, ast.Set))
+                            and all(
+                                isinstance(e, ast.Constant)
+                                and (e.value is None or isinstance(e.value, (bool, str, int, float)))
+                                for e in a.elts
+                            )
                         ):
                             continue
-                        if is_pred and isinstance(a, ast.Constant) and (a.value is None or isinstance(a.value, (bool, str, int, float))):
+                        if (
+                            is_pred
+                            and isinstance(a, ast.Constant)
+                            and (a.value is None or isinstance(a.value, (bool, str, int, float)))
+                        ):
                             continue
-                        if isinstance(a, ast.Constant) and (a.value is None or isinstance(a.value, (bool, str))):
+                        if isinstance(a, ast.Constant) and (
+                            a.value is None or isinstance(a.value, (bool, str))
+                        ):
                             if isinstance(a.value, str) and _str_is_forged_label(a.value):
                                 return "none"
                             continue
                         en = _num_literal(a)
-                        if en is not None and (en == 0 or (fn_name == "round" and en == int(en) and 0 <= int(en) <= 6)):
+                        if en is not None and (
+                            en == 0 or (fn_name == "round" and en == int(en) and 0 <= int(en) <= 6)
+                        ):
                             continue
                         return "none"
                     return "expr"
@@ -7700,18 +9797,20 @@ class _SandboxFlow:
                 if fn_name == "reverse" or (
                     fn_name == "sort"
                     and not node.args
-                    and not any(kw.arg in ("by", "descending", "nulls_last", "maintain_order") for kw in node.keywords)
+                    and not any(
+                        kw.arg in ("by", "descending", "nulls_last", "maintain_order") for kw in node.keywords
+                    )
                 ):
                     if fn_name == "sort":
                         key_kw = next((kw.value for kw in node.keywords if kw.arg == "key"), None)
-                        if key_kw is not None and not self._validate_sort_key_cb(key_kw, receiver_root=root_var):
+                        if key_kw is not None and not self._validate_sort_key_cb(
+                            key_kw, receiver_root=root_var
+                        ):
                             self.rejected = True
                             return "none"
                     self._last_call_is_void = True
                     return "none"
                 if fn_name in _SANDBOX_FILTER_PREDICATE_METHODS:
-                    # M-2: Pure boolean filter predicates (`isin`, `between`, `gt`, `eq`, `.str.contains`) NEVER
-                    # untaint the receiver and produce boolean masks (True/False only — zero forged numbers!).
                     for a in (*node.args, *(kw.value for kw in node.keywords)):
                         if isinstance(a, ast.Lambda) or (
                             isinstance(a, ast.Name) and (a.id in self.helper_fns or a.id in self.lambda_fns)
@@ -7721,7 +9820,10 @@ class _SandboxFlow:
                         self.eval_expr(a)
                     return "data"
                 if fn_name == "info":
-                    buf_kw = next((kw.value for kw in node.keywords if kw.arg == "buf"), node.args[1] if len(node.args) >= 2 else None)
+                    buf_kw = next(
+                        (kw.value for kw in node.keywords if kw.arg == "buf"),
+                        node.args[1] if len(node.args) >= 2 else None,
+                    )
                     if buf_kw is not None and not (isinstance(buf_kw, ast.Constant) and buf_kw.value is None):
                         self.rejected = True
                         return "none"
@@ -7737,7 +9839,17 @@ class _SandboxFlow:
                         return "none"
                     self._last_call_is_void = True
                     return "none"
-                if fn_name in ("assign", "agg", "aggregate", "rename", "to_frame", "reset_index", "set_axis", "add_prefix", "add_suffix"):
+                if fn_name in (
+                    "assign",
+                    "agg",
+                    "aggregate",
+                    "rename",
+                    "to_frame",
+                    "reset_index",
+                    "set_axis",
+                    "add_prefix",
+                    "add_suffix",
+                ):
                     for a_u in node.args:
                         self._record_unit_fields_in_ast(a_u)
                     for kw_a in node.keywords:
@@ -7745,7 +9857,11 @@ class _SandboxFlow:
                             self.mutated_unit_fields.add(kw_a.arg.strip().casefold())
                         self._record_unit_fields_in_ast(kw_a.value)
                 if fn_name in ("get", "pop"):
-                    default_node = node.args[1] if len(node.args) >= 2 else next((kw.value for kw in node.keywords if kw.arg == "default"), None)
+                    default_node = (
+                        node.args[1]
+                        if len(node.args) >= 2
+                        else next((kw.value for kw in node.keywords if kw.arg == "default"), None)
+                    )
                     if default_node is not None:
                         if isinstance(default_node, ast.Constant) and default_node.value is None:
                             return "data"
@@ -7754,9 +9870,10 @@ class _SandboxFlow:
                         return "data" if self.eval_expr(default_node) in _USABLE_TAINT else "none"
                     return "data"
                 inplace_kw = next((kw.value for kw in node.keywords if kw.arg == "inplace"), None)
-                is_inplace = inplace_kw is not None and not (isinstance(inplace_kw, ast.Constant) and inplace_kw.value is False)
+                is_inplace = inplace_kw is not None and not (
+                    isinstance(inplace_kw, ast.Constant) and inplace_kw.value is False
+                )
                 if is_inplace and fn_name in _SANDBOX_SAFE_INPLACE_METHODS:
-                    # Pure reordering/filtering/renaming methods (sort_values, dropna, rename, reset_index) preserve taint!
                     self._last_call_is_void = True
                     return "data"
                 if fn_name in _SANDBOX_MUTATING_METHODS or is_inplace:
@@ -7766,36 +9883,63 @@ class _SandboxFlow:
                         res_t = "data"
                     elif fn_name in ("mul", "multiply", "div", "divide", "truediv") and len(val_args) == 1:
                         num = _num_literal(val_args[0])
-                        if (num is not None and abs(num) in _SANDBOX_SCALES) or self.eval_expr(val_args[0]) in _USABLE_TAINT:
+                        if (num is not None and abs(num) in _SANDBOX_SCALES) or self.eval_expr(
+                            val_args[0]
+                        ) in _USABLE_TAINT:
                             res_t = "data"
                     elif fn_name == "add" and root_var is not None and len(val_args) == 1:
                         if self.eval_expr(val_args[0]) in _USABLE_TAINT:
                             res_t = "data"
                         else:
-                            # `set.add(3442/10)` mutates receiver in place -> untaint receiver too!
                             self._untaint_with_aliases(root_var)
                             res_t = "none"
                     elif fn_name in ("merge", "join"):
                         ok_m = True
                         for a in node.args:
-                            if self.eval_expr(a) not in _USABLE_TAINT and not (isinstance(a, ast.Constant) and isinstance(a.value, (str, bool, type(None)))):
+                            if self.eval_expr(a) not in _USABLE_TAINT and not (
+                                isinstance(a, ast.Constant) and isinstance(a.value, (str, bool, type(None)))
+                            ):
                                 ok_m = False
                         for kw in node.keywords:
                             if kw.arg in _SANDBOX_SAFE_KWARGS:
                                 continue
-                            if self.eval_expr(kw.value) not in _USABLE_TAINT and not (isinstance(kw.value, ast.Constant) and isinstance(kw.value.value, (str, bool, type(None)))):
+                            if self.eval_expr(kw.value) not in _USABLE_TAINT and not (
+                                isinstance(kw.value, ast.Constant)
+                                and isinstance(kw.value.value, (str, bool, type(None)))
+                            ):
                                 ok_m = False
                         res_t = "data" if ok_m else "none"
                     elif fn_name in ("reindex", "shift"):
                         fv = next((kw.value for kw in node.keywords if kw.arg == "fill_value"), None)
-                        if fv is None or self.eval_expr(fv) in _USABLE_TAINT or _num_literal(fv) == 0 or (isinstance(fv, ast.Constant) and fv.value is None):
+                        if (
+                            fv is None
+                            or self.eval_expr(fv) in _USABLE_TAINT
+                            or _num_literal(fv) == 0
+                            or (isinstance(fv, ast.Constant) and fv.value is None)
+                        ):
                             res_t = "data"
-                    elif fn_name in ("agg", "aggregate", "apply", "applymap", "map", "map_elements", "transform", "pipe", "combine", "combine_first") and val_args:
+                    elif (
+                        fn_name
+                        in (
+                            "agg",
+                            "aggregate",
+                            "apply",
+                            "applymap",
+                            "map",
+                            "map_elements",
+                            "transform",
+                            "pipe",
+                            "combine",
+                            "combine_first",
+                        )
+                        and val_args
+                    ):
                         is_agg_fn = fn_name in ("agg", "aggregate")
                         ok_all = True
                         for a in val_args:
                             if isinstance(a, ast.Lambda) or (
-                                isinstance(a, ast.Name) and (a.id in self.lambda_fns or a.id in self.helper_fns)
+                                isinstance(a, ast.Name)
+                                and (a.id in self.lambda_fns or a.id in self.helper_fns)
                             ):
                                 if self._inspect_callback(a, receiver_root=root_var) not in _USABLE_TAINT:
                                     ok_all = False
@@ -7803,22 +9947,34 @@ class _SandboxFlow:
                             elif (
                                 is_agg_fn
                                 and (
-                                    (isinstance(a, ast.Constant) and isinstance(a.value, str) and bool(re.fullmatch(r"[A-Za-z_]+", a.value)))
+                                    (
+                                        isinstance(a, ast.Constant)
+                                        and isinstance(a.value, str)
+                                        and bool(re.fullmatch(r"[A-Za-z_]+", a.value))
+                                    )
                                     or (
                                         isinstance(a, (ast.List, ast.Tuple))
                                         and all(
-                                            isinstance(e, ast.Constant) and isinstance(e.value, str) and bool(re.fullmatch(r"[A-Za-z_]+", e.value))
+                                            isinstance(e, ast.Constant)
+                                            and isinstance(e.value, str)
+                                            and bool(re.fullmatch(r"[A-Za-z_]+", e.value))
                                             for e in a.elts
                                         )
                                     )
                                     or (
                                         isinstance(a, ast.Dict)
                                         and all(
-                                            (isinstance(v, ast.Constant) and isinstance(v.value, str) and bool(re.fullmatch(r"[A-Za-z_]+", v.value)))
+                                            (
+                                                isinstance(v, ast.Constant)
+                                                and isinstance(v.value, str)
+                                                and bool(re.fullmatch(r"[A-Za-z_]+", v.value))
+                                            )
                                             or (
                                                 isinstance(v, (ast.List, ast.Tuple))
                                                 and all(
-                                                    isinstance(e, ast.Constant) and isinstance(e.value, str) and bool(re.fullmatch(r"[A-Za-z_]+", e.value))
+                                                    isinstance(e, ast.Constant)
+                                                    and isinstance(e.value, str)
+                                                    and bool(re.fullmatch(r"[A-Za-z_]+", e.value))
                                                     for e in v.elts
                                                 )
                                             )
@@ -7830,7 +9986,9 @@ class _SandboxFlow:
                                         isinstance(a, ast.Tuple)
                                         and len(a.elts) == 2
                                         and all(
-                                            isinstance(e, ast.Constant) and isinstance(e.value, str) and not _str_is_forged_label(e.value)
+                                            isinstance(e, ast.Constant)
+                                            and isinstance(e.value, str)
+                                            and not _str_is_forged_label(e.value)
                                             for e in a.elts
                                         )
                                     )
@@ -7855,9 +10013,6 @@ class _SandboxFlow:
                             self.taint[root_var] = res_t
                     return res_t
                 if fn_name in _SANDBOX_SAFE_READ_METHODS:
-                    # M-3 / M5: Validate arguments on safe read methods while allowing legitimate column names
-                    # (`sort_values('rev_2024')`, `groupby('level_1')`, `rename(columns={'rev_2024': ...})`),
-                    # openpyxl coords (`ws.cell(row=8, column=3)`, `iter_rows(max_row=30)`), and `to_string(float_format=...)`!
                     is_selector = fn_name in _SANDBOX_COL_SELECTOR_METHODS
                     for kw in node.keywords:
                         if kw.arg in ("initial", "fill_value", "default"):
@@ -7873,17 +10028,34 @@ class _SandboxFlow:
                                 return "none"
                             continue
                         if kw.arg == "floatfmt" and fn_name == "to_markdown":
-                            if isinstance(kw.value, ast.Constant) and isinstance(kw.value.value, str) and (
-                                not kw.value.value or _SAFE_FSTR_SPEC_RE.fullmatch(kw.value.value)
+                            if (
+                                isinstance(kw.value, ast.Constant)
+                                and isinstance(kw.value.value, str)
+                                and (not kw.value.value or _SAFE_FSTR_SPEC_RE.fullmatch(kw.value.value))
                             ):
                                 continue
                             if isinstance(kw.value, (ast.List, ast.Tuple)) and all(
-                                isinstance(e, ast.Constant) and isinstance(e.value, str) and (not e.value or _SAFE_FSTR_SPEC_RE.fullmatch(e.value))
+                                isinstance(e, ast.Constant)
+                                and isinstance(e.value, str)
+                                and (not e.value or _SAFE_FSTR_SPEC_RE.fullmatch(e.value))
                                 for e in kw.value.elts
                             ):
                                 continue
                             return "none"
-                        if kw.arg in ("header", "columns", "names", "index", "labels", "mapper", "by", "suffixes", "id_vars", "value_vars", "var_name", "value_name"):
+                        if kw.arg in (
+                            "header",
+                            "columns",
+                            "names",
+                            "index",
+                            "labels",
+                            "mapper",
+                            "by",
+                            "suffixes",
+                            "id_vars",
+                            "value_vars",
+                            "var_name",
+                            "value_name",
+                        ):
                             if self._ast_has_forged_literal(kw.value, allow_ident_str=True):
                                 return "none"
                             continue
@@ -7891,7 +10063,14 @@ class _SandboxFlow:
                             if self._ast_has_forged_literal(kw.value, allow_ident_str=False):
                                 return "none"
                             continue
-                        if kw.arg in ("row", "column", "min_row", "max_row", "min_col", "max_col") and fn_name in ("cell", "iter_rows", "iter_cols"):
+                        if kw.arg in (
+                            "row",
+                            "column",
+                            "min_row",
+                            "max_row",
+                            "min_col",
+                            "max_col",
+                        ) and fn_name in ("cell", "iter_rows", "iter_cols"):
                             cn = _num_literal(kw.value)
                             if (
                                 (isinstance(kw.value, ast.Constant) and kw.value.value is None)
@@ -7902,17 +10081,31 @@ class _SandboxFlow:
                                 continue
                             return "none"
                         if isinstance(kw.value, ast.Lambda) or (
-                            isinstance(kw.value, ast.Name) and (kw.value.id in self.helper_fns or kw.value.id in self.lambda_fns)
+                            isinstance(kw.value, ast.Name)
+                            and (kw.value.id in self.helper_fns or kw.value.id in self.lambda_fns)
                         ):
                             cb_t = self._inspect_callback(kw.value, receiver_root=root_var)
-                            if fn_name in ("groupby", "group_by") and kw.arg == "by" and (
-                                cb_t in _USABLE_TAINT or _is_pure_non_numeric_bucket_cb(kw.value)
+                            if (
+                                fn_name in ("groupby", "group_by")
+                                and kw.arg == "by"
+                                and (cb_t in _USABLE_TAINT or _is_pure_non_numeric_bucket_cb(kw.value))
                             ):
                                 continue
                             return "none"
                         if kw.arg not in _SANDBOX_SAFE_KWARGS:
                             kt = self.eval_expr(kw.value)
-                            if kt not in _USABLE_TAINT and not (isinstance(kw.value, ast.Constant) and isinstance(kw.value.value, (bool, type(None)))) and not (isinstance(kw.value, ast.Constant) and isinstance(kw.value.value, str) and not _str_is_forged_label(kw.value.value)):
+                            if (
+                                kt not in _USABLE_TAINT
+                                and not (
+                                    isinstance(kw.value, ast.Constant)
+                                    and isinstance(kw.value.value, (bool, type(None)))
+                                )
+                                and not (
+                                    isinstance(kw.value, ast.Constant)
+                                    and isinstance(kw.value.value, str)
+                                    and not _str_is_forged_label(kw.value.value)
+                                )
+                            ):
                                 num = _num_literal(kw.value)
                                 if num != 0:
                                     return "none"
@@ -7939,26 +10132,70 @@ class _SandboxFlow:
                                 isinstance(a, ast.Attribute)
                                 and isinstance(a.value, ast.Name)
                                 and a.value.id in self.imported
-                                and a.attr in ("int8", "int16", "int32", "int64", "uint8", "uint16", "uint32", "uint64", "float16", "float32", "float64", "str_", "bool_")
+                                and a.attr
+                                in (
+                                    "int8",
+                                    "int16",
+                                    "int32",
+                                    "int64",
+                                    "uint8",
+                                    "uint16",
+                                    "uint32",
+                                    "uint64",
+                                    "float16",
+                                    "float32",
+                                    "float64",
+                                    "str_",
+                                    "bool_",
+                                )
                             ):
                                 continue
                         at = self.eval_expr(a)
                         if at in _USABLE_TAINT:
                             continue
-                        if at == "expr" and fn_name in ("select", "filter", "with_columns", "group_by", "sort", "agg"):
+                        if at == "expr" and fn_name in (
+                            "select",
+                            "filter",
+                            "with_columns",
+                            "group_by",
+                            "sort",
+                            "agg",
+                        ):
                             continue
-                        if isinstance(a, (ast.List, ast.Tuple)) and fn_name in ("select", "filter", "with_columns", "group_by", "sort", "agg") and all(
-                            self.eval_expr(e) in ("expr", *_USABLE_TAINT)
-                            or (isinstance(e, ast.Constant) and isinstance(e.value, str) and not _str_is_forged_label(e.value))
-                            for e in a.elts
+                        if (
+                            isinstance(a, (ast.List, ast.Tuple))
+                            and fn_name in ("select", "filter", "with_columns", "group_by", "sort", "agg")
+                            and all(
+                                self.eval_expr(e) in ("expr", *_USABLE_TAINT)
+                                or (
+                                    isinstance(e, ast.Constant)
+                                    and isinstance(e.value, str)
+                                    and not _str_is_forged_label(e.value)
+                                )
+                                for e in a.elts
+                            )
                         ):
                             continue
                         if isinstance(a, ast.Constant) and (a.value is None or isinstance(a.value, bool)):
                             continue
-                        if isinstance(a, ast.Constant) and isinstance(a.value, str) and not (_str_is_forged_label(a.value) if is_selector else _str_has_suspicious_digits(a.value)):
+                        if (
+                            isinstance(a, ast.Constant)
+                            and isinstance(a.value, str)
+                            and not (
+                                _str_is_forged_label(a.value)
+                                if is_selector
+                                else _str_has_suspicious_digits(a.value)
+                            )
+                        ):
                             continue
                         if isinstance(a, (ast.List, ast.Tuple)) and all(
-                            isinstance(e, ast.Constant) and isinstance(e.value, str) and not (_str_is_forged_label(e.value) if is_selector else _str_has_suspicious_digits(e.value))
+                            isinstance(e, ast.Constant)
+                            and isinstance(e.value, str)
+                            and not (
+                                _str_is_forged_label(e.value)
+                                if is_selector
+                                else _str_has_suspicious_digits(e.value)
+                            )
                             for e in a.elts
                         ):
                             continue
@@ -7968,32 +10205,54 @@ class _SandboxFlow:
                         if num is not None:
                             if fn_name == "quantile" and Decimal(0) <= num <= Decimal(1):
                                 continue
-                            if fn_name in ("head", "tail", "round", "nlargest", "nsmallest", "most_common", "diff", "rolling", "first", "last", "fetchmany", "read", "cell", "split", "rsplit") and num == int(num) and -10 <= int(num) <= 1_000_000:
+                            if (
+                                fn_name
+                                in (
+                                    "head",
+                                    "tail",
+                                    "round",
+                                    "nlargest",
+                                    "nsmallest",
+                                    "most_common",
+                                    "diff",
+                                    "rolling",
+                                    "first",
+                                    "last",
+                                    "fetchmany",
+                                    "read",
+                                    "cell",
+                                    "split",
+                                    "rsplit",
+                                )
+                                and num == int(num)
+                                and -10 <= int(num) <= 1_000_000
+                            ):
                                 continue
                             if num == 0:
                                 continue
                         return "none"
                     return "data"
-                # M-4 (fail-closed): ANY unrecognized method on a tainted object/connection/path taints exports AND
-                # untaints the receiver so side effects (e.g. DB writes, custom hooks) can never launder forged data!
                 self.has_exported_file = True
                 if root_var is not None:
                     self._untaint_with_aliases(root_var)
                 return "none"
-            # M-2b: `d = {}; d[k] = d.get(k, 0) + float(r['rev'])` — `d.get(k, 0)` on an empty accumulator dict
-            # returns `"zero"` (NOT printable, ONLY combinable via `+`/`-` with tainted data!).
             if fn_name == "get" and root_var is not None and root_var in self.empty_containers:
-                default_node = node.args[1] if len(node.args) >= 2 else next((kw.value for kw in node.keywords if kw.arg == "default"), None)
+                default_node = (
+                    node.args[1]
+                    if len(node.args) >= 2
+                    else next((kw.value for kw in node.keywords if kw.arg == "default"), None)
+                )
                 if default_node is not None and _num_literal(default_node) == 0:
                     return "zero"
-            # H-1(e): Clean Polars `pl.col('rev')` returns `"expr"` (NEVER `"data"`!), so `pl.DataFrame({...}).select(pl.col('rev').sum())` fails!
             if (
                 fn_name == "col"
                 and isinstance(node.func.value, ast.Name)
                 and self.imported_modules.get(node.func.value.id) == "polars"
                 and node.args
                 and all(
-                    isinstance(a, ast.Constant) and isinstance(a.value, str) and not _str_is_forged_label(a.value)
+                    isinstance(a, ast.Constant)
+                    and isinstance(a.value, str)
+                    and not _str_is_forged_label(a.value)
                     for a in node.args
                 )
                 and not node.keywords
@@ -8001,15 +10260,16 @@ class _SandboxFlow:
                 return "expr"
             if fn_name == "add" and root_var is not None and root_var not in self.imported:
                 val_args = [*node.args, *(kw.value for kw in node.keywords)]
-                if val_args and all(self.eval_expr(a) in _USABLE_TAINT for a in val_args) and root_var in self.empty_containers:
+                if (
+                    val_args
+                    and all(self.eval_expr(a) in _USABLE_TAINT for a in val_args)
+                    and root_var in self.empty_containers
+                ):
                     self.taint[root_var] = "data"
                     self.empty_containers.discard(root_var)
                 else:
                     self._untaint_with_aliases(root_var)
                 return "none"
-            # H4 (fail closed): Only imported module/submodule calls may derive taint from their arguments;
-            # ANY method call on a non-imported untainted receiver (`'...'.ljust(n)`, `d.get(n)`, `x.pop(n)`,
-            # `'...'.format_map(...)`) returns `"none"`!
             if fn_name == "info":
                 self.rejected = True
                 return "none"
@@ -8032,7 +10292,6 @@ class _SandboxFlow:
                 self.rejected = True
             return "none"
 
-        # User-defined helper function in the same snippet.
         if fn_name in self.helper_fns:
             return self._eval_helper_call(self.helper_fns[fn_name], node, allow_top_print=allow_top_print)
 
@@ -8040,31 +10299,38 @@ class _SandboxFlow:
 
     def _validate_sort_key_cb(self, cb: ast.AST, *, receiver_root: str | None = None) -> bool:
         """M-4 + M-2a: Allow ONLY mutation-free lambdas, inspected helpers, or pure safe builtins as `key=` callbacks!"""
-        if isinstance(cb, ast.Lambda) or (isinstance(cb, ast.Name) and (cb.id in self.helper_fns or cb.id in self.lambda_fns)):
+        if isinstance(cb, ast.Lambda) or (
+            isinstance(cb, ast.Name) and (cb.id in self.helper_fns or cb.id in self.lambda_fns)
+        ):
             self._inspect_callback(cb, receiver_root=receiver_root, forbid_mutation=True)
             return not self.rejected
-        return bool(isinstance(cb, ast.Name) and cb.id in _SANDBOX_SAFE_MAP_BUILTINS and cb.id not in self.assigned)
+        return bool(
+            isinstance(cb, ast.Name) and cb.id in _SANDBOX_SAFE_MAP_BUILTINS and cb.id not in self.assigned
+        )
 
     def _eval_func_args(self, fn_name: str, node: ast.Call) -> _Taint:
-        # M-1: Handle `out=` ufunc keyword (`np.add(a, b, out=arr)`): untaint `out` if ANY input is untainted!
         out_kw = next((kw.value for kw in node.keywords if kw.arg == "out"), None)
         if fn_name == "dict":
             for kw_d in node.keywords:
                 if kw_d.arg and kw_d.arg.strip().casefold() in _SAFE_ADJ_UNIT_FIELDS:
                     self.mutated_unit_fields.add(kw_d.arg.strip().casefold())
         if not node.args:
-            # M-1: `dict(a=rows[0])` has keyword-only args!
             if fn_name == "dict" and node.keywords:
                 kvals = [self.eval_expr(kw.value) for kw in node.keywords]
                 return "data" if all(v in _USABLE_TAINT for v in kvals) else "none"
             return "none"
-        # M-4 + M-2a + M5: Allow ONLY mutation-free lambdas, known helpers, or pure safe builtins in `map`/`filter`!
         if fn_name in ("map", "filter") and len(node.args) >= 2:
             cb = node.args[0]
             iter_root = _root_name(node.args[1])
-            if isinstance(cb, ast.Lambda) or (isinstance(cb, ast.Name) and (cb.id in self.helper_fns or cb.id in self.lambda_fns)):
+            if isinstance(cb, ast.Lambda) or (
+                isinstance(cb, ast.Name) and (cb.id in self.helper_fns or cb.id in self.lambda_fns)
+            ):
                 cb_t = self._inspect_callback(cb, receiver_root=iter_root, forbid_mutation=True)
-            elif isinstance(cb, ast.Name) and cb.id in _SANDBOX_SAFE_MAP_BUILTINS and cb.id not in self.assigned:
+            elif (
+                isinstance(cb, ast.Name)
+                and cb.id in _SANDBOX_SAFE_MAP_BUILTINS
+                and cb.id not in self.assigned
+            ):
                 cb_t = "data"
             else:
                 self.rejected = True
@@ -8072,7 +10338,9 @@ class _SandboxFlow:
             iter_taints = [self.eval_expr(a) for a in node.args[1:]]
             if fn_name == "filter":
                 return "data" if all(t in _USABLE_TAINT for t in iter_taints) else "none"
-            return "data" if cb_t in _USABLE_TAINT and all(t in _USABLE_TAINT for t in iter_taints) else "none"
+            return (
+                "data" if cb_t in _USABLE_TAINT and all(t in _USABLE_TAINT for t in iter_taints) else "none"
+            )
         arg_taints = [self.eval_expr(a) for a in node.args]
 
         def _finish(res: _Taint) -> _Taint:
@@ -8084,7 +10352,11 @@ class _SandboxFlow:
         if fn_name == "enumerate":
             if arg_taints[0] not in _USABLE_TAINT:
                 return _finish("none")
-            start_arg = node.args[1] if len(node.args) >= 2 else next((kw.value for kw in node.keywords if kw.arg == "start"), None)
+            start_arg = (
+                node.args[1]
+                if len(node.args) >= 2
+                else next((kw.value for kw in node.keywords if kw.arg == "start"), None)
+            )
             if start_arg is not None:
                 sn = _num_literal(start_arg)
                 if sn is None or sn != int(sn) or not (0 <= int(sn) <= 10):
@@ -8110,7 +10382,11 @@ class _SandboxFlow:
             if len(node.args) >= 2 and _num_literal(node.args[1]) != 0 and arg_taints[1] not in _USABLE_TAINT:
                 return _finish("none")
             start_kw = next((kw.value for kw in node.keywords if kw.arg == "start"), None)
-            if start_kw is not None and _num_literal(start_kw) != 0 and self.eval_expr(start_kw) not in _USABLE_TAINT:
+            if (
+                start_kw is not None
+                and _num_literal(start_kw) != 0
+                and self.eval_expr(start_kw) not in _USABLE_TAINT
+            ):
                 return _finish("none")
             return _finish("data")
         if fn_name in ("nlargest", "nsmallest") and len(node.args) >= 2:
@@ -8118,15 +10394,28 @@ class _SandboxFlow:
             if kn is None and isinstance(node.args[0], ast.Name) and node.args[0].id in self.small_int_vars:
                 kn = Decimal(self.small_int_vars[node.args[0].id])
             key_kw = next((kw.value for kw in node.keywords if kw.arg == "key"), None)
-            if key_kw is not None and not self._validate_sort_key_cb(key_kw, receiver_root=_root_name(node.args[1])):
+            if key_kw is not None and not self._validate_sort_key_cb(
+                key_kw, receiver_root=_root_name(node.args[1])
+            ):
                 self.rejected = True
                 return _finish("none")
-            if arg_taints[1] in _USABLE_TAINT and kn is not None and kn == int(kn) and 0 <= int(kn) <= 1_000_000:
+            if (
+                arg_taints[1] in _USABLE_TAINT
+                and kn is not None
+                and kn == int(kn)
+                and 0 <= int(kn) <= 1_000_000
+            ):
                 return _finish("data")
             return _finish("none")
         if fn_name == "groupby" and len(node.args) >= 1:
-            key_arg = node.args[1] if len(node.args) >= 2 else next((kw.value for kw in node.keywords if kw.arg == "key"), None)
-            if key_arg is not None and not self._validate_sort_key_cb(key_arg, receiver_root=_root_name(node.args[0])):
+            key_arg = (
+                node.args[1]
+                if len(node.args) >= 2
+                else next((kw.value for kw in node.keywords if kw.arg == "key"), None)
+            )
+            if key_arg is not None and not self._validate_sort_key_cb(
+                key_arg, receiver_root=_root_name(node.args[0])
+            ):
                 self.rejected = True
                 return _finish("none")
             return _finish("data" if arg_taints[0] in _USABLE_TAINT else "none")
@@ -8157,11 +10446,14 @@ class _SandboxFlow:
         if fn_name == "next":
             if arg_taints[0] not in _USABLE_TAINT:
                 return _finish("none")
-            if len(node.args) >= 2 and arg_taints[1] not in _USABLE_TAINT and _num_literal(node.args[1]) != 0 and not (isinstance(node.args[1], ast.Constant) and node.args[1].value is None):
+            if (
+                len(node.args) >= 2
+                and arg_taints[1] not in _USABLE_TAINT
+                and _num_literal(node.args[1]) != 0
+                and not (isinstance(node.args[1], ast.Constant) and node.args[1].value is None)
+            ):
                 return _finish("none")
             return _finish("data")
-        # General single/multi-input transform: first arg must be tainted; L-4: allow `_SANDBOX_SCALES` ONLY on
-        # explicit scaling functions (NOT `np.full_like(df.rev, 1000)` or `np.maximum(n, 1000000)`!).
         if arg_taints[0] not in _USABLE_TAINT:
             return _finish("none")
         for a, t in zip(node.args[1:], arg_taints[1:], strict=True):
@@ -8172,24 +10464,31 @@ class _SandboxFlow:
             if isinstance(a, ast.Constant) and isinstance(a.value, str) and not _str_is_forged_label(a.value):
                 continue
             num = _num_literal(a)
-            if num is not None and (num == 0 or (fn_name in _SANDBOX_SCALE_FUNCS and abs(num) in _SANDBOX_SCALES)):
+            if num is not None and (
+                num == 0 or (fn_name in _SANDBOX_SCALE_FUNCS and abs(num) in _SANDBOX_SCALES)
+            ):
                 continue
             return _finish("none")
         for kw in node.keywords:
             if kw.arg == "out":
                 continue
-            # M-2: Validate Series/DataFrame/cut/merge labels (`pd.Series(x, name='$344.2M')`, `pd.cut(..., labels=[...])`).
-            if kw.arg in ("name", "columns", "index", "names", "labels", "suffixes") and self._ast_has_forged_literal(
-                kw.value, allow_ident_str=True
-            ):
+            if kw.arg in (
+                "name",
+                "columns",
+                "index",
+                "names",
+                "labels",
+                "suffixes",
+            ) and self._ast_has_forged_literal(kw.value, allow_ident_str=True):
                 return _finish("none")
             if kw.arg in ("na_rep", "sep", "delimiter", "tablefmt") and self._ast_has_forged_literal(
                 kw.value, allow_ident_str=False
             ):
                 return _finish("none")
-            # Ordering `key=` on sorted/min/max/nsmallest/nlargest/groupby: strictly allowlist mutation-free callback (M-4, M-2a, M-2)!
             if kw.arg == "key" and fn_name in ("sorted", "min", "max", "nsmallest", "nlargest", "groupby"):
-                if not self._validate_sort_key_cb(kw.value, receiver_root=_root_name(node.args[0]) if node.args else None):
+                if not self._validate_sort_key_cb(
+                    kw.value, receiver_root=_root_name(node.args[0]) if node.args else None
+                ):
                     self.rejected = True
                     return _finish("none")
                 continue
@@ -8198,26 +10497,32 @@ class _SandboxFlow:
                 continue
             if kw.arg in _SANDBOX_SAFE_KWARGS:
                 if isinstance(kw.value, ast.Lambda) or (
-                    isinstance(kw.value, ast.Name) and (kw.value.id in self.helper_fns or kw.value.id in self.lambda_fns)
+                    isinstance(kw.value, ast.Name)
+                    and (kw.value.id in self.helper_fns or kw.value.id in self.lambda_fns)
                 ):
                     self._inspect_callback(kw.value)
                     return _finish("none")
                 continue
             if isinstance(kw.value, ast.Constant) and isinstance(kw.value.value, (bool, type(None))):
                 continue
-            if isinstance(kw.value, ast.Constant) and isinstance(kw.value.value, str) and not _str_is_forged_label(kw.value.value):
+            if (
+                isinstance(kw.value, ast.Constant)
+                and isinstance(kw.value.value, str)
+                and not _str_is_forged_label(kw.value.value)
+            ):
                 continue
             return _finish("none")
         return _finish("data")
 
-    def _bind_call_params(self, sig: ast.arguments, call: ast.Call) -> tuple[_SandboxFlow, bool, dict[str, set[str]]]:
+    def _bind_call_params(
+        self, sig: ast.arguments, call: ast.Call
+    ) -> tuple[_SandboxFlow, bool, dict[str, set[str]]]:
         """Bind positional, keyword-only, default, *args, and **kwargs parameters onto a cloned frame."""
         pos_params = [a.arg for a in (*sig.posonlyargs, *sig.args)]
         kw_params = [a.arg for a in sig.kwonlyargs]
         all_named = set(pos_params) | set(kw_params)
         sub = self._clone()
         sub.call_depth = self.call_depth + 1
-        # Bind ALL declared parameter names as `"none"` first so omitted params never become free session vars!
         for pname in all_named:
             sub._set_var(pname, "none")
         if sig.defaults:
@@ -8267,13 +10572,17 @@ class _SandboxFlow:
                         if arg_roots:
                             param_arg_roots.setdefault(pname, set()).update(arg_roots)
         if sig.vararg:
-            vt: _Taint = "data" if (extra_pos_taints and all(t in _USABLE_TAINT for t in extra_pos_taints)) else "none"
+            vt: _Taint = (
+                "data" if (extra_pos_taints and all(t in _USABLE_TAINT for t in extra_pos_taints)) else "none"
+            )
             sub._set_var(sig.vararg.arg, vt)
             if extra_pos_roots:
                 param_arg_roots.setdefault(sig.vararg.arg, set()).update(extra_pos_roots)
                 sub.container_owners.setdefault(sig.vararg.arg, set()).update(extra_pos_roots)
         if sig.kwarg:
-            kt: _Taint = "data" if (extra_kw_taints and all(t in _USABLE_TAINT for t in extra_kw_taints)) else "none"
+            kt: _Taint = (
+                "data" if (extra_kw_taints and all(t in _USABLE_TAINT for t in extra_kw_taints)) else "none"
+            )
             sub._set_var(sig.kwarg.arg, kt)
             if extra_kw_roots:
                 param_arg_roots.setdefault(sig.kwarg.arg, set()).update(extra_kw_roots)
@@ -8299,7 +10608,6 @@ class _SandboxFlow:
         if sub.has_exported_file:
             self.has_exported_file = True
         self.mutated_unit_fields |= sub.mutated_unit_fields
-        # M-1: Propagate lambda parameter (including *args/**kwargs) AND global mutations back to caller!
         for pname, caller_roots in param_arg_roots.items():
             if pname in (sub.ever_untainted | sub.non_init_untainted) or sub.taint.get(pname) == "none":
                 for caller_root in caller_roots:
@@ -8309,7 +10617,9 @@ class _SandboxFlow:
                 self._untaint_with_aliases(bad_v)
         return res if any_tainted else "none"
 
-    def _eval_helper_call(self, fn_def: ast.FunctionDef, call: ast.Call, *, allow_top_print: bool = False) -> _Taint:
+    def _eval_helper_call(
+        self, fn_def: ast.FunctionDef, call: ast.Call, *, allow_top_print: bool = False
+    ) -> _Taint:
         if self.call_depth >= 8:
             self.rejected = True
             return "none"
@@ -8331,7 +10641,6 @@ class _SandboxFlow:
                 in_branch=True,
                 helper_returns=helper_returns,
             )
-        # ALWAYS propagate rejection, file exports, tainted output (for `main()`), unit-field writes, AND mutations!
         if sub.rejected:
             self.rejected = True
         if sub.has_exported_file:
@@ -8360,18 +10669,24 @@ class _SandboxFlow:
         if _is_plain_str_decoration(node):
             return True
         if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
-            # M-2: Allow label decoration (`'Total: ' + str(x)`) only when at least one side is a plain label
-            # without digit-stitching; route `str(a) + str(b)` and arithmetic `a + b` through `eval_expr`!
             l_plain = _is_plain_str_decoration(node.left)
             r_plain = _is_plain_str_decoration(node.right)
             if l_plain and r_plain:
                 return True
             if l_plain:
-                if isinstance(node.left, ast.Constant) and isinstance(node.left.value, str) and _fmt_str_has_bad_digits(node.left.value, adj_right=True):
+                if (
+                    isinstance(node.left, ast.Constant)
+                    and isinstance(node.left.value, str)
+                    and _fmt_str_has_bad_digits(node.left.value, adj_right=True)
+                ):
                     return False
                 return self._check_output_arg(node.right)
             if r_plain:
-                if isinstance(node.right, ast.Constant) and isinstance(node.right.value, str) and _fmt_str_has_bad_digits(node.right.value, adj_left=True):
+                if (
+                    isinstance(node.right, ast.Constant)
+                    and isinstance(node.right.value, str)
+                    and _fmt_str_has_bad_digits(node.right.value, adj_left=True)
+                ):
                     return False
                 return self._check_output_arg(node.left)
         t = self.eval_expr(node)
@@ -8469,7 +10784,9 @@ class _SandboxFlow:
             if isinstance(stmt.op, (ast.Add, ast.Sub)):
                 if isinstance(stmt.op, ast.Add) and (name in self.str_vars or self._is_str_expr(stmt.value)):
                     self._untaint_with_aliases(name)
-                elif rt in _USABLE_TAINT and (self.taint.get(name) in _USABLE_TAINT or name in self.zero_vars):
+                elif rt in _USABLE_TAINT and (
+                    self.taint.get(name) in _USABLE_TAINT or name in self.zero_vars
+                ):
                     self._set_var(name, "data")
                 else:
                     self._untaint_with_aliases(name)
@@ -8477,7 +10794,9 @@ class _SandboxFlow:
                 rn = _num_literal(stmt.value)
                 if isinstance(stmt.op, ast.Mult) and (name in self.str_vars or self._is_str_expr(stmt.value)):
                     self._untaint_with_aliases(name)
-                elif (rt in _USABLE_TAINT and (self.taint.get(name) in _USABLE_TAINT or name in self.one_vars)) or (
+                elif (
+                    rt in _USABLE_TAINT and (self.taint.get(name) in _USABLE_TAINT or name in self.one_vars)
+                ) or (
                     self.taint.get(name) in _USABLE_TAINT and rn is not None and abs(rn) in _SANDBOX_SCALES
                 ):
                     self._set_var(name, "data")
@@ -8486,9 +10805,13 @@ class _SandboxFlow:
             else:
                 self._untaint_with_aliases(name)
         elif isinstance(stmt, ast.AugAssign) and isinstance(stmt.target, ast.Subscript):
-            # M-5: Support `totals = defaultdict(float); totals[k] += r['rev']` cleanly (untainting on untainted RHS!).
             vname = _root_name(stmt.target)
-            if vname is None or vname in self.imported or vname in _PY_BUILTINS or vname in self.display_opt_vars:
+            if (
+                vname is None
+                or vname in self.imported
+                or vname in _PY_BUILTINS
+                or vname in self.display_opt_vars
+            ):
                 self.rejected = True
                 return
             sl = stmt.target.slice
@@ -8496,9 +10819,11 @@ class _SandboxFlow:
                 fld = sl.value.strip().casefold()
                 if fld in _SAFE_ADJ_UNIT_FIELDS:
                     self.mutated_unit_fields.add(fld)
-            elif not isinstance(sl, (ast.Slice, ast.Compare)) and not (
-                isinstance(sl, ast.Constant) and isinstance(sl.value, int)
-            ) and not self._is_index_expr(sl):
+            elif (
+                not isinstance(sl, (ast.Slice, ast.Compare))
+                and not (isinstance(sl, ast.Constant) and isinstance(sl.value, int))
+                and not self._is_index_expr(sl)
+            ):
                 self.mutated_unit_fields.add("*")
             rt = self.eval_expr(stmt.value)
             key_ok = self._is_safe_subscript_key(sl)
@@ -8508,7 +10833,9 @@ class _SandboxFlow:
             if isinstance(stmt.op, (ast.Add, ast.Sub)):
                 if isinstance(stmt.op, ast.Add) and self._is_str_expr(stmt.value):
                     self._untaint_with_aliases(vname)
-                elif rt in _USABLE_TAINT and (vname in self.empty_containers or self.taint.get(vname) in _USABLE_TAINT):
+                elif rt in _USABLE_TAINT and (
+                    vname in self.empty_containers or self.taint.get(vname) in _USABLE_TAINT
+                ):
                     self.taint[vname] = "data"
                     self.empty_containers.discard(vname)
                 else:
@@ -8517,7 +10844,10 @@ class _SandboxFlow:
                 rn = _num_literal(stmt.value)
                 if isinstance(stmt.op, ast.Mult) and self._is_str_expr(stmt.value):
                     self._untaint_with_aliases(vname)
-                elif (rt in _USABLE_TAINT and (vname in self.empty_containers or self.taint.get(vname) in _USABLE_TAINT)) or (
+                elif (
+                    rt in _USABLE_TAINT
+                    and (vname in self.empty_containers or self.taint.get(vname) in _USABLE_TAINT)
+                ) or (
                     self.taint.get(vname) in _USABLE_TAINT and rn is not None and abs(rn) in _SANDBOX_SCALES
                 ):
                     self.taint[vname] = "data"
@@ -8531,7 +10861,10 @@ class _SandboxFlow:
                 isinstance(item.context_expr, ast.Call)
                 and (
                     (isinstance(item.context_expr.func, ast.Name) and item.context_expr.func.id == "suppress")
-                    or (isinstance(item.context_expr.func, ast.Attribute) and item.context_expr.func.attr == "suppress")
+                    or (
+                        isinstance(item.context_expr.func, ast.Attribute)
+                        and item.context_expr.func.attr == "suppress"
+                    )
                 )
                 for item in stmt.items
             )
@@ -8539,22 +10872,35 @@ class _SandboxFlow:
             if is_suppress:
                 target_flow.non_init_untainted = set()
             for item in stmt.items:
-                # M-4: Allow ONLY safe context-manager calls (`open`, `suppress`, `nullcontext`, `ExcelFile`,
-                # `ExcelWriter`, `connect`, validated `option_context`, or path/tainted `.open(...)`).
                 ce = item.context_expr
                 is_safe_excel_writer = False
                 if isinstance(ce, ast.Call):
-                    ce_fn = ce.func.id if isinstance(ce.func, ast.Name) else (ce.func.attr if isinstance(ce.func, ast.Attribute) else "")
+                    ce_fn = (
+                        ce.func.id
+                        if isinstance(ce.func, ast.Name)
+                        else (ce.func.attr if isinstance(ce.func, ast.Attribute) else "")
+                    )
                     is_allowed_cm = (
                         ce_fn in _SANDBOX_SAFE_WITH_CALLS
-                        or (isinstance(ce.func, ast.Name) and (ce_fn in target_flow.helper_fns or ce_fn in target_flow.option_setter_fns or ce_fn in target_flow.trusted_loader_fns))
+                        or (
+                            isinstance(ce.func, ast.Name)
+                            and (
+                                ce_fn in target_flow.helper_fns
+                                or ce_fn in target_flow.option_setter_fns
+                                or ce_fn in target_flow.trusted_loader_fns
+                            )
+                        )
                         or (isinstance(ce.func, ast.Attribute) and ce_fn in _SANDBOX_LOADERS)
                     )
                     if not is_allowed_cm:
                         target_flow.rejected = True
                         break
                     if ce_fn == "ExcelWriter":
-                        ew_t = ce.args[0] if ce.args else next((kw.value for kw in ce.keywords if kw.arg == "path"), None)
+                        ew_t = (
+                            ce.args[0]
+                            if ce.args
+                            else next((kw.value for kw in ce.keywords if kw.arg == "path"), None)
+                        )
                         if ew_t is None or not _is_safe_export_target(ew_t, target_flow):
                             target_flow.rejected = True
                             break
@@ -8607,7 +10953,6 @@ class _SandboxFlow:
                 for n in ast.walk(stmt.target):
                     if isinstance(n, ast.Name):
                         b_loop.container_owners.setdefault(n.id, set()).update(iter_roots)
-            # 2-pass fixpoint + explicit loop_exits catches 2nd-iteration AND conditional `if cond: r = bad; break`!
             inner_exits: list[_SandboxFlow] = []
             for _ in range(2):
                 b_loop.terminated = False
@@ -8636,7 +10981,6 @@ class _SandboxFlow:
             b_loop.terminated = False
             self._merge_branches([pre, b_loop, *inner_exits])
         elif isinstance(stmt, ast.If):
-            # Evaluate condition so walrus assignments (`if (x := 3442/10) > 0:`) are always tracked!
             self.eval_expr(stmt.test)
             b_then = self._clone()
             for sub in stmt.body:
@@ -8694,7 +11038,11 @@ class _SandboxFlow:
                 (
                     isinstance(sub_n, ast.Constant)
                     and (
-                        (not isinstance(sub_n.value, bool) and isinstance(sub_n.value, (int, float)) and sub_n.value != 0)
+                        (
+                            not isinstance(sub_n.value, bool)
+                            and isinstance(sub_n.value, (int, float))
+                            and sub_n.value != 0
+                        )
                         or (isinstance(sub_n.value, str) and _str_has_suspicious_digits(sub_n.value))
                     )
                 )
@@ -8753,8 +11101,11 @@ class _SandboxFlow:
             self.eval_expr(stmt.test)
             if stmt.msg is not None:
                 self.eval_expr(stmt.msg)
-                # Block `assert False, 3442/10` caught by `except AssertionError as e: print(e)`!
-                if not (isinstance(stmt.msg, ast.Constant) and isinstance(stmt.msg.value, str) and not _str_has_suspicious_digits(stmt.msg.value)):
+                if not (
+                    isinstance(stmt.msg, ast.Constant)
+                    and isinstance(stmt.msg.value, str)
+                    and not _str_has_suspicious_digits(stmt.msg.value)
+                ):
                     self.rejected = True
         elif isinstance(stmt, ast.Raise):
             if in_except:
@@ -8770,7 +11121,11 @@ class _SandboxFlow:
         elif isinstance(stmt, ast.Expr):
             val = stmt.value
             if isinstance(val, ast.Call):
-                fn = val.func.id if isinstance(val.func, ast.Name) else (val.func.attr if isinstance(val.func, ast.Attribute) else "")
+                fn = (
+                    val.func.id
+                    if isinstance(val.func, ast.Name)
+                    else (val.func.attr if isinstance(val.func, ast.Attribute) else "")
+                )
                 is_helper_call = isinstance(val.func, ast.Name) and fn in self.helper_fns
                 can_print_here = (not in_helper) or allow_helper_print
                 t = self._eval_call(val, allow_top_print=can_print_here)
@@ -8785,15 +11140,11 @@ class _SandboxFlow:
                     if t in _USABLE_TAINT:
                         self.has_tainted_output = True
                     elif is_helper_call:
-                        # M-4: Reject untainted non-None return displayed as the notebook's final expression!
                         if self._last_helper_has_non_none_ret:
                             self.rejected = True
                     elif not is_void:
-                        # M-4 + L-3: Reject untainted final call (`pd.DataFrame(...).to_string()`, `plt.ylim(0, 3442/10)`)!
                         self.rejected = True
                 elif not (is_void or is_nonfinal_ok or is_helper_call or is_tainted_read_stmt):
-                    # M-4 + M-5: Reject standalone side-effect calls while allowing void helpers/plotting/mkdir/
-                    # filterwarnings/commit/info, standalone SELECT `cur.execute`, and non-final tainted reads (`df.head()`).
                     self.rejected = True
                 return
             t = self.eval_expr(val)
@@ -8801,11 +11152,8 @@ class _SandboxFlow:
                 if t in _USABLE_TAINT:
                     self.has_tainted_output = True
                 elif not _is_plain_str_decoration(val) or self._output_literal_has_bad_digits(val):
-                    # Notebook cells display the last expression's repr (`py_worker.py`); reject untainted or
-                    # digit-carrying final string literals (including escaped `'Revenue: \x24344\x2e2M'`, L-3)!
                     self.rejected = True
         else:
-            # Fail closed on unhandled statements (TryStar, While, Match, ClassDef, Global, Nonlocal, Async*, Raise).
             self.rejected = True
 
 
@@ -8821,9 +11169,6 @@ def _sandbox_code_provenance_ok(code: str, part: Figure | None, *, deadline: flo
         return False
     if not tree.body:
         return False
-    # Collect direct statement-level Call nodes outside function bodies; any print/display/write buried in
-    # expressions, comparisons, comprehensions, kwargs, or aliased (`p = print`, `map(print, ...)`, `{'x': print}`)
-    # is rejected outright.
     direct_stmt_calls: set[int] = set()
     direct_out_func_ids: set[int] = set()
 
@@ -8860,11 +11205,13 @@ def _sandbox_code_provenance_ok(code: str, part: Figure | None, *, deadline: flo
             ):
                 allowed_flush_std_ids.add(id(node.func.value))
             elif node.func.attr in ("set_option", "option_context"):
-                # Direct calls `pd.set_option(...)` / `pd.option_context(...)` are validated strictly in `_eval_call`;
-                # bare attribute reads (`[pd.set_option]`, `map(pd.set_option, ...)`) remain rejected!
                 allowed_direct_opt_func_ids.add(id(node.func))
     for node in ast.walk(tree):
-        if isinstance(node, ast.Name) and node.id in ("print", "display") and id(node) not in direct_out_func_ids:
+        if (
+            isinstance(node, ast.Name)
+            and node.id in ("print", "display")
+            and id(node) not in direct_out_func_ids
+        ):
             return False
         if isinstance(node, ast.Call):
             fn = (
@@ -8891,25 +11238,84 @@ def _sandbox_code_provenance_ok(code: str, part: Figure | None, *, deadline: flo
         elif isinstance(node, (ast.Import, ast.ImportFrom)):
             mod = getattr(node, "module", None) or ""
             blocked_mods = (
-                "unittest", "types", "importlib", "builtins", "pprint", "logging", "subprocess",
-                "rich", "click", "typer", "ctypes", "shutil", "timeit", "code", "runpy", "pdb", "bdb",
-                "doctest", "inspect", "gc", "traceback", "faulthandler", "webbrowser", "http", "urllib",
-                "socket", "ftplib", "smtplib", "telnetlib", "ssl", "multiprocessing", "threading",
-                "concurrent", "asyncio", "signal", "marshal", "pty", "tty", "termios", "curses",
-                "readline", "rlcompleter", "codeop", "compileall", "py_compile",
+                "unittest",
+                "types",
+                "importlib",
+                "builtins",
+                "pprint",
+                "logging",
+                "subprocess",
+                "rich",
+                "click",
+                "typer",
+                "ctypes",
+                "shutil",
+                "timeit",
+                "code",
+                "runpy",
+                "pdb",
+                "bdb",
+                "doctest",
+                "inspect",
+                "gc",
+                "traceback",
+                "faulthandler",
+                "webbrowser",
+                "http",
+                "urllib",
+                "socket",
+                "ftplib",
+                "smtplib",
+                "telnetlib",
+                "ssl",
+                "multiprocessing",
+                "threading",
+                "concurrent",
+                "asyncio",
+                "signal",
+                "marshal",
+                "pty",
+                "tty",
+                "termios",
+                "curses",
+                "readline",
+                "rlcompleter",
+                "codeop",
+                "compileall",
+                "py_compile",
             )
             if any(mod == bm or mod.startswith(f"{bm}.") for bm in blocked_mods):
                 return False
             for alias in node.names:
                 aname = alias.name
                 if (
-                    aname in (
-                        "*", "unittest", "mock", "SimpleNamespace", "modules", "builtins", "pprint", "pformat",
-                        "stdout", "stderr", "logging", "subprocess", "rich", "click", "typer", "ctypes", "shutil",
+                    aname
+                    in (
+                        "*",
+                        "unittest",
+                        "mock",
+                        "SimpleNamespace",
+                        "modules",
+                        "builtins",
+                        "pprint",
+                        "pformat",
+                        "stdout",
+                        "stderr",
+                        "logging",
+                        "subprocess",
+                        "rich",
+                        "click",
+                        "typer",
+                        "ctypes",
+                        "shutil",
                         "input",
                     )
                     or aname.startswith("unittest.")
-                    or (mod in ("os", "posix", "sys", "io", "_io") and aname in ("write", "writev", "pwrite", "fdopen", "system", "popen", "execv", "spawnv"))
+                    or (
+                        mod in ("os", "posix", "sys", "io", "_io")
+                        and aname
+                        in ("write", "writev", "pwrite", "fdopen", "system", "popen", "execv", "spawnv")
+                    )
                 ):
                     return False
         elif isinstance(node, (ast.Global, ast.Nonlocal, ast.ClassDef, ast.AsyncFunctionDef)):
@@ -9076,7 +11482,11 @@ def _bare_arith_operand_indices(clean_text: str, fig_spans: Sequence[tuple[int, 
             continue
         before_s1 = clean_text[:s1].rstrip()
         after_e2 = clean_text[e2:].lstrip()
-        if (before_s1.endswith("(") and after_e2.startswith(")")) or before_s1.endswith(("=", "≈")) or after_e2.startswith(("=", "≈")):
+        if (
+            (before_s1.endswith("(") and after_e2.startswith(")"))
+            or before_s1.endswith(("=", "≈"))
+            or after_e2.startswith(("=", "≈"))
+        ):
             out.add(i)
             out.add(i + 1)
     return frozenset(out)
@@ -9161,12 +11571,13 @@ def _claim_subject(
                 return None
         own_words = frozenset(_WORD_ALPHA_RE.findall(own_clause.casefold()))
         pos_raw = own_clause.find(part.raw)
-        has_leading_plus = part.raw.lstrip().startswith("+") or (pos_raw > 0 and own_clause[pos_raw - 1] == "+")
+        has_leading_plus = part.raw.lstrip().startswith("+") or (
+            pos_raw > 0 and own_clause[pos_raw - 1] == "+"
+        )
         if has_leading_plus:
             is_directional_delta = True
         elif own_words & _INLINE_TARGET_DIR_WORDS:
             dir_hits = own_words & _INLINE_TARGET_DIR_WORDS
-            # L-2: Comparative adjective + noun + `of $250M` (`Higher revenue of $250M`) names a level, not a delta.
             is_comp_level = (
                 dir_hits <= {"higher", "lower", "greater", "smaller", "larger"}
                 and pos_raw >= 0
@@ -9178,7 +11589,9 @@ def _claim_subject(
                     )
                 )
             )
-            if not is_comp_level and (pos_raw < 0 or not _INLINE_LEVEL_BEFORE_TARGET_RE.search(own_clause[:pos_raw])):
+            if not is_comp_level and (
+                pos_raw < 0 or not _INLINE_LEVEL_BEFORE_TARGET_RE.search(own_clause[:pos_raw])
+            ):
                 is_directional_delta = True
     return _ClaimSubject(
         is_figure=is_figure,
@@ -9198,7 +11611,9 @@ def _claim_subject(
     )
 
 
-_SOURCE_CHANGE_CUE_WORDS = _UP | _DOWN | frozenset({"change", "changed", "delta", "growth", "yoy", "qoq", "mom"})
+_SOURCE_CHANGE_CUE_WORDS = (
+    _UP | _DOWN | frozenset({"change", "changed", "delta", "growth", "yoy", "qoq", "mom"})
+)
 
 
 def _subjects_match(subj: _ClaimSubject, hit: _HitSubject) -> bool:
@@ -9207,30 +11622,41 @@ def _subjects_match(subj: _ClaimSubject, hit: _HitSubject) -> bool:
     if not (subj.topics & hit.theirs):
         return False
     if subj.is_figure:
-        if subj.mine_dates and hit.hit_dates and not any(matching_dates(md, hit.hit_dates) for md in subj.mine_dates):
+        if (
+            subj.mine_dates
+            and hit.hit_dates
+            and not any(matching_dates(md, hit.hit_dates) for md in subj.mine_dates)
+        ):
             return False
         if subj.hard_limit != bool(hit.close_hit & _HARD_LIMIT_ROLES):
             return False
         if (hit.close_hit & _TARGET_ROLES) and not subj.has_target_or_limit:
             return False
-        if subj.is_directional_delta and not (hit.close_hit & _SOURCE_CHANGE_CUE_WORDS) and not re.search(r"(?<!\w)\+\s*[$€£¥]?\d", hit.near):
+        if (
+            subj.is_directional_delta
+            and not (hit.close_hit & _SOURCE_CHANGE_CUE_WORDS)
+            and not re.search(r"(?<!\w)\+\s*[$€£¥]?\d", hit.near)
+        ):
             return False
         for one, other in ((_UP, _DOWN), (_BELOW, _ABOVE), (_GROSS, _NET)):
             if (hit.close_hit & one) and (hit.close_hit & other):
                 return False
             for a, b in ((one, other), (other, one)):
-                if subj.close_mine & a and not subj.close_mine & b and hit.close_hit & b and not hit.close_hit & a:
+                if (
+                    subj.close_mine & a
+                    and not subj.close_mine & b
+                    and hit.close_hit & b
+                    and not hit.close_hit & a
+                ):
                     return False
     return True
 
 
-# What parts a figure from a date that belongs to another one: "$344M in FY2024 from $310M in FY2023".
 _DATE_SEP_RE = re.compile(rf"{_CLAUSE_SEP_RE.pattern}|\(|\b(?:from|to|up|down)\b", re.IGNORECASE)
-# A figure given only to compare with, whose period need not be the sentence's: "up from $310M", "$310M a year earlier".
 _COMPARED_RE = re.compile(
-    r"\b(?:from|versus|vs|against|compared|than|prior|previous|previously|earlier|last|ago|year-ago|preceding|respectively)\b", re.IGNORECASE
+    r"\b(?:from|versus|vs|against|compared|than|prior|previous|previously|earlier|last|ago|year-ago|preceding|respectively)\b",
+    re.IGNORECASE,
 )
-# A date that places an event rather than a figure: "after the Q3 acquisition", "matures in 2027", "by 2027".
 _EVENT_DATE_RE = re.compile(
     r"\b(?:after|following|since|before|until|through|by|ahead\s+of|due|matur\w*|expir\w*|dated|signed|clos\w*|effective)"
     r"(?:\s+(?:in|on|at|of|the|end|mid)){0,3}\s*$",
@@ -9246,8 +11672,10 @@ def _bind_dates(
     placed = [(d, sp) for d, sp in dates if not _EVENT_DATE_RE.search(text[max(0, sp[0] - 40) : sp[0]])]
     if not placed:
         return [()] * len(fig_spans)
-    # Figures and runs of dates in reading order.
-    marks = sorted([(*sp, i, None) for i, sp in enumerate(fig_spans) if sp[0] >= 0] + [(*sp, -1, d) for d, sp in placed], key=lambda m: m[:2])
+    marks = sorted(
+        [(*sp, i, None) for i, sp in enumerate(fig_spans) if sp[0] >= 0] + [(*sp, -1, d) for d, sp in placed],
+        key=lambda m: m[:2],
+    )
     runs: list[list[tuple[int, int, int, DateMention | None]]] = []
     for m in marks:
         if runs and (runs[-1][-1][3] is None) == (m[3] is None):
@@ -9259,7 +11687,7 @@ def _bind_dates(
         if run[0][3] is not None:
             continue
         before, after = runs[r - 1] if r else [], runs[r + 1] if r + 1 < len(runs) else []
-        for near in (before, after):  # "$310M and $344M in FY2023 and FY2024": one date each, in order
+        for near in (before, after):
             if len(near) == len(run) > 1 and not (before and after):
                 for m, d in zip(run, near, strict=True):
                     out[m[2]] = (d[3],)
@@ -9268,7 +11696,9 @@ def _bind_dates(
             prev, nxt = tuple(d[3] for d in before), tuple(d[3] for d in after)
             for k, m in enumerate(run):
                 gap = text[run[k - 1][1] if k else (before[-1][1] if before else 0) : m[0]]
-                tail = text[m[1] : run[k + 1][0] if k + 1 < len(run) else (after[0][0] if after else len(text))]
+                tail = text[
+                    m[1] : run[k + 1][0] if k + 1 < len(run) else (after[0][0] if after else len(text))
+                ]
                 ends_clean = k == len(run) - 1 and bool(nxt) and not _DATE_SEP_RE.search(tail)
                 starts_clean = k == 0 and bool(prev) and not _DATE_SEP_RE.search(gap)
                 if ends_clean and not starts_clean:
@@ -9277,7 +11707,9 @@ def _bind_dates(
                     out[m[2]] = prev
                 elif starts_clean:
                     out[m[2]] = prev + nxt
-                elif not _COMPARED_RE.search(gap) and not _COMPARED_RE.search(_CLAUSE_SEP_RE.split(tail, maxsplit=1)[0]):
+                elif not _COMPARED_RE.search(gap) and not _COMPARED_RE.search(
+                    _CLAUSE_SEP_RE.split(tail, maxsplit=1)[0]
+                ):
                     out[m[2]] = prev or nxt
     return out
 
@@ -9294,7 +11726,13 @@ def _may_be_same_period(a: DateMention, b: DateMention) -> bool:
 
     if a.either_order or b.either_order:
         return a.year is None or b.year is None or a.year == b.year
-    pairs = ((a.year, b.year), (half(a), half(b)), (quarter(a), quarter(b)), (a.month, b.month), (a.day, b.day))
+    pairs = (
+        (a.year, b.year),
+        (half(a), half(b)),
+        (quarter(a), quarter(b)),
+        (a.month, b.month),
+        (a.day, b.day),
+    )
     return all(x is None or y is None or x == y for x, y in pairs)
 
 
@@ -9334,25 +11772,46 @@ def _part_of_the_year(
 ) -> bool:
     """Whether the claim gives its figure for a year and the source only for a part of it: a quarter, a half, a month, the
     year so far. "Q2 2027" is in 2027, but the revenue of one is not the revenue of the other."""
-    if not subj.bound_dates or any(_date_granularity(d) != "year" for d in subj.bound_dates) or _text_has_non_annual_period(subj.near):
+    if (
+        not subj.bound_dates
+        or any(_date_granularity(d) != "year" for d in subj.bound_dates)
+        or _text_has_non_annual_period(subj.near)
+    ):
         return False
     cell = _in_table(p, hit)
     if cell is not None:
-        col = cell.columns[cell.col_index] if cell.col_index is not None and cell.col_index < len(cell.columns) else ""
-        above = () if _FULL_YEAR_POS_RE.search(col) else p.table_block_info(hit.start, cell.row_label, deadline=deadline)[3]
-        return any(_text_has_non_annual_period(x, is_scope_header=True) for x in (col, cell.row_label) if x) or any(
-            _INLINE_SUBANNUAL_WORD_RE.search(x) or (_DURATION_UNIT_RE.search(x) and _text_has_non_annual_period(x)) for x in above
+        col = (
+            cell.columns[cell.col_index]
+            if cell.col_index is not None and cell.col_index < len(cell.columns)
+            else ""
+        )
+        above = (
+            ()
+            if _FULL_YEAR_POS_RE.search(col)
+            else p.table_block_info(hit.start, cell.row_label, deadline=deadline)[3]
+        )
+        return any(
+            _text_has_non_annual_period(x, is_scope_header=True) for x in (col, cell.row_label) if x
+        ) or any(
+            _INLINE_SUBANNUAL_WORD_RE.search(x)
+            or (_DURATION_UNIT_RE.search(x) and _text_has_non_annual_period(x))
+            for x in above
         )
     theirs, lo = _sentence_dates(p, hit)
     text = p.source.text
     said = info.near
-    if not any(e <= hit.start for _, e in p.other_figs[bisect_left(p.other_fig_starts, lo) : bisect_left(p.other_fig_starts, hit.start)]):
-        said = f"{text[lo : hit.start]} {said}"  # what the sentence opens with: "For the quarter ended June 30, 2024, ..."
+    if not any(
+        e <= hit.start
+        for _, e in p.other_figs[
+            bisect_left(p.other_fig_starts, lo) : bisect_left(p.other_fig_starts, hit.start)
+        ]
+    ):
+        said = f"{text[lo : hit.start]} {said}"
     whole_year = any(_date_granularity(d) == "year" for d in theirs)
     for d in theirs:
         if d.raw not in said:
             said = f"{said} {text[max(lo, d.start - 30) : d.end]}"
-    if whole_year:  # "On March 3, 2025, Northwind reported FY2024 revenue of $344M": the day is that of the report
+    if whole_year:
         for d in dates_in(said):
             if d.day is not None:
                 said = said.replace(d.raw, " ")
@@ -9360,23 +11819,38 @@ def _part_of_the_year(
 
 
 _MOVE_BEFORE_RE = re.compile(
-    r"\b(?:" + "|".join(sorted(_UP | _DOWN | {"reduced", "reduction", "cut", "raised", "changed", "went", "moved", "improving", "swung"})) + r")\b",
+    r"\b(?:"
+    + "|".join(
+        sorted(
+            _UP
+            | _DOWN
+            | {"reduced", "reduction", "cut", "raised", "changed", "went", "moved", "improving", "swung"}
+        )
+    )
+    + r")\b",
     re.IGNORECASE,
 )
 _LOW_END_RE = re.compile(r"\b(?:low|lower|bottom|minimum|at\s+least|starting|from)\b", re.IGNORECASE)
-_HIGH_END_RE = re.compile(r"\b(?:high|higher|upper|top|maximum|at\s+most|up\s+to|as\s+much\s+as)\b", re.IGNORECASE)
+_HIGH_END_RE = re.compile(
+    r"\b(?:high|higher|upper|top|maximum|at\s+most|up\s+to|as\s+much\s+as)\b", re.IGNORECASE
+)
 _BOUND_BEFORE_RE = re.compile(
     r"(?:(?<![-=<>\w/\"'])(?P<over>>=?|≥)|(?P<under><=?|≤|\b(?:up\s+to|as\s+(?:much|many|high)\s+as))|(?P<about>[~≈∼±]))\s*[(\[]?\s*$",
     re.IGNORECASE,
 )
 _OVER_AFTER_RE = re.compile(r"\+(?!\s?[\d$€£(])")
 _BOUND_WORDS = {
-    "over": re.compile(r"[>≥]|\d\w*%?\+(?!\s?[\d$€£(])|\b(?:over|above|(?:more|greater|higher)\s+than|at\s+least|exceed\w*|or\s+more|minimum|floor)\b", re.IGNORECASE),
+    "over": re.compile(
+        r"[>≥]|\d\w*%?\+(?!\s?[\d$€£(])|\b(?:over|above|(?:more|greater|higher)\s+than|at\s+least|exceed\w*|or\s+more|minimum|floor)\b",
+        re.IGNORECASE,
+    ),
     "under": re.compile(
         r"[<≤]|\b(?:up\s+to|as\s+(?:much|many|high)\s+as|under|below|(?:less|lower|(?:no|not)\s+more)\s+than|at\s+most|or\s+less|maximum|cap(?:ped)?)\b",
         re.IGNORECASE,
     ),
-    "about": re.compile(r"[~≈∼±]|\b(?:about|around|approx\w*|roughly|circa|nearly|almost|some)\b|\bca?\.", re.IGNORECASE),
+    "about": re.compile(
+        r"[~≈∼±]|\b(?:about|around|approx\w*|roughly|circa|nearly|almost|some)\b|\bca?\.", re.IGNORECASE
+    ),
 }
 
 
@@ -9403,7 +11877,11 @@ def _is_range(text: str, a: tuple[int, int], b: tuple[int, int]) -> bool:
 def _range_ends(text: str, spans: Sequence[tuple[int, int]], kinds: Sequence[str]) -> list[int]:
     out = [0] * len(spans)
     for i in range(len(spans) - 1):
-        if 0 <= spans[i][1] <= spans[i + 1][0] and kinds[i] == kinds[i + 1] and _is_range(text, spans[i], spans[i + 1]):
+        if (
+            0 <= spans[i][1] <= spans[i + 1][0]
+            and kinds[i] == kinds[i + 1]
+            and _is_range(text, spans[i], spans[i + 1])
+        ):
             out[i], out[i + 1] = 1, 2
     return out
 
@@ -9413,7 +11891,9 @@ def _same_looseness(subj: _ClaimSubject, p: ReadySource, hit: Figure) -> bool:
     the same of its own."""
     text = p.source.text
     said = _BOUND_BEFORE_RE.search(text[max(0, hit.start - 14) : hit.start])
-    if said and not (said.lastgroup == "over" and not text[text.rfind("\n", 0, hit.start) + 1 : hit.start].strip(" >")):  # a quoted line
+    if said and not (
+        said.lastgroup == "over" and not text[text.rfind("\n", 0, hit.start) + 1 : hit.start].strip(" >")
+    ):
         if said.lastgroup not in subj.bounds:
             return False
     elif _OVER_AFTER_RE.match(text, hit.end) and "over" not in subj.bounds:
@@ -9428,12 +11908,13 @@ def _same_looseness(subj: _ClaimSubject, p: ReadySource, hit: Figure) -> bool:
         return end == subj.range_end or not end
     if _LOW_END_RE.search(subj.near) or _HIGH_END_RE.search(subj.near):
         return bool((_LOW_END_RE if end == 1 else _HIGH_END_RE).search(subj.near))
-    return bool(subj.close_mine & _TARGET_ROLES)  # "Target leverage is 3.0x", of "3.0 to 3.5x"
+    return bool(subj.close_mine & _TARGET_ROLES)
 
 
 _VERSUS_RE = re.compile(r"\b(?:versus|vs\.?|v\.?)\s+(?:(?:a|an|the|only|just)\s+)?$", re.IGNORECASE)
-_NAMED_NEXT_RE = re.compile(r"\s+(?!(?:in|at|for|on|as|a|the|and|or|but|by|of|last|prior|previously|FY|Q|H)\b)[A-Za-z]{3}")
-# What a source says further on to take its figure back, or to say on what basis it holds.
+_NAMED_NEXT_RE = re.compile(
+    r"\s+(?!(?:in|at|for|on|as|a|the|and|or|but|by|of|last|prior|previously|FY|Q|H)\b)[A-Za-z]{3}"
+)
 _TAKEN_BACK_RE = re.compile(
     r"\b(?:(?:before|prior\s+to|pending|subject\s+to)\s+(?:(?:the|any|its|an?)\s+)?(?:restat|adjust|revis|correct|audit|reclassif|tax)\w*"
     r"|but\s+(?:the\s+)?(?:actual|real|true|correct|final|restated|revised|audited)\b|rumou?r\w*|alleged\w*|erroneous\w*|incorrect\w*|mistaken\w*"
@@ -9452,7 +11933,7 @@ def _stands_for_itself(subj: _ClaimSubject, p: ReadySource, hit: Figure) -> bool
     set_against = (
         not subj.compared
         and _VERSUS_RE.search(text[max(0, hit.start - 20) : hit.start])
-        and not _NAMED_NEXT_RE.match(text, hit.end)  # "versus the $25.0M floor" says what it is
+        and not _NAMED_NEXT_RE.match(text, hit.end)
     )
     if set_against and not (subj.bound_dates and _sentence_dates(p, hit)[0]):
         return False
@@ -9462,12 +11943,12 @@ def _stands_for_itself(subj: _ClaimSubject, p: ReadySource, hit: Figure) -> bool
     nxt = bisect_left(p.other_fig_starts, hit.end)
     if nxt < len(p.other_fig_starts):
         end = min(end, p.other_fig_starts[nxt])
-    return all(m[0].casefold() in subj.near.casefold() for m in _TAKEN_BACK_RE.finditer(text, hit.end, max(hit.end, end)))
+    return all(
+        m[0].casefold() in subj.near.casefold()
+        for m in _TAKEN_BACK_RE.finditer(text, hit.end, max(hit.end, end))
+    )
 
 
-# ---------------------------------------------------------------- the sheet a figure stands on
-
-# What a sheet's name says about every figure on it. A claim has to say the same.
 _SHEET_QUALIFIERS = {
     name: re.compile(rf"\b(?:{words})\b")
     for name, words in {
@@ -9496,20 +11977,17 @@ _SHEET_QUALIFIERS = {
         "ntm": r"ntm",
     }.items()
 }
-# These a column of actual figures on the same sheet is free of.
 _NOT_YET_REAL = frozenset(
     {"budget", "plan", "forecast", "guidance", "target", "consensus", "assumed", "downside", "upside", "stress", "bear", "bull",
      "base case", "case"}
 )  # fmt: skip
 _ACTUAL_RE = re.compile(r"\b(?:actuals?|reported)\b|\b(?:FY|CY)?\s?['’]?(?:19|20)?\d\dA\b", re.IGNORECASE)
-# "Above budget" compares with the budget; it doesn't say that the figure is budgeted. "Under the budget, ..." does.
 _SHEET_COMPARED_RE = re.compile(
     r"\b(?:above|below|over|(?<=.)under|versus|vs|against|than|ahead of|behind|short of|beat|beats|beating"
     r"|missed|misses|missing|met|exceed(?:s|ed|ing)?|in line with|compared (?:to|with)|relative to)"
     r"(?: (?:the|its|our|their|a|management|company|s|initial|original|full|year|annual|fy|\d+))* "
     r"(?:budget|plan|forecast|estimates?|expectations?|outlook|guidance|targets?|consensus|street|peers?|comps|sector|industry|prior|previous)\b"
 )
-# Names of sheets that say what kind of table it is, not whose or which figures.
 _PLAIN_SHEET_WORDS = (
     _METRICS
     | _FINANCIAL_NOUNS
@@ -9518,12 +11996,12 @@ _PLAIN_SHEET_WORDS = (
         input inputs structure covenants returns dashboard financials financial historical historicals actual actuals reported
         results total notes note schedule schedules table tables sources uses metrics working key figures stats statistics and of the
         for main page chart charts bridge detail details calc calcs company annual lbo dcf wacc irr ratio ratios tab export
-        extract report value values capitalization capitalisation cap position years yearly fy cy profile""".split()  # noqa: SIM905
+        extract report value values capitalization capitalisation cap position years yearly fy cy profile""".split()
     )
 )
 
 
-_UNDOTTED_RE = re.compile(r"\b([A-Z])\.([A-Z])\b\.?")  # "U.S." is the sheet US
+_UNDOTTED_RE = re.compile(r"\b([A-Z])\.([A-Z])\b\.?")
 _CURRENCY_SIGNS = {"usd": "$", "eur": "€", "gbp": "£"}
 
 
@@ -9549,23 +12027,32 @@ def _sheet_scope(sheet: str) -> tuple[frozenset[str], bool, tuple[DateMention, .
     """Its qualifiers, whether it covers less than a year, its dates and what else it names."""
     words = _sheet_words(sheet)
     said = frozenset(name for name, rx in _SHEET_QUALIFIERS.items() if rx.search(words))
-    return said, _text_has_non_annual_period(sheet, is_scope_header=True), tuple(dates_in(sheet)), _sheet_scope_left(sheet)
+    return (
+        said,
+        _text_has_non_annual_period(sheet, is_scope_header=True),
+        tuple(dates_in(sheet)),
+        _sheet_scope_left(sheet),
+    )
 
 
 def _sheets_named(text: str, sheets: Iterable[str]) -> tuple[set[str], bool]:
     """The sheets of a workbook ``text`` names, and whether it takes two of them together ("US and EU revenue")."""
-    rows = {s.casefold(): s for s in sheets if len(s) > 1 and (_sheet_scope(s)[3] or s.casefold() in ("reported", "fy"))}
+    rows = {
+        s.casefold(): s
+        for s in sheets
+        if len(s) > 1 and (_sheet_scope(s)[3] or s.casefold() in ("reported", "fy"))
+    }
     if not rows:
         return set(), False
     text = _UNDOTTED_RE.sub(r"\1\2", text)
     pats = [
-        # "us" is a pronoun, and the FY of "FY 2024" isn't a sheet.
         (rf"{re.escape(s)}(?!\s*['’]?\d)" if len(s) <= 3 and s.isupper() else rf"(?i:{re.escape(s)})")
         for s in sorted(rows.values(), key=len, reverse=True)
     ]
     hits = list(re.finditer(rf"(?<!\w)(?:{'|'.join(pats)})(?!\w)", text))
     joined = any(
-        a[0].casefold() != b[0].casefold() and re.fullmatch(r"\s*(?:,|&|/|\+|,?\s*\band\b|\bplus\b)\s*(?:the\s+)?", text[a.end() : b.start()])
+        a[0].casefold() != b[0].casefold()
+        and re.fullmatch(r"\s*(?:,|&|/|\+|,?\s*\band\b|\bplus\b)\s*(?:the\s+)?", text[a.end() : b.start()])
         for a, b in pairwise(hits)
     )
     return {m[0].casefold() for m in hits}, joined
@@ -9610,13 +12097,16 @@ def _other_sheet_differs(p: ReadySource, hit: Figure, sheet: str) -> bool:
     return any(figs and not any(agree(hit, f) for f in figs) for figs in theirs.values())
 
 
-def _sheet_scope_unsaid(left: str, subj: _ClaimSubject, p: ReadySource, near: str, about: frozenset[str]) -> bool:
+def _sheet_scope_unsaid(
+    left: str, subj: _ClaimSubject, p: ReadySource, near: str, about: frozenset[str]
+) -> bool:
     """Whether the sheet is about something the claim doesn't mention: "US", "Retail", "Contoso"."""
     whole = _UNDOTTED_RE.sub(r"\1\2", subj.whole)
     exact = set(re.findall(r"\w+", whole))
     known = {*_sheet_words(whole).split(), *_sheet_words(near).split(), *words_of(p.source.title), *about}
     return any(
-        not (w.upper() in exact or (len(w) > 3 and w in known) or _CURRENCY_SIGNS.get(w, "\0") in whole) for w in left.split()
+        not (w.upper() in exact or (len(w) > 3 and w in known) or _CURRENCY_SIGNS.get(w, "\0") in whole)
+        for w in left.split()
     )
 
 
@@ -9632,10 +12122,13 @@ def _sheet_adds(
     if _ACTUAL_RE.search(info.near):
         quals -= _NOT_YET_REAL
     if "peers" in quals and names_in(info.near) & set(_sheet_words(subj.near).split()):
-        quals -= {"peers"}  # the claim names the peer itself
+        quals -= {"peers"}
     near = _SHEET_COMPARED_RE.sub(" ", _sheet_words(subj.near))
-    # "In the downside case, revenue was $250M": what the claim opens with holds for its first figure at least.
-    opening = _SHEET_COMPARED_RE.sub(" ", _sheet_words(subj.whole[: subj.claim_span[0]])) if subj.claim_span[0] > 0 else ""
+    opening = (
+        _SHEET_COMPARED_RE.sub(" ", _sheet_words(subj.whole[: subj.claim_span[0]]))
+        if subj.claim_span[0] > 0
+        else ""
+    )
     if re.search(r"\d", re.sub(r"\b(?:fy|cy|q|h)? ?(?:19|20)?\d\d?\b", "", opening)):
         opening = ""
     if quals and _ACTUAL_RE.search(subj.near):
@@ -9644,8 +12137,11 @@ def _sheet_adds(
     for name in quals:
         if name == "case" and quals & {"downside", "upside", "stress", "bear", "bull", "base case"}:
             continue
-        # Which case it is matters: "Lender case" isn't any case.
-        rxs = [re.compile(rf"\b{re.escape(w)}\b") for w in _sheet_words(sheet).split()] if name == "case" else [_SHEET_QUALIFIERS[name]]
+        rxs = (
+            [re.compile(rf"\b{re.escape(w)}\b") for w in _sheet_words(sheet).split()]
+            if name == "case"
+            else [_SHEET_QUALIFIERS[name]]
+        )
         if all(rx.search(near) for rx in rxs):
             continue
         if not all(rx.search(opening) for rx in rxs):
@@ -9659,7 +12155,12 @@ def _sheet_adds(
             return None
         if not parts and not _text_has_non_annual_period(subj.near):
             return None
-    if sheet_dates and not own_dates and said_dates and not any(matching_dates(d, sheet_dates) for d in said_dates):
+    if (
+        sheet_dates
+        and not own_dates
+        and said_dates
+        and not any(matching_dates(d, sheet_dates) for d in said_dates)
+    ):
         return None
     named, joined = _named_for(subj, p)
     if joined or (named and named != {sheet.casefold()}):
@@ -9674,9 +12175,12 @@ def _sheet_adds(
 
 
 def _mixes_sheets(
-    matched: Sequence[tuple[Figure, _ClaimSubject, EvidenceRef, _HitRef]], passages: Sequence[ReadySource], *,
-    about: frozenset[str], deadline: float | None,
-) -> bool:  # fmt: skip
+    matched: Sequence[tuple[Figure, _ClaimSubject, EvidenceRef, _HitRef]],
+    passages: Sequence[ReadySource],
+    *,
+    about: frozenset[str],
+    deadline: float | None,
+) -> bool:
     """Whether the figures of one claim come from sheets that don't belong together, such as US and EU, with the claim
     not saying so. Revenue from the P&L and debt from the balance sheet do."""
     by_doc: dict[str, list[tuple[Figure, _ClaimSubject, ReadySource, str, str]]] = {}
@@ -9692,11 +12196,18 @@ def _mixes_sheets(
         for _, _, _, sheet, row in hits:
             rows.setdefault(row, set()).add(sheet.casefold())
         dated = all(_sheet_scope(h[3])[2] for h in hits)
-        if not any(_sheet_scope(h[3])[3] for h in hits) and (dated or all(len(s) == 1 for s in rows.values())):
+        if not any(_sheet_scope(h[3])[3] for h in hits) and (
+            dated or all(len(s) == 1 for s in rows.values())
+        ):
             continue
-        # The first match may be on another sheet although one sheet has them all.
-        one_sheet = ([p for p in passages if p.source.doc == doc and _base_sheet_name(p.source.sheet).casefold() == s] for s in sorted(sheets))
-        if not any(all(_find_figure(h[0], h[1], ps, about=about, deadline=deadline)[0] for h in hits) for ps in one_sheet):
+        one_sheet = (
+            [p for p in passages if p.source.doc == doc and _base_sheet_name(p.source.sheet).casefold() == s]
+            for s in sorted(sheets)
+        )
+        if not any(
+            all(_find_figure(h[0], h[1], ps, about=about, deadline=deadline)[0] for h in hits)
+            for ps in one_sheet
+        ):
             return True
     return False
 
@@ -9718,42 +12229,72 @@ def _same_thing(
         lo = max((m.end() for m in _SENT_BREAK_RE.finditer(text, lo, hit.start)), default=lo)
         stop = _SENT_STOP_RE.search(text, hit.end, hi)
         hi = stop.end() if stop else hi
-        spans, starts = (p.other_figs, p.other_fig_starts) if subj.is_figure else (p.other_dates, p.other_date_starts)
-        inside = [x for x in spans[bisect_left(starts, lo) : bisect_left(starts, hi)] if x[1] <= hit.start or x[0] >= hit.end]
-        other_spans, other_starts = (p.other_dates, p.other_date_starts) if subj.is_figure else (p.other_figs, p.other_fig_starts)
-        also = [x for x in other_spans[bisect_left(other_starts, lo) : bisect_left(other_starts, hi)] if x[1] <= hit.start or x[0] >= hit.end]
-        # What the sentence opens with is its subject for every figure in it; what stands by another figure is that one's.
-        more = text[lo : inside[0][0]] if inside and inside[0][0] < hit.start else text[lo:hit.end]
+        spans, starts = (
+            (p.other_figs, p.other_fig_starts) if subj.is_figure else (p.other_dates, p.other_date_starts)
+        )
+        inside = [
+            x
+            for x in spans[bisect_left(starts, lo) : bisect_left(starts, hi)]
+            if x[1] <= hit.start or x[0] >= hit.end
+        ]
+        other_spans, other_starts = (
+            (p.other_dates, p.other_date_starts) if subj.is_figure else (p.other_figs, p.other_fig_starts)
+        )
+        also = [
+            x
+            for x in other_spans[bisect_left(other_starts, lo) : bisect_left(other_starts, hi)]
+            if x[1] <= hit.start or x[0] >= hit.end
+        ]
+        more = text[lo : inside[0][0]] if inside and inside[0][0] < hit.start else text[lo : hit.end]
         next_one = min((s for s, _ in (*inside, *also) if s >= hit.end), default=hi)
         if not inside:
             more = text[lo:hi]
         after = text[hit.end : next_one]
         ended = [e for _, e in inside if e <= hit.start]
-        own = re.split(r"[,;|]|\b(?:against|versus|vs\.?)\b", text[max(ended) if ended else lo : hit.start], flags=re.IGNORECASE)[-1]
-        told = "" if text[hit.start : hit.end].endswith(")") else told_after(after, more_figures=next_one < hi)
+        own = re.split(
+            r"[,;|]|\b(?:against|versus|vs\.?)\b",
+            text[max(ended) if ended else lo : hit.start],
+            flags=re.IGNORECASE,
+        )[-1]
+        told = (
+            "" if text[hit.start : hit.end].endswith(")") else told_after(after, more_figures=next_one < hi)
+        )
     else:
         after = told = ""
         own = info.near
     mine = subj.near
     if not same_name(
-        mine, info.near, about=about, source=text, title=p.source.title, at=lo if in_table else hit.start, after=after,
+        mine,
+        info.near,
+        about=about,
+        source=text,
+        title=p.source.title,
+        at=lo if in_table else hit.start,
+        after=after,
         in_table=in_table,
-    ):  # fmt: skip
+    ):
         return False
     earlier = text[max(0, lo - 400) : lo].rstrip()
     earlier = earlier[max((m.end() for m in _SENT_BREAK_RE.finditer(earlier)), default=0) :]
     if whom := names_in(mine) | about | owners_in(mine):
-        # "Northwind" for "Northwind Logistics", when that is whom the document is about.
         known = whom | (beside(f"{more}\n{info.near}", whom) & words_of(p.source.title))
     else:
         title_words = words_of(p.source.title)
         known = beside(f"{more}\n{info.near}", names_in(f"{more}\n{info.near}", sure=True)) | (
             names_in(f"{more}\n{info.near}") & title_words
-        )  # same_name has made sure there is nobody else it could be
+        )
     return same_metric(
-        mine, info.near, more=f"{more} {sheet_adds}" if sheet_adds else more, earlier="" if in_table else earlier, before=text[lo : hit.start],
-        after=text[hit.end : hi], own=own, told=told, ignore=names_in(mine), known=known,
-    )  # fmt: skip
+        mine,
+        info.near,
+        more=f"{more} {sheet_adds}" if sheet_adds else more,
+        earlier="" if in_table else earlier,
+        before=text[lo : hit.start],
+        after=text[hit.end : hi],
+        own=own,
+        told=told,
+        ignore=names_in(mine),
+        known=known,
+    )
 
 
 def _around(text: str, at: int, length: int, before: int, after: int) -> str:
@@ -9797,9 +12338,14 @@ def snippet(text: str, start: int, end: int, room: int = 220) -> str:
 
 def ref_for(s: Source, quote: str) -> EvidenceRef:
     return EvidenceRef(
-        server=s.server, object_ref=s.object_ref[:300], task_id=s.task_id, artifact_id=s.artifact_id, page=s.page,
-        sheet=s.sheet, quote=quote[:1000],
-    )  # fmt: skip
+        server=s.server,
+        object_ref=s.object_ref[:300],
+        task_id=s.task_id,
+        artifact_id=s.artifact_id,
+        page=s.page,
+        sheet=s.sheet,
+        quote=quote[:1000],
+    )
 
 
 def dedupe(refs: Iterable[EvidenceRef], limit: int = 8) -> list[EvidenceRef]:
@@ -9812,9 +12358,6 @@ def dedupe(refs: Iterable[EvidenceRef], limit: int = 8) -> list[EvidenceRef]:
         out = [o for o in out if not (o in same and o.quote in r.quote)]
         out.append(r)
     return out[:limit]
-
-
-# ---------------------------------------------------------------- re-checking what the agent proposed
 
 
 def _quote_figures_and_cols(quote: str, row_ctx: TableRowContext | None) -> list[tuple[Figure, str]]:
@@ -9878,7 +12421,9 @@ def _covers(
                 matched_col_dates.extend(d for col in ctx.columns for d in dates_in(col))
     all_dates = quote_dates + matched_col_dates
     others = sum(not matching_dates(d, all_dates) for d in claim.dates)
-    others += sum(not any(match_quote(q, s) in ("exact", "close") for s, _, _ in parsed) for q in claim.quotes)
+    others += sum(
+        not any(match_quote(q, s) in ("exact", "close") for s, _, _ in parsed) for q in claim.quotes
+    )
     return missing, others
 
 
@@ -9929,7 +12474,9 @@ def recheck(claim: Claim, proposed: dict[str, Any], locate) -> Finding:
                 this_col_dates.extend(dates_in(matched_pair[1]))
             name = str(i.get("name") or "")
             inputs[name] = value[0]
-            shown.append({"name": name, "value": str(i["value"])[:60], "evidence": ref.model_dump(exclude_none=True)})
+            shown.append(
+                {"name": name, "value": str(i["value"])[:60], "evidence": ref.model_dump(exclude_none=True)}
+            )
             used.append(ref)
             used_ctxs.append(row_ctx)
         else:
@@ -9941,21 +12488,24 @@ def recheck(claim: Claim, proposed: dict[str, Any], locate) -> Finding:
                 if v.kind == "percent":
                     sv = v.value / Decimal(100)
                     scaled_vals[k] = sv
-                    scaled_inputs[k] = replace(v, value=sv, kind="amount", has_unit=False, step=v.step / Decimal(100))
+                    scaled_inputs[k] = replace(
+                        v, value=sv, kind="amount", has_unit=False, step=v.step / Decimal(100)
+                    )
                 elif v.kind == "bps":
                     sv = v.value / Decimal(10_000)
                     scaled_vals[k] = sv
-                    scaled_inputs[k] = replace(v, value=sv, kind="amount", has_unit=False, step=v.step / Decimal(10_000))
+                    scaled_inputs[k] = replace(
+                        v, value=sv, kind="amount", has_unit=False, step=v.step / Decimal(10_000)
+                    )
                 else:
                     scaled_vals[k] = v.value
                     scaled_inputs[k] = v
-            # M-5: Per-variable dimensional analysis of percent/bps scaling across every additive term in `expr`.
-            # Prevents one `/100` from disabling scaling on another percent input (`a*b*m/100`, `a*b + a*m/100`, `a*b/100*100`).
             try:
                 etree = ast.parse(expr.strip(), mode="eval").body
                 pct_exp, dim_valid, has_pct, has_explicit_scale = _analyze_pct_dimensions(etree, inputs)
                 has_mul_div = any(
-                    isinstance(n, ast.BinOp) and isinstance(n.op, (ast.Mult, ast.Div, ast.Pow)) for n in ast.walk(etree)
+                    isinstance(n, ast.BinOp) and isinstance(n.op, (ast.Mult, ast.Div, ast.Pow))
+                    for n in ast.walk(etree)
                 )
             except SyntaxError:
                 pct_exp, dim_valid, has_pct, has_explicit_scale, has_mul_div = 0, True, False, False, False
@@ -9998,7 +12548,15 @@ def recheck(claim: Claim, proposed: dict[str, Any], locate) -> Finding:
                             break
                     res_val = raw_result
                     ev_in = inputs
-                if _equals(f, res_val, ev_in, expr, [r.quote for r in used], used_ctxs, percent_inputs_scaled=pct_scaled_flag):
+                if _equals(
+                    f,
+                    res_val,
+                    ev_in,
+                    expr,
+                    [r.quote for r in used],
+                    used_ctxs,
+                    percent_inputs_scaled=pct_scaled_flag,
+                ):
                     hits.append(f)
                     if matched_result is None:
                         matched_result = res_val
@@ -10010,9 +12568,17 @@ def recheck(claim: Claim, proposed: dict[str, Any], locate) -> Finding:
                     problem = "The calculation's percentage scaling doesn't match its inputs."
                 else:
                     shown_res = scaled_result if scaled_result is not None else raw_result
-                    problem = f"The inputs give {_show(shown_res)}, not the figure in the answer." if shown_res is not None else "The calculation couldn't be confirmed."
+                    problem = (
+                        f"The inputs give {_show(shown_res)}, not the figure in the answer."
+                        if shown_res is not None
+                        else "The calculation couldn't be confirmed."
+                    )
                 continue
-            result = matched_result if matched_result is not None else (scaled_result if scaled_result is not None else raw_result)
+            result = (
+                matched_result
+                if matched_result is not None
+                else (scaled_result if scaled_result is not None else raw_result)
+            )
             assert result is not None
             missing = [f for f in missing if f not in hits]
             refs.extend(used)
@@ -10022,23 +12588,37 @@ def recheck(claim: Claim, proposed: dict[str, Any], locate) -> Finding:
                 {"figure": hits[0].raw, "expression": expr[:300], "inputs": shown, "result": _show(result)}
             )
     if worked and others:
-        # Re-check date coverage now that calculation input table columns are confirmed too.
         _, others = _covers(claim, ref_ctxs, extra_col_dates=calc_col_dates)
     if claim.kind == "statement" and not claim.parts:
         if not refs:
             return Finding("unsupported", "agent", note="No passage behind this was found in the sources.")
-        return Finding("partial" if said == "partly_supported" else "supported", "agent", dedupe(refs), note=reason)
+        return Finding(
+            "partial" if said == "partly_supported" else "supported", "agent", dedupe(refs), note=reason
+        )
     if not missing and not others and said != "partly_supported":
         return Finding("calculated" if worked else "supported", "agent", dedupe(refs), worked, reason)
     if refs and (len(missing) + others < claim.parts or said == "partly_supported"):
         lacking = ", ".join(f.raw for f in missing[:3])
-        note = problem or (f"Not found in a source: {lacking}." if lacking else reason) or "Only part of this was found."
+        note = (
+            problem
+            or (f"Not found in a source: {lacking}." if lacking else reason)
+            or "Only part of this was found."
+        )
         return Finding("partial", "agent", dedupe(refs), worked, note)
-    return Finding("unsupported", "agent", dedupe(refs), note=problem or "No passage behind this was found in the sources.")
+    return Finding(
+        "unsupported",
+        "agent",
+        dedupe(refs),
+        note=problem or "No passage behind this was found in the sources.",
+    )
 
 
 def _scale_const_exp(node: ast.AST) -> int | None:
-    if isinstance(node, ast.Constant) and not isinstance(node.value, bool) and isinstance(node.value, (int, float)):
+    if (
+        isinstance(node, ast.Constant)
+        and not isinstance(node.value, bool)
+        and isinstance(node.value, (int, float))
+    ):
         if node.value in (100, 100.0):
             return 2
         if node.value in (10_000, 10_000.0):
@@ -10074,7 +12654,6 @@ def _analyze_pct_dimensions(node: ast.AST, inputs: Mapping[str, Figure]) -> tupl
         if isinstance(node.op, (ast.Add, ast.Sub)):
             if le == re_:
                 return le, True, hp, hs
-            # Allow `100 - pct` / `pct - 100` (100 percentage points) and `0 +/- x`.
             l_num, r_num = _num_literal(node.left), _num_literal(node.right)
             if l_num == 0:
                 return re_, True, hp, hs
@@ -10128,8 +12707,6 @@ def _analyze_pct_dimensions(node: ast.AST, inputs: Mapping[str, Figure]) -> tupl
             if av and ae % 2 == 0:
                 return ae // 2, True, ap, as_
             return 0, False, ap, as_
-    # M2 (fail closed): Propagate `has_pct` and `has_explicit_scale` across ANY unknown subtree so a percent input
-    # inside an unrecognised call can NEVER fall through to raw unscaled evaluation!
     sub_vals = [_analyze_pct_dimensions(ch, inputs) for ch in ast.iter_child_nodes(node)]
     return 0, False, any(x[2] for x in sub_vals), any(x[3] for x in sub_vals)
 
@@ -10163,14 +12740,25 @@ def _equals(
             has_ratio = any(isinstance(n, ast.BinOp) and isinstance(n.op, (ast.Div, ast.Pow)) for n in nodes)
         except SyntaxError:
             has_100, has_ratio = True, False
-        all_fractions = all(not v.has_unit and not v.has_currency and abs(v.value) < 1 and v.step < 1 for v in inputs.values())
+        all_fractions = all(
+            not v.has_unit and not v.has_currency and abs(v.value) < 1 and v.step < 1 for v in inputs.values()
+        )
         if percent_inputs_scaled or (not has_percent_input and not has_100 and (has_ratio or all_fractions)):
             options = [result * 100]
-    elif claimed.kind == "amount" and claimed.has_unit and all(not v.has_unit and not v.has_currency for v in inputs.values()):
+    elif (
+        claimed.kind == "amount"
+        and claimed.has_unit
+        and all(not v.has_unit and not v.has_currency for v in inputs.values())
+    ):
         scales = {n for q in input_quotes for f in figures_in(q) for n in f.header_scales}
         scales |= {n for ctx in input_ctxs if ctx for n in ctx.header.scales}
         options += [result.scaleb(n) for n in sorted(scales)]
-    elif claimed.kind == "amount" and not claimed.has_unit and not claimed.has_currency and claimed.header_scales:
+    elif (
+        claimed.kind == "amount"
+        and not claimed.has_unit
+        and not claimed.has_currency
+        and claimed.header_scales
+    ):
         options += [result.scaleb(-n) for n in sorted(claimed.header_scales)]
     signs = (1, -1) if claimed.either_sign else (1,)
     return any(abs(o * s - claimed.value) <= claimed.step / 2 for o in options for s in signs)

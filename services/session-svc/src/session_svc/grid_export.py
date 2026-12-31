@@ -76,7 +76,10 @@ def build_grid_export_router(db: Database) -> APIRouter:
                 source_epochs.append(int(a["epoch"]))
                 cell |= {"text": a["display"], "value": a["value"]}
                 cell["sources"] = [
-                    {k: (e.get(k) or "")[:QUOTE_CHARS] if k == "quote" else e.get(k) for k in ("quote", "page", "sheet", "cell")}
+                    {
+                        k: (e.get(k) or "")[:QUOTE_CHARS] if k == "quote" else e.get(k)
+                        for k in ("quote", "page", "sheet", "cell")
+                    }
                     for e in a["evidence"]
                     if not e.get("missing")
                 ]
@@ -124,7 +127,9 @@ def build_grid_export_router(db: Database) -> APIRouter:
                 raise HTTPException(404, "unknown export")
             source_epoch = min(int(grid["epoch"]), int(export["epoch"]))
             require_room_save(
-                conn, space, source_epoch,
+                conn,
+                space,
+                source_epoch,
                 detail="Someone joined this room after this grid was made, so the file wasn't added to it. Download it instead.",
             )
             last = conn.execute(
@@ -134,12 +139,20 @@ def build_grid_export_router(db: Database) -> APIRouter:
             ).fetchone()
             usable = last and can_read(reader, last) and last["epoch"] >= _room_file_min_epoch(conn, space)
             saved = save_artifact(
-                conn, body.file, space=space, saved_by=body.viewer, label_ids=export["label_ids"],
-                revises=last if usable else None, source_epoch=source_epoch,
+                conn,
+                body.file,
+                space=space,
+                saved_by=body.viewer,
+                label_ids=export["label_ids"],
+                revises=last if usable else None,
+                source_epoch=source_epoch,
                 title=f"{grid['title']} (review grid)"[:160],
                 source={"feature": "grid", "ref": grid_id},
-            )  # fmt: skip
-            conn.execute("update grid_export set artifact_id = %s where export_id = %s", (saved["artifact_id"], export_id))
+            )
+            conn.execute(
+                "update grid_export set artifact_id = %s where export_id = %s",
+                (saved["artifact_id"], export_id),
+            )
             return saved
 
     return router

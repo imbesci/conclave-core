@@ -110,7 +110,12 @@ def _viewer_divisions(conn, viewer: str, person: dict | None = None) -> set[str]
         crossed = has_active_wall_crossing(conn, viewer, sp["space_id"])
         person_b = {**dict(person), "barriers": barriers_of(conn, viewer)}
         if authorize_join(
-            person_b, sp, barriers, qualifies, has_wall_crossing=crossed, conflict_pairs=barrier_conflicts(conn)
+            person_b,
+            sp,
+            barriers,
+            qualifies,
+            has_wall_crossing=crossed,
+            conflict_pairs=barrier_conflicts(conn),
         ).allowed:
             divs.add(sp["division_id"])
     return divs
@@ -124,7 +129,13 @@ def may_read_draft(conn, item: dict, viewer: str) -> bool:
 
 def log_skill(conn, task: dict, sk: dict) -> None:
     """Note that a run works from this skill, and so has read what it was written from."""
-    ev = {"kind": "skill", "skill_id": sk["skill_id"], "slug": sk["slug"], "scope": sk["scope"], "title": sk["name"]}
+    ev = {
+        "kind": "skill",
+        "skill_id": sk["skill_id"],
+        "slug": sk["slug"],
+        "scope": sk["scope"],
+        "title": sk["name"],
+    }
     log_reads(conn, task, "skills", [(sk["skill_id"], sk["label_ids"], ev)])
 
 
@@ -175,7 +186,11 @@ def _skill_allowed_in_space(sk: dict, space: dict, actor: str) -> bool:
     if scope == "global":
         return True
     if scope == "division":
-        return space["kind"] == "division" and bool(space.get("division_id")) and sk["division_id"] == space["division_id"]
+        return (
+            space["kind"] == "division"
+            and bool(space.get("division_id"))
+            and sk["division_id"] == space["division_id"]
+        )
     if scope == "personal":
         return space["kind"] == "personal" and sk["owner_id"] == actor
     return False
@@ -267,7 +282,9 @@ def _render_instructions(sk: dict, values: dict[str, str], extra_note: str = "")
         raise HTTPException(400, f"at most {MAX_PARAM_VALUES} parameter values are allowed")
     for k, v in values.items():
         if len(str(v)) > MAX_PARAM_VALUE_CHARS:
-            raise HTTPException(400, f"parameter '{k}' exceeds maximum length of {MAX_PARAM_VALUE_CHARS} characters")
+            raise HTTPException(
+                400, f"parameter '{k}' exceeds maximum length of {MAX_PARAM_VALUE_CHARS} characters"
+            )
 
     params = sk.get("parameters") or []
     resolved: dict[str, str] = {}
@@ -277,7 +294,9 @@ def _render_instructions(sk: dict, values: dict[str, str], extra_note: str = "")
         val = (raw_val if raw_val is not None else str(p.get("default") or "")).strip()
         val = _CONTROL_RE.sub("", val)
         if len(val) > MAX_PARAM_VALUE_CHARS:
-            raise HTTPException(400, f"parameter '{pname}' exceeds maximum length of {MAX_PARAM_VALUE_CHARS} characters")
+            raise HTTPException(
+                400, f"parameter '{pname}' exceeds maximum length of {MAX_PARAM_VALUE_CHARS} characters"
+            )
         if p.get("required") and not val:
             raise HTTPException(400, f"missing required parameter '{p.get('label') or pname}'")
         if val:
@@ -349,8 +368,9 @@ def make_skill(conn, body: SkillCreateIn, *, label_ids: list[int] | None = None)
             raise HTTPException(404, "unknown division")
         if body.division_id not in _viewer_divisions(conn, body.actor, person):
             raise HTTPException(403, "not authorized to create skills in this division")
-        # Prevent ordinary division members from silently shadowing vetted global slugs (H5).
-        global_exists = conn.execute("select 1 from skill where scope = 'global' and slug = %s", (slug,)).fetchone()
+        global_exists = conn.execute(
+            "select 1 from skill where scope = 'global' and slug = %s", (slug,)
+        ).fetchone()
         if global_exists and not can(conn, body.actor, "skills.manage", body.division_id):
             raise HTTPException(
                 403,
@@ -417,7 +437,8 @@ def free_slug(conn, name: str, owner: str) -> str:
     taken = {
         r["slug"]
         for r in conn.execute(
-            "select slug from skill where (scope = 'global' or owner_id = %s) and starts_with(slug, %s)", (owner, base)
+            "select slug from skill where (scope = 'global' or owner_id = %s) and starts_with(slug, %s)",
+            (owner, base),
         ).fetchall()
     }
     return next(s for s in (base, *(f"{base}-{n}" for n in range(2, len(taken) + 3))) if s not in taken)
@@ -549,14 +570,20 @@ def build_skills_router(db, _space_fn) -> APIRouter:
                     raise HTTPException(400, "skill name cannot be blank")
             else:
                 name = sk["name"]
-            desc = _clean_single_line(body.description, 400) if body.description is not None else sk["description"]
+            desc = (
+                _clean_single_line(body.description, 400)
+                if body.description is not None
+                else sk["description"]
+            )
             if body.instructions is not None:
                 instr = _CONTROL_RE.sub("", body.instructions).strip()
                 if not instr:
                     raise HTTPException(400, "skill instructions cannot be blank")
             else:
                 instr = sk["instructions"]
-            params_obj = _validate_params(body.parameters) if body.parameters is not None else (sk["parameters"] or [])
+            params_obj = (
+                _validate_params(body.parameters) if body.parameters is not None else (sk["parameters"] or [])
+            )
             params = json.dumps(params_obj)
             role = body.preferred_role if body.preferred_role is not None else sk["preferred_role"]
             kind = body.kind if body.kind is not None else sk["kind"]
@@ -577,7 +604,9 @@ def build_skills_router(db, _space_fn) -> APIRouter:
                         raise HTTPException(403, "This content is restricted and cannot be saved here.")
                     matched = match_group_dlp_patterns(conn, skill_texts)
                     if not (len(div_groups) == 1 and matched <= div_groups):
-                        raise HTTPException(403, "This content is restricted and cannot be saved in this division.")
+                        raise HTTPException(
+                            403, "This content is restricted and cannot be saved in this division."
+                        )
                     extra_lids = dlp_lids
             else:
                 dlp_lids = classify_text_to_label_ids(conn, skill_texts)
@@ -674,7 +703,6 @@ def build_skills_router(db, _space_fn) -> APIRouter:
             """,
             (scope_filter, scope_filter, div_id, div_id, space["kind"], task["requested_by"]),
         ).fetchall()
-        # Deduplicate by slug in priority order (personal > division > global) within the requested scope.
         seen: set[str] = set()
         out: list[dict] = []
         for r in rows:
@@ -687,17 +715,22 @@ def build_skills_router(db, _space_fn) -> APIRouter:
     def list_task_skills(task_id: str, _=AgentsOrCoreCaller) -> list[dict]:
         with db.tx() as conn:
             task, space, _min_ep, permitted = active_task(conn, task_id)
-            if check_tool_policy_allowed(conn, task, space, "skills.load", enforce_promoted_approval=False) is not None:
+            if (
+                check_tool_policy_allowed(conn, task, space, "skills.load", enforce_promoted_approval=False)
+                is not None
+            ):
                 return []
-            # Every run sees this list, and it isn't logged as read. A name or description can come from what an agent had
-            # read, so such a skill is left out unless anybody may read that. The person can still start it themselves.
             anybody = {
                 r["label_id"]
                 for r in conn.execute(
                     "select label_id from label where any_of = '{}' and all_of = '{}' and none_of = '{}'"
                 ).fetchall()
             }
-            skills = [s for s in _task_visible_skills(conn, task, space, permitted) if set(s["label_ids"]) <= anybody]
+            skills = [
+                s
+                for s in _task_visible_skills(conn, task, space, permitted)
+                if set(s["label_ids"]) <= anybody
+            ]
             return [
                 {
                     "skill_id": s["skill_id"],
@@ -726,7 +759,6 @@ def build_skills_router(db, _space_fn) -> APIRouter:
             blocked = check_tool_policy_allowed(conn, task, space, "skills.list")
             if blocked is not None:
                 raise HTTPException(403, blocked)
-            # L6: Apply scope_filter before slug deduplication so scope='global' is never shadowed by a personal slug.
             skills = list(_task_visible_skills(conn, task, space, permitted, scope_filter=scope))
             if include_disabled and scope in ("all", "personal") and space["kind"] == "personal":
                 member_cnt = conn.execute(
@@ -749,7 +781,12 @@ def build_skills_router(db, _space_fn) -> APIRouter:
             for s in skills:
                 if scope != "all" and s["scope"] != scope:
                     continue
-                if needle and needle not in s["name"].casefold() and needle not in s["slug"].casefold() and needle not in (s.get("description") or "").casefold():
+                if (
+                    needle
+                    and needle not in s["name"].casefold()
+                    and needle not in s["slug"].casefold()
+                    and needle not in (s.get("description") or "").casefold()
+                ):
                     continue
                 filtered.append(
                     {
@@ -770,7 +807,12 @@ def build_skills_router(db, _space_fn) -> APIRouter:
                         (
                             s["skill_id"],
                             list(s["label_ids"]),
-                            {"kind": "skill", "skill_id": s["skill_id"], "slug": s["slug"], "title": s["name"]},
+                            {
+                                "kind": "skill",
+                                "skill_id": s["skill_id"],
+                                "slug": s["slug"],
+                                "title": s["name"],
+                            },
                         )
                     )
                 if len(filtered) >= 50:
@@ -801,7 +843,6 @@ def build_skills_router(db, _space_fn) -> APIRouter:
             )
             if not match:
                 raise HTTPException(404, "skill not available in this space")
-            # Record skill load in read_log (marks task as having loaded procedural context & preserves audit trail — H5).
             log_skill(conn, task, match)
             return {
                 "skill_id": match["skill_id"],

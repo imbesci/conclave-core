@@ -59,14 +59,42 @@ READING_SCHEMA: dict[str, Any] = {
         "figure": {"type": "string", "maxLength": 120, "description": "The figure's id, as given"},
         "status": {"type": "string", "enum": ["found", "not_available"]},
         "value": {"type": "string", "maxLength": 200, "description": "Exactly as the source writes it"},
-        "unit": {"type": "string", "maxLength": 20, "description": "%, bps, x, USD, $M ... when the value leaves it out; fraction when the source writes 0.18 for 18%"},
-        "as_of": {"type": "string", "maxLength": 60, "description": "The date it applies to, as the source writes it"},
+        "unit": {
+            "type": "string",
+            "maxLength": 20,
+            "description": "%, bps, x, USD, $M ... when the value leaves it out; fraction when the source writes 0.18 for 18%",
+        },
+        "as_of": {
+            "type": "string",
+            "maxLength": 60,
+            "description": "The date it applies to, as the source writes it",
+        },
         "server": {"type": "string", "enum": list(READABLE)},
-        "source_id": {"type": "string", "maxLength": 300, "description": "The id of the record, passage or file read; leave out for a total"},
-        "field": {"type": "string", "maxLength": 80, "description": "Warehouse only: the field holding the value"},
-        "group": {"type": "string", "maxLength": 120, "description": "Warehouse totals only: the group's name"},
-        "quote": {"type": "string", "maxLength": 600, "description": "The words around the value, copied exactly"},
-        "query": {"type": "string", "maxLength": 200, "description": "The search that found it, to repeat next time"},
+        "source_id": {
+            "type": "string",
+            "maxLength": 300,
+            "description": "The id of the record, passage or file read; leave out for a total",
+        },
+        "field": {
+            "type": "string",
+            "maxLength": 80,
+            "description": "Warehouse only: the field holding the value",
+        },
+        "group": {
+            "type": "string",
+            "maxLength": 120,
+            "description": "Warehouse totals only: the group's name",
+        },
+        "quote": {
+            "type": "string",
+            "maxLength": 600,
+            "description": "The words around the value, copied exactly",
+        },
+        "query": {
+            "type": "string",
+            "maxLength": 200,
+            "description": "The search that found it, to repeat next time",
+        },
         "why": {"type": "string", "maxLength": 300, "description": "When not available: what was looked at"},
     },
     "required": ["subject", "figure", "status"],
@@ -109,12 +137,19 @@ def _in_quote(value: Typed, quote: str, *, context: HeaderContext | None = None)
         unit = value.kind in ("percent", "multiple") or value.step >= 1000
         kind = "amount" if value.kind == "number" else value.kind
         claim = Figure(
-            value.value, value.step, kind, unit, bool(value.currency), value.text, currency=value.currency or ""
-        )  # type: ignore[arg-type]
-        return figure_supported(
-            claim, re.sub(r"(\d)\s*(?:bp|basis point)\b", r"\1 bps", quote, flags=re.IGNORECASE), context=context
+            value.value,
+            value.step,
+            kind,
+            unit,
+            bool(value.currency),
+            value.text,
+            currency=value.currency or "",
         )
-    # Ratings keep their case, so "A" isn't found in "a review"; "BB" isn't found in "BB-".
+        return figure_supported(
+            claim,
+            re.sub(r"(\d)\s*(?:bp|basis point)\b", r"\1 bps", quote, flags=re.IGNORECASE),
+            context=context,
+        )
     text, hay = value.text, unicodedata.normalize("NFKC", quote).replace("−", "-")
     if value.kind != "rating":
         text, hay = normalize(text), normalize(hay)
@@ -159,7 +194,9 @@ def _match_aggregate(r: dict, wanted: str, field: str) -> tuple[str, Any, str] |
         return "The total for this name isn't in the result."
     legacy = not ev.get("columns") and all("group" in g and ("total" in g or "count" in g) for g in groups)
     if legacy:
-        matches = [(g, str(g.get("group") or "")) for g in groups if _same_entity(str(g.get("group") or ""), wanted)]
+        matches = [
+            (g, str(g.get("group") or "")) for g in groups if _same_entity(str(g.get("group") or ""), wanted)
+        ]
         if not matches:
             return "The total for this name isn't in the result."
         if len(matches) > 1:
@@ -204,7 +241,9 @@ def _match_aggregate(r: dict, wanted: str, field: str) -> tuple[str, Any, str] |
             key = cand[0]
     else:
         measures = [
-            k for k, v in row.items() if k != "row_count" and isinstance(v, (int, float)) and not isinstance(v, bool)
+            k
+            for k, v in row.items()
+            if k != "row_count" and isinstance(v, (int, float)) and not isinstance(v, bool)
         ]
         if not measures:
             return "The total is empty."
@@ -233,7 +272,7 @@ def column_unit(ev: dict[str, Any], key: str) -> str:
     if re.search(rf' over \([^()]*\), 0\)\) as "{name}"', sql):
         return "fraction"
     ratio = r'\("\w+"::numeric / nullif\("\w+"::numeric, 0\)\) as "{}"'
-    base = re.sub(r"_(?:prior|change)$", "", key)  # a ratio next to its earlier value
+    base = re.sub(r"_(?:prior|change)$", "", key)
     earlier = base != key and f'p."{base}"' in sql and re.search(ratio.format(re.escape(base)), sql)
     return "ratio" if earlier or re.search(ratio.format(name), sql) else ""
 
@@ -282,14 +321,20 @@ def _about_another(subject: str, value: Typed, quote: str, text: str, row: Table
         return True if names_in(words) - own else None
 
     if row.row_label:
-        columns = [c for i, c in enumerate(row.columns) if i < len(row.cells) and _in_quote(value, row.cells[i], context=row.cell_header(i))]
+        columns = [
+            c
+            for i, c in enumerate(row.columns)
+            if i < len(row.cells) and _in_quote(value, row.cells[i], context=row.cell_header(i))
+        ]
         here = [verdict(f"{row.row_label} | {c}") for c in columns] or [verdict(row.row_label)]
         if any(v is False for v in here):
             return False
         if any(here):
             return True
     else:
-        parts = [p for p in _CLAUSE_RE.split(quote) if _in_quote(value, p, context=row.header or None)] or [quote]
+        parts = [p for p in _CLAUSE_RE.split(quote) if _in_quote(value, p, context=row.header or None)] or [
+            quote
+        ]
         here = [v for v in map(verdict, parts) if v is not None]
         if here:
             return all(here)
@@ -297,7 +342,9 @@ def _about_another(subject: str, value: Typed, quote: str, text: str, row: Table
         at = text.find(said)
         if at >= 0:
             near = snippet(text, at, at + len(said))
-            near_parts = [p for p in _CLAUSE_RE.split(near) if _in_quote(value, p, context=row.header or None)] or [near]
+            near_parts = [
+                p for p in _CLAUSE_RE.split(near) if _in_quote(value, p, context=row.header or None)
+            ] or [near]
             got = [v for v in map(verdict, near_parts) if v is not None]
             if got:
                 return all(got)
@@ -305,7 +352,13 @@ def _about_another(subject: str, value: Typed, quote: str, text: str, row: Table
 
 
 def confirm(
-    conn, root_task_id: str, subject: str, entry: dict[str, Any], *, said_unit: str = "", earlier: Earlier = ""
+    conn,
+    root_task_id: str,
+    subject: str,
+    entry: dict[str, Any],
+    *,
+    said_unit: str = "",
+    earlier: Earlier = "",
 ) -> Found:
     """Check one reported figure against the run's own reads.
 
@@ -315,7 +368,10 @@ def confirm(
     """
     if entry.get("status") != "found":
         why = re.sub(r"\s+", " ", str(entry.get("why") or "")).strip()[:240]
-        return Found("unavailable", problem="Not found in the sources this space can read." + (f" {why}" if why else ""))
+        return Found(
+            "unavailable",
+            problem="Not found in the sources this space can read." + (f" {why}" if why else ""),
+        )
     server, ref = str(entry.get("server") or ""), str(entry.get("source_id") or "").strip()
     totals = _totals(conn, root_task_id, entry) if server == "store1" and entry.get("group") else []
     if server not in READABLE or not (ref or totals):
@@ -333,14 +389,21 @@ def confirm(
                 return value
             source = _flatten(row["evidence"])
             as_of, as_of_text = _as_of(str(entry.get("as_of") or ""), source)
-            how.update(extra, source_id=row["object_ref"], title=str(row["evidence"].get("title") or "")[:200])
-            ref_out = EvidenceRef(server=server, object_ref=row["object_ref"], task_id=root_task_id, quote=label[:1000])
+            how.update(
+                extra, source_id=row["object_ref"], title=str(row["evidence"].get("title") or "")[:200]
+            )
+            ref_out = EvidenceRef(
+                server=server, object_ref=row["object_ref"], task_id=root_task_id, quote=label[:1000]
+            )
             return Found("value", value, ref_out.model_dump(exclude_none=True), how, as_of, as_of_text)
 
         quote = str(entry.get("quote") or "").strip()
         if not quote:
             return _unconfirmed("The check gave no quote for this.")
-        hit = next(((r, t) for r in rows if match_quote(quote, t := _flatten(r["evidence"])) in ("exact", "close")), None)
+        hit = next(
+            ((r, t) for r in rows if match_quote(quote, t := _flatten(r["evidence"])) in ("exact", "close")),
+            None,
+        )
         if not hit:
             return _unconfirmed("The quote isn't in the source.")
         row, text = hit
@@ -371,7 +434,8 @@ def confirm(
         if _about_another(subject, value, quote, text, row_ctx):
             return _unconfirmed(f"The quoted words are about another name, not {subject}.")
         in_cell = any(
-            c and c in quote and _in_quote(value, c, context=row_ctx.cell_header(i)) for i, c in enumerate(row_ctx.cells)
+            c and c in quote and _in_quote(value, c, context=row_ctx.cell_header(i))
+            for i, c in enumerate(row_ctx.cells)
         )
         if not (in_cell or _in_quote(value, quote, context=row_ctx.header or None)):
             return _unconfirmed(f"The quote doesn't contain {show(value)}.")
@@ -387,15 +451,23 @@ def confirm(
         how["artifact_id"] = str(ev["artifact_id"])
     page = ev.get("page")
     ref_out = EvidenceRef(
-        server=server, object_ref=row["object_ref"][:300], task_id=root_task_id,
+        server=server,
+        object_ref=row["object_ref"][:300],
+        task_id=root_task_id,
         artifact_id=ev.get("artifact_id") if server == "room_files" else None,
-        page=int(page) if isinstance(page, int) and page >= 1 else None, quote=source_words(quote, text)[:1000],
-    )  # fmt: skip
+        page=int(page) if isinstance(page, int) and page >= 1 else None,
+        quote=source_words(quote, text)[:1000],
+    )
     return Found("value", value, ref_out.model_dump(exclude_none=True), how, as_of, as_of_text)
 
 
 def _from_record(
-    rows: list[dict], subject: str, entry: dict[str, Any], unit: str, said_unit: str = "", earlier: Earlier = ""
+    rows: list[dict],
+    subject: str,
+    entry: dict[str, Any],
+    unit: str,
+    said_unit: str = "",
+    earlier: Earlier = "",
 ) -> tuple[dict, Typed | Found, str, dict[str, Any]] | None:
     """A warehouse value straight from the record or total, or ``None`` when the figure is only in its text."""
     name = str(entry.get("field") or "").strip()
@@ -403,8 +475,12 @@ def _from_record(
         ev = r["evidence"]
         if ev.get("kind") == "sql_row" and isinstance(ev.get("fields"), dict) and name in ev["fields"]:
             raw = ev["fields"][name]
-            if isinstance(raw, (dict, list, bool)) or raw is None or (isinstance(raw, str) and len(raw) > 120):
-                continue  # a paragraph such as "summary" is text, to be quoted from
+            if (
+                isinstance(raw, (dict, list, bool))
+                or raw is None
+                or (isinstance(raw, str) and len(raw) > 120)
+            ):
+                continue
             if not names_subject(subject, _flatten(ev) + "\n" + r["object_ref"]):
                 return r, _unconfirmed(f"The record doesn't mention {subject}."), "", {}
             value, read_as = _number(raw, unit, "", said_unit, earlier)
@@ -447,7 +523,6 @@ def _number(
     if column == "percent" and is_fraction(unit):
         unit = "%"
     elif column != "percent" and is_fraction(said_unit) and is_percent(unit):
-        # Either check may be the mistaken one, and the wrong choice is a hundred times off.
         return _unconfirmed(
             "Earlier checks read this field as a percentage and this one says it is a fraction (0.95 for 95%). "
             "If it is a fraction, set up a new monitor for it."

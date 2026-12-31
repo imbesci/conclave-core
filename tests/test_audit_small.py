@@ -46,7 +46,10 @@ def _tx():
 
 def _person(s, name: str, groups: list[str] | None = None) -> str:
     pid = f"{name}_{uuid.uuid4().hex[:6]}"
-    s.post("/v1/principals", json={"principal_id": pid, "display_name": name, "groups": groups or [], "barrier": "public"}).raise_for_status()
+    s.post(
+        "/v1/principals",
+        json={"principal_id": pid, "display_name": name, "groups": groups or [], "barrier": "public"},
+    ).raise_for_status()
     return pid
 
 
@@ -59,7 +62,9 @@ def _room(s, owner: str, members: list[str]) -> str:
 
 def _secret_label(s, p) -> tuple[str, int]:
     gid = f"g_{uuid.uuid4().hex[:6]}"
-    s.post("/v1/groups", json={"group_id": gid, "display_name": gid, "allow_release": True}).raise_for_status()
+    s.post(
+        "/v1/groups", json={"group_id": gid, "display_name": gid, "allow_release": True}
+    ).raise_for_status()
     return gid, p.post("/v1/labels:intern", json={"all_of": [gid], "any_of": []}).json()["label_id"]
 
 
@@ -67,12 +72,21 @@ def test_the_compliance_role_opens_compliance_pages(apps):
     s = apps["session"]
     officer, other = _person(s, "Role"), _person(s, "Other")
     with _tx() as conn:
-        conn.execute("insert into principal_role (principal_id, role, scope_id) values (%s, 'compliance_admin', '*')", (officer,))
+        conn.execute(
+            "insert into principal_role (principal_id, role, scope_id) values (%s, 'compliance_admin', '*')",
+            (officer,),
+        )
     owner = _person(s, "Owner")
     room = _room(s, owner, [owner])
     s.post(
         "/v1/wall-crossings",
-        json={"principal_id": other, "space_id": room, "requested_by": owner, "purpose": "needed on the deal", "duration_hours": 4},
+        json={
+            "principal_id": other,
+            "space_id": room,
+            "requested_by": owner,
+            "purpose": "needed on the deal",
+            "duration_hours": 4,
+        },
     ).raise_for_status()
     seen = s.get("/v1/wall-crossings", params={"viewer": officer}).json()
     assert any(w["space_id"] == room for w in seen)
@@ -83,8 +97,12 @@ def test_lineage_leaves_out_files_a_late_joiner_cannot_see(apps):
     s = apps["session"]
     ann, bo = _person(s, "Ann"), _person(s, "Bo")
     room = _room(s, ann, [ann])
-    s.post("/v1/agent-definitions", json={"role": "lin", "version": 1, "tools": ["docs.*"], "description": "t"}).raise_for_status()
-    task = s.post("/v1/tasks", json={"space_id": room, "requested_by": ann, "agent_role": "lin"}).json()["task_id"]
+    s.post(
+        "/v1/agent-definitions", json={"role": "lin", "version": 1, "tools": ["docs.*"], "description": "t"}
+    ).raise_for_status()
+    task = s.post("/v1/tasks", json={"space_id": room, "requested_by": ann, "agent_role": "lin"}).json()[
+        "task_id"
+    ]
     s.post(f"/v1/spaces/{room}/members", json={"principal_id": bo, "added_by": ann}).raise_for_status()
     with _tx() as conn:
         for art, epoch in (("old", 1), ("new", 2)):
@@ -98,7 +116,9 @@ def test_lineage_leaves_out_files_a_late_joiner_cannot_see(apps):
             "insert into message (message_id, space_id, epoch, author, kind, body, task_id) values (%s, %s, 2, 'agent:lin', 'agent', %s, %s)",
             (msg, room, json.dumps({"text": "done"}), task),
         )
-    names = lambda who, **q: {n["title"] for n in s.get("/v1/lineage", params={"viewer": who, **q}).json()["nodes"]}
+    names = lambda who, **q: {
+        n["title"] for n in s.get("/v1/lineage", params={"viewer": who, **q}).json()["nodes"]
+    }
     assert {"old.md", "new.md"} <= names(ann, message_id=msg)
     late = names(bo, message_id=msg)
     assert "old.md" not in late
@@ -118,8 +138,14 @@ def test_answers_someone_cannot_read_do_not_crowd_out_the_ones_they_can(apps):
                        values (%s, %s, (select current_epoch from space where space_id = %s), %s, %s, %s, %s,
                                now() - make_interval(mins => %s))""",
                     (
-                        f"m_{kind}_{i}_{room}", room, room, author, kind,
-                        json.dumps({"text": f"@{bo} number {i}"}), [] if i == 39 else [secret], i,
+                        f"m_{kind}_{i}_{room}",
+                        room,
+                        room,
+                        author,
+                        kind,
+                        json.dumps({"text": f"@{bo} number {i}"}),
+                        [] if i == 39 else [secret],
+                        i,
                     ),
                 )
     box = s.get("/v1/inbox", params={"principal_id": bo}).json()
@@ -131,12 +157,21 @@ def test_answers_someone_cannot_read_do_not_crowd_out_the_ones_they_can(apps):
 def test_an_approval_waiting_for_someone_is_never_hidden_by_other_peoples(apps):
     s = apps["session"]
     officer, ann = _person(s, "Officer"), _person(s, "Ann")
-    s.post("/v1/agent-definitions", json={"role": "lin", "version": 1, "tools": ["docs.*"], "description": "t"}).raise_for_status()
+    s.post(
+        "/v1/agent-definitions", json={"role": "lin", "version": 1, "tools": ["docs.*"], "description": "t"}
+    ).raise_for_status()
     with _tx() as conn:
-        conn.execute("insert into principal_role (principal_id, role, scope_id) values (%s, 'compliance_admin', '*')", (officer,))
+        conn.execute(
+            "insert into principal_role (principal_id, role, scope_id) values (%s, 'compliance_admin', '*')",
+            (officer,),
+        )
     mine_room, other_room = _room(s, officer, [officer]), _room(s, ann, [ann])
-    mine = s.post("/v1/tasks", json={"space_id": mine_room, "requested_by": officer, "agent_role": "lin"}).json()["task_id"]
-    other = s.post("/v1/tasks", json={"space_id": other_room, "requested_by": ann, "agent_role": "lin"}).json()["task_id"]
+    mine = s.post(
+        "/v1/tasks", json={"space_id": mine_room, "requested_by": officer, "agent_role": "lin"}
+    ).json()["task_id"]
+    other = s.post(
+        "/v1/tasks", json={"space_id": other_room, "requested_by": ann, "agent_role": "lin"}
+    ).json()["task_id"]
     tag = uuid.uuid4().hex[:6]
     with _tx() as conn:
 
@@ -152,7 +187,9 @@ def test_an_approval_waiting_for_someone_is_never_hidden_by_other_peoples(apps):
         for i in range(520):
             add(f"apr_{tag}_{i}", other, ann, [], 1)
     try:
-        got = [a["approval_id"] for a in s.get("/v1/inbox", params={"principal_id": officer}).json()["approvals"]]
+        got = [
+            a["approval_id"] for a in s.get("/v1/inbox", params={"principal_id": officer}).json()["approvals"]
+        ]
         assert got[0] == f"apr_mine_{tag}"
         assert f"apr_comp_{tag}" in got
         assert not any(a.startswith(f"apr_{tag}_") for a in got)
@@ -174,7 +211,9 @@ def test_old_notifications_go_even_when_nobody_read_them(apps):
                 (f"ntf_{nid}_{ann}", ann, nid, days, days),
             )
         prune(conn)
-        left = conn.execute("select notification_id from notification where principal_id = %s", (ann,)).fetchall()
+        left = conn.execute(
+            "select notification_id from notification where principal_id = %s", (ann,)
+        ).fetchall()
     assert [r["notification_id"] for r in left] == [f"ntf_recent_{ann}"]
 
 
@@ -184,13 +223,25 @@ def test_a_queued_run_needs_a_purpose_of_its_own(apps, purpose):
 
     with _tx() as conn, pytest.raises(ValueError, match="purpose"):
         enqueue_run(
-            conn, space_id="spc", requested_by="x", role="lead", prompt="p", purpose=purpose, purpose_ref="r",
-            result_schema={"type": "object"}, group_key="g",
+            conn,
+            space_id="spc",
+            requested_by="x",
+            role="lead",
+            prompt="p",
+            purpose=purpose,
+            purpose_ref="r",
+            result_schema={"type": "object"},
+            group_key="g",
         )
 
 
 def test_a_half_open_tag_is_cheap_and_text_stays(apps):
     with _tx() as conn:
         conn.execute("set local statement_timeout = '3s'")
-        assert "5 < 6 words" in conn.execute("select conclave_artifact_text('html', '5 < 6 words <b>x</b>') as t").fetchone()["t"]
+        assert (
+            "5 < 6 words"
+            in conn.execute("select conclave_artifact_text('html', '5 < 6 words <b>x</b>') as t").fetchone()[
+                "t"
+            ]
+        )
         conn.execute("select conclave_artifact_text('html', repeat('<', 200000))")

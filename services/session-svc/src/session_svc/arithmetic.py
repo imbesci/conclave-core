@@ -30,18 +30,18 @@ _FUNCTIONS: dict[str, Callable[[list[Decimal]], Decimal]] = {
     "max": max,
 }
 
-# Structural role of each evaluated AST node so bare constants can never sneak in as amounts or carry the result.
-# - "one": literal constant 1
-# - "const": other allowlisted constant
-# - "period_ratio": pure ratio of two period counts (e.g. 1/3, 12/3, 365/360)
-# - "expr": ordinary input-dependent expression
-# - "ratio": input / input division (eligible for "- 1" / "1 -" growth/complement rates)
-# - "compound": Pow of a ratio (e.g. (a / b) ** (1 / 3), eligible for "- 1" / "1 -")
-# - "factor": 1 + r or 1 - r (only valid as base of Pow or multiplying/dividing an input expression)
-# - "factor_pow": (1 + r) ** k (only valid inside "- 1" / "1 -" or multiplying/dividing an input expression)
-# - "tiny_compound": Pow with |exp| < 1/12 (e.g. 1/365); only valid inside "- 1" / "1 -"
-# - "rate": growth or complement rate (ratio - 1, 1 - ratio, (1 + r)**k - 1); may only scale by rate/period constants
-_Kind = Literal["one", "const", "period_ratio", "expr", "ratio", "compound", "factor", "factor_pow", "tiny_compound", "rate"]
+_Kind = Literal[
+    "one",
+    "const",
+    "period_ratio",
+    "expr",
+    "ratio",
+    "compound",
+    "factor",
+    "factor_pow",
+    "tiny_compound",
+    "rate",
+]
 _UNCONSUMED_KINDS = frozenset({"one", "const", "period_ratio", "factor", "factor_pow", "tiny_compound"})
 _RATE_ELIGIBLE = frozenset({"ratio", "compound", "factor_pow", "tiny_compound"})
 _MIN_STANDALONE_EXP = Decimal(1) / Decimal(12)
@@ -73,7 +73,8 @@ def evaluate(expression: str, inputs: Mapping[str, Decimal]) -> Decimal:
     if not used:
         raise BadFormula("the formula uses no input")
     has_extrema = any(
-        isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id in ("min", "max") for n in nodes
+        isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id in ("min", "max")
+        for n in nodes
     )
     with localcontext(Context(prec=28)):
         try:
@@ -97,16 +98,13 @@ def _check_sensitivity(
     has_extrema: bool,
 ) -> None:
     """Confirm the result moves materially with its inputs, closing algebraic cancellations and constant-dominated terms."""
-    # 1. Overall relative sensitivity across same-direction and opposite-direction ~10% perturbations.
     patterns: list[dict[str, Decimal]] = []
-    # Same-direction spread (catches sums, averages, products, unit scales)
     p_same = dict(inputs)
     for idx, name in enumerate(used):
         v = inputs[name]
         f = Decimal("1.10") + Decimal("0.03") * (idx % 5)
         p_same[name] = v * f if v != 0 else Decimal("0.10") + Decimal("0.03") * (idx % 5)
     patterns.append(p_same)
-    # Opposite-direction perturbations (catches ratios, shares, growth rates where same-direction cancels)
     for flip in (False, True):
         p_opp = dict(inputs)
         for idx, name in enumerate(used):
@@ -137,7 +135,6 @@ def _check_sensitivity(
     elif max_abs <= Decimal("1e-9"):
         raise BadFormula("the formula cancels out its own input")
 
-    # 2. Per-variable dependence (outside min/max and zero-weighted inputs): no dead or cancelled variable terms.
     if not has_extrema and all(inputs[k] != 0 for k in used):
         for name in used:
             v = inputs[name]
@@ -155,15 +152,21 @@ def _check_sensitivity(
             if not moved:
                 raise BadFormula(f"the formula doesn't depend on {name}")
     elif has_extrema:
-        # Even when a floor/cap branch of min/max is binding, every branch must individually depend on its own inputs
-        # (closing cancelled branches like max((a * 100) / a, floor) while allowing max(sofr, floor) with binding floor).
         for node in ast.walk(tree):
-            if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in ("min", "max"):
+            if (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Name)
+                and node.func.id in ("min", "max")
+            ):
                 for arg in node.args:
-                    arg_used = sorted({n.id for n in ast.walk(arg) if isinstance(n, ast.Name) and n.id in inputs})
+                    arg_used = sorted(
+                        {n.id for n in ast.walk(arg) if isinstance(n, ast.Name) and n.id in inputs}
+                    )
                     arg_val, _, _ = _eval(arg, inputs)
                     arg_extrema = any(
-                        isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id in ("min", "max")
+                        isinstance(n, ast.Call)
+                        and isinstance(n.func, ast.Name)
+                        and n.func.id in ("min", "max")
                         for n in ast.walk(arg)
                     )
                     _check_sensitivity(arg, inputs, arg_used, arg_val, has_extrema=arg_extrema)
@@ -205,7 +208,6 @@ def _eval(node: ast.AST, inputs: Mapping[str, Decimal]) -> tuple[Decimal, bool, 
                 if lk in _UNCONSUMED_KINDS or rk in _UNCONSUMED_KINDS:
                     raise BadFormula("a growth factor can't be added directly to another term")
                 return (lv + rv if isinstance(node.op, ast.Add) else lv - rv), True, "expr"
-            # One side is a bare constant, the other uses an input: ONLY literal 1 in a growth/complement/compounding rate.
             if isinstance(node.op, ast.Sub):
                 if not ru:
                     if rk != "one":
@@ -213,7 +215,6 @@ def _eval(node: ast.AST, inputs: Mapping[str, Decimal]) -> tuple[Decimal, bool, 
                     if lk not in _RATE_ELIGIBLE:
                         raise BadFormula("1 may only be subtracted from a ratio or compound rate")
                     return lv - rv, True, "rate"
-                # 1 - expr
                 if lk != "one":
                     raise BadFormula("a bare number can't be combined with an input like that")
                 if rk in _RATE_ELIGIBLE:
@@ -221,7 +222,6 @@ def _eval(node: ast.AST, inputs: Mapping[str, Decimal]) -> tuple[Decimal, bool, 
                 if rk in ("expr", "rate"):
                     return lv - rv, True, "factor"
                 raise BadFormula("that subtraction isn't allowed")
-            # Add with one bare constant: only 1 + r (or r + 1) as a compounding/growth factor.
             const_kind, other_kind = (rk, lk) if not ru else (lk, rk)
             if const_kind != "one" or other_kind in _UNCONSUMED_KINDS:
                 raise BadFormula("a bare number can't be added as an amount")
@@ -229,7 +229,6 @@ def _eval(node: ast.AST, inputs: Mapping[str, Decimal]) -> tuple[Decimal, bool, 
 
         if isinstance(node.op, (ast.Mult, ast.Div)):
             if not lu and not ru:
-                # Only allow period/day-count ratios such as 1/3, 12/3, 365/360 — never 100 * 1_000_000.
                 if isinstance(node.op, ast.Div) and lv in _PERIOD_COUNTS and rv in _PERIOD_COUNTS:
                     return lv / rv, False, "period_ratio"
                 raise BadFormula("bare numbers can't be combined like that")
@@ -238,10 +237,10 @@ def _eval(node: ast.AST, inputs: Mapping[str, Decimal]) -> tuple[Decimal, bool, 
                     raise BadFormula("that power must be part of a rate")
                 if isinstance(node.op, ast.Mult):
                     return lv * rv, True, "expr"
-                # Division of two input-dependent terms.
-                out_kind: _Kind = "expr" if (lk in ("factor", "factor_pow") or rk in ("factor", "factor_pow")) else "ratio"
+                out_kind: _Kind = (
+                    "expr" if (lk in ("factor", "factor_pow") or rk in ("factor", "factor_pow")) else "ratio"
+                )
                 return lv / rv, True, out_kind
-            # One side uses an input, the other is a bare constant (unit conversion, period count, or averaging divisor).
             in_kind, c_val, c_kind = (lk, rv, rk) if lu else (rk, lv, lk)
             if in_kind in ("factor", "factor_pow", "tiny_compound"):
                 raise BadFormula("a growth factor can't be scaled directly by a bare number")

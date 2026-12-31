@@ -24,7 +24,7 @@ _TOKEN = re.compile(r'(-?)(?:([A-Za-z]+):)?(?:"([^"]*)"?|(\S+))')
 _ALNUM = r"[^\W_]"
 _START, _END, _GAP = rf"(?<!{_ALNUM})", rf"(?!{_ALNUM})", r"[\W_]+"
 _SCIENTIFIC = re.compile(r"[0-9]+e[0-9]+")
-_TITLE = "t."  # the prefix migration 0021 gives words of a file's title
+_TITLE = "t."
 
 
 @dataclass(frozen=True)
@@ -38,7 +38,6 @@ class Term:
 
     def tsquery(self, *, title: bool = False, phrase: bool = True, prefix: bool = True) -> str:
         *first, last = self.words
-        # One or two letters are matched whole: as the start of a word they would match almost everything.
         grow = prefix and not self.exact and len(last) >= (2 if first else 3)
         lexemes = [_lexeme(w, title=title) for w in first] + [_lexeme(last, title=title, prefix=grow)]
         whole = (" <-> " if phrase and not title else " & ").join(lexemes)
@@ -99,7 +98,6 @@ class Query:
     def terms(self) -> list[Term]:
         return [t for g in self.groups for t in g]
 
-    # ---------------------------------------------------------------- for Postgres
     def tsquery(self, *, titled: bool = False, phrases: bool = True) -> str:
         """``titled``: words may also be in the title, but at least one must be in the text itself.
         ``phrases=False`` asks only for the words, in any order: a wider query the index answers without reading rows."""
@@ -107,7 +105,8 @@ class Query:
         parts = [f"({b})" for b in body]
         if titled and len(self.groups) > 1:
             parts = [
-                f"({b} | {' | '.join(t.tsquery(title=True) for t in g)})" for b, g in zip(body, self.groups, strict=True)
+                f"({b} | {' | '.join(t.tsquery(title=True) for t in g)})"
+                for b, g in zip(body, self.groups, strict=True)
             ]
             parts.append(f"({' | '.join(body)})")
         return " & ".join([*parts, *self._without(phrases)])
@@ -141,7 +140,6 @@ class Query:
             " & ".join([f"({' <-> '.join(lexemes)})", *self._without(True)]),
         )
 
-    # ---------------------------------------------------------------- for the text of a candidate
     @cached_property
     def _phrase(self) -> re.Pattern[str] | None:
         words = self._all_words()
@@ -186,7 +184,9 @@ class Query:
             if t.exact:
                 return re.search(t.whole_word, low) is not None
             part = t.name
-            return (part in low if len(part) > 2 else f" {part}" in f" {low}") or bool(t.stem and t.stem in low)
+            return (part in low if len(part) > 2 else f" {part}" in f" {low}") or bool(
+                t.stem and t.stem in low
+            )
 
         return all(any(has(t) for t in g) for g in self.groups) and not any(has(t) for t in self.without)
 
@@ -272,9 +272,9 @@ def _tokens(q: str) -> Iterable[tuple[bool, str | None, str, bool]]:
         value = m[3] if quoted else m[4]
         if op in OPERATORS:
             yield bool(m[1]), op, value, quoted
-        elif op:  # not one of ours: "re:zoning", "https://…"
+        elif op:
             yield bool(m[1]), None, f"{m[2]}:{value}", quoted
-        elif not (value.endswith(":") and value[:-1].lower() in OPERATORS):  # still typing "in:"
+        elif not (value.endswith(":") and value[:-1].lower() in OPERATORS):
             yield bool(m[1]), None, value, quoted
 
 
@@ -310,7 +310,9 @@ def parse(conn, q: str) -> Query:
         if not parts:
             continue
         words = tuple(p["lexeme"] for p in parts)
-        stem = None if term.exact or len(words) > 1 else _useful_stem(words[0], (parts[0]["stem"] or [None])[0])
+        stem = (
+            None if term.exact or len(words) > 1 else _useful_stem(words[0], (parts[0]["stem"] or [None])[0])
+        )
         done = Term(term.text, term.exact, words, stem)
         if negative:
             out.without.append(done)

@@ -23,8 +23,19 @@ def keys():
 def claims(**over):
     now = int(time.time())
     base = {
-        "iss": ISS, "aud": AUD, "sub": "task:t1", "jti": "j1", "iat": now, "exp": now + 300, "space": "nw", "epoch": 1,
-        "requested_by": "ana", "agent": "lead", "scope": "store1.search", "plabels_hash": "sha256:x", "root_task": "t1",
+        "iss": ISS,
+        "aud": AUD,
+        "sub": "task:t1",
+        "jti": "j1",
+        "iat": now,
+        "exp": now + 300,
+        "space": "nw",
+        "epoch": 1,
+        "requested_by": "ana",
+        "agent": "lead",
+        "scope": "store1.search",
+        "plabels_hash": "sha256:x",
+        "root_task": "t1",
     }
     base.update(over)
     return base
@@ -38,7 +49,12 @@ async def test_accepts_a_broker_token(keys):
     key, jwks = keys
     v = TaskTokenVerifier(audience=AUD, issuer=ISS, jwks=jwks)
     tok = await v.verify_token(sign(key, claims()))
-    assert tok is not None and tok.resource == AUD and tok.scopes == ["store1.search"] and tok.subject == "task:t1"
+    assert (
+        tok is not None
+        and tok.resource == AUD
+        and tok.scopes == ["store1.search"]
+        and tok.subject == "task:t1"
+    )
 
 
 @pytest.mark.parametrize(
@@ -60,7 +76,14 @@ async def test_refuses_other_keys_and_algorithms(keys):
     v = TaskTokenVerifier(audience=AUD, issuer=ISS, jwks=jwks)
     stranger = ec.generate_private_key(ec.SECP256R1())
     assert await v.verify_token(sign(stranger, claims())) is None
-    assert await v.verify_token(jwt.encode(claims(), "shared-secret-of-at-least-32-bytes!!", algorithm="HS256", headers={"kid": "k1"})) is None
+    assert (
+        await v.verify_token(
+            jwt.encode(
+                claims(), "shared-secret-of-at-least-32-bytes!!", algorithm="HS256", headers={"kid": "k1"}
+            )
+        )
+        is None
+    )
     assert await v.verify_token("not-a-jwt") is None
 
 

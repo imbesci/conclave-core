@@ -36,10 +36,19 @@ def address_of(person: dict) -> str | None:
     domains = _domains()
     for candidate in (person.get("upn"), person["principal_id"]):
         local, _, domain = str(candidate or "").strip().partition("@")
-        if domain and domain.lower() in domains and local and not any(c.isspace() or c in ",;<>\"" for c in local):
+        if (
+            domain
+            and domain.lower() in domains
+            and local
+            and not any(c.isspace() or c in ',;<>"' for c in local)
+        ):
             return f"{local}@{domain.lower()}"
     pid = person["principal_id"]
-    if len(domains) == 1 and pid.isascii() and pid.replace(".", "").replace("_", "").replace("-", "").isalnum():
+    if (
+        len(domains) == 1
+        and pid.isascii()
+        and pid.replace(".", "").replace("_", "").replace("-", "").isalnum()
+    ):
         return f"{pid}@{domains[0]}"
     return None
 
@@ -65,7 +74,9 @@ def send(
         import boto3
 
         boto3.client("sesv2").send_email(
-            FromEmailAddress=sender, Destination={"ToAddresses": [to]}, Content={"Raw": {"Data": msg.as_bytes()}}
+            FromEmailAddress=sender,
+            Destination={"ToAddresses": [to]},
+            Content={"Raw": {"Data": msg.as_bytes()}},
         )
         return
     host, port = os.environ["CONCLAVE_SMTP_HOST"].strip(), int(os.environ.get("CONCLAVE_SMTP_PORT", "587"))

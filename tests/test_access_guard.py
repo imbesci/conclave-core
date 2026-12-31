@@ -14,7 +14,9 @@ from typing import Any
 
 from fastapi.routing import APIRoute
 
-SESSION_SVC_DIR = pathlib.Path(__file__).resolve().parents[1] / "services" / "session-svc" / "src" / "session_svc"
+SESSION_SVC_DIR = (
+    pathlib.Path(__file__).resolve().parents[1] / "services" / "session-svc" / "src" / "session_svc"
+)
 
 VIEWER_ACCESS_FUNCTIONS = frozenset(
     {
@@ -40,11 +42,10 @@ VIEWER_ACCESS_FUNCTIONS = frozenset(
     }
 )
 
-# Direct Compliance/admin role checks outside viewer_access. A room/content route that calls viewer_access
-# (e.g., require_active_principal) and then branches on one of these roles can silently skip room/item visibility.
-ROLE_CHECK_STRINGS = frozenset({"is_compliance", "super_admin", "compliance_admin", "platform_admin", "division_admin"})
+ROLE_CHECK_STRINGS = frozenset(
+    {"is_compliance", "super_admin", "compliance_admin", "platform_admin", "division_admin"}
+)
 ROLE_CHECK_CALLS = frozenset({"can", "can_any", "require_permission", "permission_scopes", "permissions_of"})
-# Centralized helpers that implement stage/visibility rules rather than caller-side bypasses.
 CENTRAL_ROLE_HELPERS = frozenset(
     {
         ("viewer_access", "compliance_may_see_space_item"),
@@ -62,14 +63,12 @@ CENTRAL_ROLE_HELPERS = frozenset(
     }
 )
 
-# Reviewed routes that legitimately inspect Compliance/admin roles for governance, policy, or admin actions.
-# Room-content reads (/v1/approvals, /v1/approvals/{id}, /v1/lineage, /v1/citations, /v1/tasks/{id}/details,
-# /v1/spaces/{id}/messages*, /v1/artifacts*, /v1/spaces/{id}/memories, /v1/search, /v1/grids*, /v1/monitors*,
-# /v1/scenarios*) MUST NEVER be added here — they must delegate to viewer_access.
 ROLE_CHECK_ALLOWLIST: dict[tuple[str, str], str] = {
-    ("GET", "/v1/admin/runs"): "runs.manage opens the list; prompts and room names in it only by viewer_access rules",
+    (
+        "GET",
+        "/v1/admin/runs",
+    ): "runs.manage opens the list; prompts and room names in it only by viewer_access rules",
     ("POST", "/v1/admin/runs/{task_id}/stop"): "Ends a run and returns nothing of it; needs runs.manage",
-    # Compliance/admin audit & governance queues (C1-redacted or explicit Compliance workflows)
     ("GET", "/v1/audit/entitlements"): "compliance audit stream (C1 allow-list redacted)",
     ("GET", "/v1/audit/events"): "compliance audit stream (C1 allow-list redacted)",
     ("GET", "/v1/audit/token-mints"): "compliance audit stream (C1 allow-list redacted)",
@@ -78,116 +77,247 @@ ROLE_CHECK_ALLOWLIST: dict[tuple[str, str], str] = {
     ("POST", "/v1/wall-crossings/{crossing_id}/revoke"): "compliance wall-crossing revocation",
     ("GET", "/v1/releases"): "compliance controlled-release queue",
     ("POST", "/v1/releases/{release_id}/decide"): "compliance controlled-release decision",
-    ("GET", "/v1/features/effective"): "effective feature flags return booleans only (checks approvals.compliance for redacted_releases pilot)",
+    (
+        "GET",
+        "/v1/features/effective",
+    ): "effective feature flags return booleans only (checks approvals.compliance for redacted_releases pilot)",
     ("GET", "/v1/barriers/conflicts"): "compliance/platform barrier conflict list",
     ("POST", "/v1/barriers/conflicts"): "compliance barrier conflict upsert",
     ("DELETE", "/v1/barriers/conflicts"): "compliance barrier conflict delete",
-    # Approval policies, simulation & send-checks (policy CRUD & release verification)
     ("GET", "/v1/approval-policies"): "approval policy catalog filtered by role",
     ("GET", "/v1/approval-policies/roles"): "roles an approval rule can name, for people who may set rules",
     ("POST", "/v1/approval-policies"): "approval policy upsert by platform/compliance/division admin",
     ("PATCH", "/v1/approval-policies/{policy_id}"): "approval policy toggle by owner tier",
     ("DELETE", "/v1/approval-policies/{policy_id}"): "approval policy delete by owner tier",
     ("PUT", "/v1/approval-policies/{policy_id}/outside"): "outside-app decision toggle by policy owner",
-    ("POST", "/v1/policies/simulate-approval"): "policy simulation returns policy IDs/stages only (no room content)",
+    (
+        "POST",
+        "/v1/policies/simulate-approval",
+    ): "policy simulation returns policy IDs/stages only (no room content)",
     ("GET", "/v1/send-checks/{kind}/{subject_id}"): "verification gate for approval/release deciders",
     ("POST", "/v1/send-checks/{kind}/{subject_id}/accept"): "claim acceptance for approval/release deciders",
     ("POST", "/v1/send-checks/{kind}/{subject_id}/retry"): "check retry for approval/release deciders",
     ("GET", "/v1/inbox"): "candidate narrowing before filtering every approval via can_decide_approval_stage",
-    # Division/room admin mutations & bridge management (enforce member-only on private rooms, False on personal)
     ("GET", "/v1/admin/division-spaces"): "division space admin directory (division spaces only)",
     ("GET", "/v1/divisions"): "division catalog filtered by role",
     ("POST", "/v1/divisions"): "division upsert by platform/compliance admin",
-    ("GET", "/v1/divisions/{division_id}/choices"): "groups and barriers to pick from for a division (divisions.* / spaces.manage)",
+    (
+        "GET",
+        "/v1/divisions/{division_id}/choices",
+    ): "groups and barriers to pick from for a division (divisions.* / spaces.manage)",
     ("GET", "/v1/group-names"): "group names for people who write approval rules",
     ("GET", "/v1/tool-catalog"): "tool names for admins who choose tools",
     ("GET", "/v1/tool-approvals"): "tool approval mode catalog (promote/unpromote) for policy/admin viewers",
-    ("PUT", "/v1/tool-approvals/{tool}"): "tool approval mode promote/unpromote restricted to policies.platform/policies.compliance",
-    ("DELETE", "/v1/tool-approvals/{tool}"): "tool approval mode reset restricted to policies.platform/policies.compliance",
-    ("POST", "/v1/tool-approvals/batch"): "batch tool approval mode update restricted to policies.platform/policies.compliance",
+    (
+        "PUT",
+        "/v1/tool-approvals/{tool}",
+    ): "tool approval mode promote/unpromote restricted to policies.platform/policies.compliance",
+    (
+        "DELETE",
+        "/v1/tool-approvals/{tool}",
+    ): "tool approval mode reset restricted to policies.platform/policies.compliance",
+    (
+        "POST",
+        "/v1/tool-approvals/batch",
+    ): "batch tool approval mode update restricted to policies.platform/policies.compliance",
     ("GET", "/v1/tasks/{task_id}/workflows"): "agent task workflow listing via _can_view_workflow",
-    ("GET", "/v1/tasks/{task_id}/workflows/{workflow_id}/runs"): "agent task workflow run listing via _can_view_workflow",
-    ("POST", "/v1/tasks/{task_id}/workflows/{workflow_id}/instantiate"): "agent task personal workflow draft clone via _can_view_workflow",
+    (
+        "GET",
+        "/v1/tasks/{task_id}/workflows/{workflow_id}/runs",
+    ): "agent task workflow run listing via _can_view_workflow",
+    (
+        "POST",
+        "/v1/tasks/{task_id}/workflows/{workflow_id}/instantiate",
+    ): "agent task personal workflow draft clone via _can_view_workflow",
     ("GET", "/v1/tasks/{task_id}/playbooks"): "agent task playbook listing via can_view_playbook",
-    ("POST", "/v1/tasks/{task_id}/playbooks/{playbook_id}/diff"): "agent task playbook diff via can_view_playbook",
-    ("POST", "/v1/tasks/{task_id}/admin/simulate-approval"): "RBAC-gated personal-session approval policy simulator",
+    (
+        "POST",
+        "/v1/tasks/{task_id}/playbooks/{playbook_id}/diff",
+    ): "agent task playbook diff via can_view_playbook",
+    (
+        "POST",
+        "/v1/tasks/{task_id}/admin/simulate-approval",
+    ): "RBAC-gated personal-session approval policy simulator",
     ("POST", "/v1/tasks/{task_id}/admin/spend-summary"): "RBAC-gated personal-session spend summary",
-    ("GET", "/v1/tasks/{task_id}/admin/runs-list"): "RBAC-gated personal-session runs list (viewer_access-filtered)",
+    (
+        "GET",
+        "/v1/tasks/{task_id}/admin/runs-list",
+    ): "RBAC-gated personal-session runs list (viewer_access-filtered)",
     ("GET", "/v1/tasks/{task_id}/admin/model-quality"): "RBAC-gated personal-session model quality metrics",
     ("GET", "/v1/tasks/{task_id}/admin/features-status"): "RBAC-gated personal-session feature flags status",
-    ("GET", "/v1/tasks/{task_id}/admin/connectors-status"): "RBAC-gated personal-session connector health (no secrets)",
-    ("POST", "/v1/tasks/{task_id}/compliance/audit-search"): "RBAC-gated personal-session C1-redacted audit search",
+    (
+        "GET",
+        "/v1/tasks/{task_id}/admin/connectors-status",
+    ): "RBAC-gated personal-session connector health (no secrets)",
+    (
+        "POST",
+        "/v1/tasks/{task_id}/compliance/audit-search",
+    ): "RBAC-gated personal-session C1-redacted audit search",
     ("POST", "/v1/tasks/{task_id}/compliance/lineage"): "RBAC-gated personal-session data lineage trace",
     ("PATCH", "/v1/divisions/{division_id}"): "division settings update by admin",
     ("POST", "/v1/divisions/{division_id}/spaces"): "division space creation by admin",
     ("POST", "/v1/spaces/{space_id}/admission/preview"): "division admission preview by admin",
     ("PATCH", "/v1/spaces/{space_id}/admission"): "division admission update by admin",
-    ("GET", "/v1/spaces/{space_id}/verification-setting"): "room verification setting (checked after room_scope)",
-    ("PUT", "/v1/spaces/{space_id}/verification-setting"): "room verification setting update (checked after room_scope)",
-    ("DELETE", "/v1/spaces/{space_id}/memories/{memory_id}"): "division-admin unpin (strictly after room_scope)",
-    # Autonomous Memory Governance Hub & staged approval queues (zero-god-mode personal privacy + scoped division management)
-    ("GET", "/v1/memories"): "memory governance hub listing enforces owner-only personal privacy, space membership, and scoped division memory.manage",
-    ("POST", "/v1/memories"): "create governed memory gated by owner/room_scope or scoped division memory.manage",
-    ("GET", "/v1/memories/{memory_id}"): "memory governance detail enforces owner/share/room/division visibility and scoped memory.manage",
-    ("PATCH", "/v1/memories/{memory_id}"): "memory governance edit restricted to owner, room author/moderator, or scoped memory.manage",
-    ("DELETE", "/v1/memories/{memory_id}"): "memory governance delete restricted to owner, room author/moderator, or scoped memory.manage",
+    (
+        "GET",
+        "/v1/spaces/{space_id}/verification-setting",
+    ): "room verification setting (checked after room_scope)",
+    (
+        "PUT",
+        "/v1/spaces/{space_id}/verification-setting",
+    ): "room verification setting update (checked after room_scope)",
+    (
+        "DELETE",
+        "/v1/spaces/{space_id}/memories/{memory_id}",
+    ): "division-admin unpin (strictly after room_scope)",
+    (
+        "GET",
+        "/v1/memories",
+    ): "memory governance hub listing enforces owner-only personal privacy, space membership, and scoped division memory.manage",
+    (
+        "POST",
+        "/v1/memories",
+    ): "create governed memory gated by owner/room_scope or scoped division memory.manage",
+    (
+        "GET",
+        "/v1/memories/{memory_id}",
+    ): "memory governance detail enforces owner/share/room/division visibility and scoped memory.manage",
+    (
+        "PATCH",
+        "/v1/memories/{memory_id}",
+    ): "memory governance edit restricted to owner, room author/moderator, or scoped memory.manage",
+    (
+        "DELETE",
+        "/v1/memories/{memory_id}",
+    ): "memory governance delete restricted to owner, room author/moderator, or scoped memory.manage",
     ("POST", "/v1/memories/{memory_id}/confirm"): "candidate memory graduation restricted to memory editor",
     ("POST", "/v1/memories/{memory_id}/undo"): "memory undo restricted to memory editor",
-    ("POST", "/v1/memories/{memory_id}/publish"): "governed memory publish/upgrade checks room_peer or division memory.manage",
-    ("GET", "/v1/memory-change-requests"): "memory change approval queue filtered by requester or staged can_decide_memory_change_stage",
-    ("GET", "/v1/memory-change-requests/{request_id}"): "memory change detail enforces requester or staged approver visibility",
-    ("POST", "/v1/memory-change-requests/{request_id}/decide"): "memory change decision enforces SoD and stage approver match",
-    ("POST", "/v1/memory-change-requests/{request_id}/cancel"): "memory change cancellation restricted to requester or division memory.manage",
-    ("PATCH", "/v1/spaces/{space_id}/artifacts/{artifact_id}/comments/{comment_id}"): "division-admin resolve (strictly after viewer_artifact)",
+    (
+        "POST",
+        "/v1/memories/{memory_id}/publish",
+    ): "governed memory publish/upgrade checks room_peer or division memory.manage",
+    (
+        "GET",
+        "/v1/memory-change-requests",
+    ): "memory change approval queue filtered by requester or staged can_decide_memory_change_stage",
+    (
+        "GET",
+        "/v1/memory-change-requests/{request_id}",
+    ): "memory change detail enforces requester or staged approver visibility",
+    (
+        "POST",
+        "/v1/memory-change-requests/{request_id}/decide",
+    ): "memory change decision enforces SoD and stage approver match",
+    (
+        "POST",
+        "/v1/memory-change-requests/{request_id}/cancel",
+    ): "memory change cancellation restricted to requester or division memory.manage",
+    (
+        "PATCH",
+        "/v1/spaces/{space_id}/artifacts/{artifact_id}/comments/{comment_id}",
+    ): "division-admin resolve (strictly after viewer_artifact)",
     ("GET", "/v1/playbooks"): "division playbook list via can_view_playbook",
     ("POST", "/v1/playbooks"): "division playbook creation by admin",
     ("GET", "/v1/playbooks/{playbook_id}"): "division playbook read via can_view_playbook",
     ("PATCH", "/v1/playbooks/{playbook_id}/schedule"): "division playbook schedule toggle by admin",
-    # Autonomous workflows & adaptable event bus (user/space scoped to owner/member; division/template/event sources admin-gated)
-    ("GET", "/v1/workflows"): "workflow agent catalog (user/space filtered by owner/member; division/template by role)",
-    ("POST", "/v1/workflows"): "workflow agent creation (user/space via room_scope; division/template by admin)",
+    (
+        "GET",
+        "/v1/workflows",
+    ): "workflow agent catalog (user/space filtered by owner/member; division/template by role)",
+    (
+        "POST",
+        "/v1/workflows",
+    ): "workflow agent creation (user/space via room_scope; division/template by admin)",
     ("PATCH", "/v1/workflows/{workflow_id}"): "workflow agent update (owner or division/platform admin)",
     ("DELETE", "/v1/workflows/{workflow_id}"): "workflow agent delete (owner or division/platform admin)",
-    ("POST", "/v1/workflows/{workflow_id}/instantiate"): "workflow template instantiation (room_scope or division admin)",
-    ("POST", "/v1/workflows/{workflow_id}/run"): "workflow manual run (owner, member, or division/platform admin)",
+    (
+        "POST",
+        "/v1/workflows/{workflow_id}/instantiate",
+    ): "workflow template instantiation (room_scope or division admin)",
+    (
+        "POST",
+        "/v1/workflows/{workflow_id}/run",
+    ): "workflow manual run (owner, member, or division/platform admin)",
     ("GET", "/v1/workflows/{workflow_id}/runs"): "workflow run history (filtered by _can_view_workflow)",
-    ("GET", "/v1/workflows/{workflow_id}/state"): "workflow state read (filtered by _can_view_workflow + viewer_permitted)",
+    (
+        "GET",
+        "/v1/workflows/{workflow_id}/state",
+    ): "workflow state read (filtered by _can_view_workflow + viewer_permitted)",
     ("GET", "/v1/event-sources"): "event source catalog filtered by admin role",
     ("POST", "/v1/event-sources"): "event source upsert by platform/division admin",
     ("DELETE", "/v1/event-sources/{source_id}"): "event source delete by platform/division admin",
-    ("PUT", "/v1/event-sources/{source_id}/secret"): "event source webhook secret write by platform/division admin",
-    ("DELETE", "/v1/event-sources/{source_id}/secret"): "event source webhook secret delete by platform/division admin",
-    ("GET", "/v1/bus-events"): "bus event log filtered by membership, viewer_permitted, and platform/compliance admin role",
+    (
+        "PUT",
+        "/v1/event-sources/{source_id}/secret",
+    ): "event source webhook secret write by platform/division admin",
+    (
+        "DELETE",
+        "/v1/event-sources/{source_id}/secret",
+    ): "event source webhook secret delete by platform/division admin",
+    (
+        "GET",
+        "/v1/bus-events",
+    ): "bus event log filtered by membership, viewer_permitted, and platform/compliance admin role",
     ("GET", "/v1/skills"): "skill catalog (global/division admin; personal is owner-only)",
     ("POST", "/v1/skills"): "skill creation (global/division admin; personal is owner-only)",
     ("PATCH", "/v1/skills/{skill_id}"): "skill edit (global/division admin; personal is owner-only)",
     ("DELETE", "/v1/skills/{skill_id}"): "skill delete (global/division admin; personal is owner-only)",
     ("POST", "/v1/skills/{skill_id}/render"): "skill render (global/division; personal is owner-only)",
-    # Corporate Slide Pack Registry (global/division/group governed by slide_packs.manage; space gated by room_scope + membership)
-    ("GET", "/v1/slide-packs"): "slide pack catalog filtered by barrier-valid division, group, space membership, and viewer_permitted",
+    (
+        "GET",
+        "/v1/slide-packs",
+    ): "slide pack catalog filtered by barrier-valid division, group, space membership, and viewer_permitted",
     ("GET", "/v1/slide-packs/authorize"): "pre-upload authorization check for slide pack management",
     ("GET", "/v1/slide-packs/{pack_id}"): "slide pack detail enforcing scope visibility and viewer_permitted",
     ("POST", "/v1/slide-packs"): "slide pack creation gated by slide_packs.manage or room_scope membership",
-    ("PATCH", "/v1/slide-packs/{pack_id}"): "slide pack update gated by scoped slide_packs.manage or space membership",
-    ("DELETE", "/v1/slide-packs/{pack_id}"): "slide pack archive gated by scoped slide_packs.manage or space membership",
+    (
+        "PATCH",
+        "/v1/slide-packs/{pack_id}",
+    ): "slide pack update gated by scoped slide_packs.manage or space membership",
+    (
+        "DELETE",
+        "/v1/slide-packs/{pack_id}",
+    ): "slide pack archive gated by scoped slide_packs.manage or space membership",
     ("GET", "/v1/channel-bindings"): "bridge management (member-only on private, False on personal)",
     ("POST", "/v1/channel-bindings"): "bridge creation (member-only on private, False on personal)",
-    ("PATCH", "/v1/channel-bindings/{binding_id}"): "bridge update (member-only on private, False on personal)",
-    ("DELETE", "/v1/channel-bindings/{binding_id}"): "bridge delete (member-only on private, False on personal)",
+    (
+        "PATCH",
+        "/v1/channel-bindings/{binding_id}",
+    ): "bridge update (member-only on private, False on personal)",
+    (
+        "DELETE",
+        "/v1/channel-bindings/{binding_id}",
+    ): "bridge delete (member-only on private, False on personal)",
     ("POST", "/v1/channel-bindings/{binding_id}/confirm-link"): "bridge user-link self-confirmation",
-    ("GET", "/v1/channel-bindings/{binding_id}/deliveries"): "bridge delivery log (member-only on private, False on personal)",
-    ("POST", "/v1/channel-bindings/{binding_id}/rotate-secret"): "bridge secret rotation (member-only on private, False on personal)",
-    ("POST", "/v1/bridges/{provider}/callback"): "bridge signed callback (stricter SoD check for platform creator)",
-    ("GET", "/v1/spaces/{space_id}/channel-bindings/{binding_id}"): "internal service-auth Teams bridge egress verification via _check_bridge_egress",
-    # Internal task/delivery/chat routes calling bridge._check_bridge_egress or service-principal invariant guard
+    (
+        "GET",
+        "/v1/channel-bindings/{binding_id}/deliveries",
+    ): "bridge delivery log (member-only on private, False on personal)",
+    (
+        "POST",
+        "/v1/channel-bindings/{binding_id}/rotate-secret",
+    ): "bridge secret rotation (member-only on private, False on personal)",
+    (
+        "POST",
+        "/v1/bridges/{provider}/callback",
+    ): "bridge signed callback (stricter SoD check for platform creator)",
+    (
+        "GET",
+        "/v1/spaces/{space_id}/channel-bindings/{binding_id}",
+    ): "internal service-auth Teams bridge egress verification via _check_bridge_egress",
     ("POST", "/v1/approvals"): "agent approval creation calling bridge egress check",
     ("POST", "/v1/approvals/{approval_id}/decide"): "approval decision calling bridge egress check",
-    ("POST", "/v1/chat/{provider}/events"): "chat adapter event calling bridge egress check & service-account guard",
-    ("POST", "/v1/tasks/{task_id}/conclave/start-session"): "same task creation, for the person a run works for",
+    (
+        "POST",
+        "/v1/chat/{provider}/events",
+    ): "chat adapter event calling bridge egress check & service-account guard",
+    (
+        "POST",
+        "/v1/tasks/{task_id}/conclave/start-session",
+    ): "same task creation, for the person a run works for",
     ("POST", "/v1/tasks"): "task creation enforcing service principals cannot hold is_compliance",
     ("POST", "/v1/tasks/check-tool-approval"): "agent tool gate calling policy eval & bridge egress check",
     ("POST", "/v1/tasks/{task_id}/deliver"): "agent task delivery calling bridge egress check",
-    # Platform configuration, secrets, notifications admin, model quality & identity/SCIM
     ("POST", "/v1/config/platform"): "platform config update by platform/compliance admin",
     ("GET", "/v1/config/provider-secrets"): "provider secrets metadata (platform_admin only)",
     ("PUT", "/v1/config/provider-secrets/{provider}"): "provider secret write (platform_admin only)",
@@ -206,31 +336,82 @@ ROLE_CHECK_ALLOWLIST: dict[tuple[str, str], str] = {
     ("DELETE", "/v1/access/roles/{role_id}"): "delete a role whose permissions the editor holds",
     ("POST", "/v1/access/roles/{role_id}/members"): "give a role whose permissions the giver holds",
     ("DELETE", "/v1/access/roles/{role_id}/members"): "take back a role whose permissions the remover holds",
-    # Feature-flag governance, emergency kill-switch, and Temporal approval queues (no room content)
-    ("GET", "/v1/features/catalog"): "feature governance catalog scoped to governors, safety admins, and feature owners",
+    (
+        "GET",
+        "/v1/features/catalog",
+    ): "feature governance catalog scoped to governors, safety admins, and feature owners",
     ("PUT", "/v1/features/settings"): "firm-wide feature-flag settings update (features.govern)",
-    ("PUT", "/v1/features/{feature_key}/governance"): "feature ownership and approval-policy governance (features.govern / compliance)",
-    ("POST", "/v1/features/{feature_key}/kill"): "emergency feature kill-switch toggle (features.govern / safety.pause / owner)",
+    (
+        "PUT",
+        "/v1/features/{feature_key}/governance",
+    ): "feature ownership and approval-policy governance (features.govern / compliance)",
+    (
+        "POST",
+        "/v1/features/{feature_key}/kill",
+    ): "emergency feature kill-switch toggle (features.govern / safety.pause / owner)",
     ("GET", "/v1/feature-requests"): "feature-flag change-request queue filtered by viewer authority",
     ("GET", "/v1/feature-requests/count"): "actionable pending feature-request badge count for viewer",
-    ("POST", "/v1/feature-requests"): "feature-flag change request creation restricted to authorized governors/owners/division admins",
-    ("POST", "/v1/feature-requests/{request_id}/decide"): "feature-flag approval-stage decision with SoD check",
-    ("POST", "/v1/feature-requests/{request_id}/cancel"): "feature-flag change-request cancellation by requester or governor",
-    ("POST", "/v1/feature-requests/{request_id}/notify"): "Temporal worker approval reminder/escalation dispatch for eligible approvers",
-    # Governed Calculator Library & promotion approval queues (zero-god-mode personal privacy + scoped promotion governance)
-    ("GET", "/v1/calculators"): "calculator library listing enforces personal owner-only privacy and scoped division/global management",
+    (
+        "POST",
+        "/v1/feature-requests",
+    ): "feature-flag change request creation restricted to authorized governors/owners/division admins",
+    (
+        "POST",
+        "/v1/feature-requests/{request_id}/decide",
+    ): "feature-flag approval-stage decision with SoD check",
+    (
+        "POST",
+        "/v1/feature-requests/{request_id}/cancel",
+    ): "feature-flag change-request cancellation by requester or governor",
+    (
+        "POST",
+        "/v1/feature-requests/{request_id}/notify",
+    ): "Temporal worker approval reminder/escalation dispatch for eligible approvers",
+    (
+        "GET",
+        "/v1/calculators",
+    ): "calculator library listing enforces personal owner-only privacy and scoped division/global management",
     ("POST", "/v1/calculators"): "create personal calculator (returns own promotion metadata)",
-    ("GET", "/v1/calculators/{calc_id}"): "calculator library detail enforces personal owner-only privacy and scoped visibility",
-    ("PATCH", "/v1/calculators/{calc_id}"): "calculator library metadata edit restricted to owner or scoped manager",
-    ("POST", "/v1/calculators/{calc_id}/versions"): "calculator library new version restricted to owner or scoped manager",
-    ("POST", "/v1/calculators/{calc_id}/promotions"): "calculator promotion request creation with scope eligibility check",
-    ("GET", "/v1/calculators/approval-policies"): "calculator promotion approval-policy catalog (scoped to calculators.manage / compliance)",
-    ("PUT", "/v1/calculators/approval-policies/{target_scope}"): "calculator promotion approval-policy update (calculators.manage / compliance)",
-    ("GET", "/v1/calculator-promotions"): "calculator promotion approval queue filtered by viewer authority & SoD",
-    ("GET", "/v1/calculator-promotions/{request_id}"): "calculator promotion detail enforces requester/approver/scoped-governance visibility",
-    ("POST", "/v1/calculator-promotions/{request_id}/cancel"): "calculator promotion cancellation by requester or scoped manager",
-    ("POST", "/v1/tasks/{task_id}/scenarios"): "agent scenario creation checks library calculator division/scope eligibility via viewer_divisions",
-    # Closing rooms, spend and file sources: names, dates and totals, never what was said in a room
+    (
+        "GET",
+        "/v1/calculators/{calc_id}",
+    ): "calculator library detail enforces personal owner-only privacy and scoped visibility",
+    (
+        "PATCH",
+        "/v1/calculators/{calc_id}",
+    ): "calculator library metadata edit restricted to owner or scoped manager",
+    (
+        "POST",
+        "/v1/calculators/{calc_id}/versions",
+    ): "calculator library new version restricted to owner or scoped manager",
+    (
+        "POST",
+        "/v1/calculators/{calc_id}/promotions",
+    ): "calculator promotion request creation with scope eligibility check",
+    (
+        "GET",
+        "/v1/calculators/approval-policies",
+    ): "calculator promotion approval-policy catalog (scoped to calculators.manage / compliance)",
+    (
+        "PUT",
+        "/v1/calculators/approval-policies/{target_scope}",
+    ): "calculator promotion approval-policy update (calculators.manage / compliance)",
+    (
+        "GET",
+        "/v1/calculator-promotions",
+    ): "calculator promotion approval queue filtered by viewer authority & SoD",
+    (
+        "GET",
+        "/v1/calculator-promotions/{request_id}",
+    ): "calculator promotion detail enforces requester/approver/scoped-governance visibility",
+    (
+        "POST",
+        "/v1/calculator-promotions/{request_id}/cancel",
+    ): "calculator promotion cancellation by requester or scoped manager",
+    (
+        "POST",
+        "/v1/tasks/{task_id}/scenarios",
+    ): "agent scenario creation checks library calculator division/scope eligibility via viewer_divisions",
     ("GET", "/v1/spaces/{space_id}"): "whether the person already in the room may close it",
     ("POST", "/v1/spaces/{space_id}/close"): "division rooms are closed by whoever manages them",
     ("POST", "/v1/spaces/{space_id}/reopen"): "division rooms are reopened by whoever manages them",
@@ -250,7 +431,10 @@ ROLE_CHECK_ALLOWLIST: dict[tuple[str, str], str] = {
     ("POST", "/v1/auth/entra-sync"): "IdP JIT user/role sync",
     ("POST", "/v1/principals"): "service-authenticated principal seed/upsert",
     ("POST", "/v1/groups"): "group creation/DLP rule update (service or divisions.manage/compliance admin)",
-    ("POST", "/v1/spaces"): "room creation checks compliance permission before permitting multi-group admission outside creator groups",
+    (
+        "POST",
+        "/v1/spaces",
+    ): "room creation checks compliance permission before permitting multi-group admission outside creator groups",
     ("GET", "/v1/principals/{principal_id}"): "service-authenticated principal profile lookup",
     ("GET", "/scim/v2/Users"): "SCIM user list",
     ("POST", "/scim/v2/Users"): "SCIM user create",
@@ -310,34 +494,43 @@ ROOM_CONTENT_PATH_MARKERS = (
     "/audit",
 )
 
-# Explicit, reviewed exemptions for endpoints that do NOT route through viewer_access.
-# Adding a new room/viewer endpoint requires wiring viewer_access — NOT adding it here.
 EXEMPT_ROUTES: dict[tuple[str, str], str] = {
-    # SCIM & identity/RBAC provisioning (no room content; admin/IdP callers)
     ("DELETE", "/scim/v2/Users/{principal_id}"): "SCIM user deprovisioning",
     ("GET", "/scim/v2/Users/{principal_id}"): "SCIM user read",
     ("PATCH", "/scim/v2/Users/{principal_id}"): "SCIM user patch",
     ("PUT", "/scim/v2/Users/{principal_id}"): "SCIM user replace",
     ("POST", "/v1/auth/entra-sync"): "IdP JIT user sync",
     ("POST", "/v1/auth/entra-groups/lookup"): "L2 shared Entra group cache lookup (no room content)",
-    ("POST", "/v1/auth/entra-groups/store"): "L2 shared Entra group cache write / lease release (no room content)",
+    (
+        "POST",
+        "/v1/auth/entra-groups/store",
+    ): "L2 shared Entra group cache write / lease release (no room content)",
     ("GET", "/v1/auth/evictions/stream"): "cluster-wide auth cache eviction SSE stream for edge replicas",
     ("POST", "/v1/entitlements/events"): "IdP/HR entitlement event ingestion",
     ("POST", "/v1/principals"): "service-authenticated principal seed/upsert",
     ("POST", "/v1/groups"): "group creation/DLP rule update (service or divisions.manage/compliance admin)",
-    ("POST", "/v1/spaces"): "room creation checks compliance permission before permitting multi-group admission outside creator groups",
+    (
+        "POST",
+        "/v1/spaces",
+    ): "room creation checks compliance permission before permitting multi-group admission outside creator groups",
     ("GET", "/v1/principals/{principal_id}"): "service-authenticated principal profile lookup",
     ("GET", "/v1/roles/{principal_id}"): "service-authenticated role lookup",
-    # Space/wall-crossing lifecycle mutations (use _admit/authorize_join or explicit dual-principal active checks)
-    ("POST", "/v1/spaces/{space_id}/members"): "member join validates candidate via expire_wall_crossings + _admit",
+    (
+        "POST",
+        "/v1/spaces/{space_id}/members",
+    ): "member join validates candidate via expire_wall_crossings + _admit",
     ("DELETE", "/v1/spaces/{space_id}/members/{principal_id}"): "member removal mutation",
     ("POST", "/v1/wall-crossings"): "checks active and non-service on both principal_id and requested_by",
-    # Filtered admin/catalog reads returning [] / 404 for inactive viewers (can_view_playbook expires wall-crossings)
-    ("GET", "/v1/approval-policies"): "filtered admin policy list checks active inline and returns [] for inactive",
+    (
+        "GET",
+        "/v1/approval-policies",
+    ): "filtered admin policy list checks active inline and returns [] for inactive",
     ("GET", "/v1/divisions"): "filtered division list checks active inline and returns [] for inactive",
     ("GET", "/v1/playbooks"): "filtered via can_view_playbook (checks active + expire_wall_crossings)",
-    ("GET", "/v1/playbooks/{playbook_id}"): "filtered via can_view_playbook (checks active + expire_wall_crossings)",
-    # Internal service / agent-task endpoints (no human viewer parameter; scoped by service caller or active task)
+    (
+        "GET",
+        "/v1/playbooks/{playbook_id}",
+    ): "filtered via can_view_playbook (checks active + expire_wall_crossings)",
     ("POST", "/v1/approvals"): "agent runtime approval request creation",
     ("GET", "/v1/approvals/{approval_id}/send-check"): "outbound relay send gate verification",
     ("POST", "/v1/approvals/{approval_id}/delivery"): "outbound relay reports an email that was not sent",
@@ -346,33 +539,66 @@ EXEMPT_ROUTES: dict[tuple[str, str], str] = {
     ("GET", "/v1/audit/exports"): "internal/compliance WORM bundle listing",
     ("GET", "/v1/audit/verify"): "internal/compliance WORM chain verification",
     ("POST", "/v1/notifications/unsubscribe"): "signed HMAC unsubscribe token redemption",
-    ("POST", "/v1/push-subscriptions/remove"): "removes browser push subscription for principal+endpoint (safe on logout/deactivation)",
+    (
+        "POST",
+        "/v1/push-subscriptions/remove",
+    ): "removes browser push subscription for principal+endpoint (safe on logout/deactivation)",
     ("POST", "/v1/playbooks/{playbook_id}/trigger"): "scheduler service playbook trigger",
     ("POST", "/v1/reviews/{review_id}/apply-text"): "edge worker callback applying stored review edits",
     ("POST", "/v1/sandbox-audit"): "sandbox runtime lifecycle audit (ids only; scope from the task row)",
     ("POST", "/v1/sandbox-scopes/check"): "sandbox runtime scope verification",
-    ("GET", "/v1/scenarios/templates"): "static built-in scenario templates (gated in edge by _require_active_user)",
-    ("GET", "/v1/spaces/{space_id}/epochs/{epoch}"): "internal epoch metadata lookup (expires wall-crossings)",
-    ("GET", "/v1/spaces/{space_id}/channel-bindings/{binding_id}"): "internal service-auth channel binding verification for outbound Teams relay",
+    (
+        "GET",
+        "/v1/scenarios/templates",
+    ): "static built-in scenario templates (gated in edge by _require_active_user)",
+    (
+        "GET",
+        "/v1/spaces/{space_id}/epochs/{epoch}",
+    ): "internal epoch metadata lookup (expires wall-crossings)",
+    (
+        "GET",
+        "/v1/spaces/{space_id}/channel-bindings/{binding_id}",
+    ): "internal service-auth channel binding verification for outbound Teams relay",
     ("POST", "/v1/tasks/check-tool-approval"): "agent runtime tool-approval gate",
     ("POST", "/v1/tasks/{task_id}/artifacts"): "agent task artifact creation",
-    ("POST", "/v1/tasks/{task_id}/reopen"): "agents-worker-only: a lead gives a subagent that is done more to do",
+    (
+        "POST",
+        "/v1/tasks/{task_id}/reopen",
+    ): "agents-worker-only: a lead gives a subagent that is done more to do",
     ("POST", "/v1/tasks/{task_id}/auto-title"): "agents-worker-only solo LLM personal session auto-title",
     ("GET", "/v1/tasks/{task_id}/artifacts/{artifact_id}"): "agent task artifact read",
     ("POST", "/v1/tasks/{task_id}/artifacts/{artifact_id}/revise"): "agent task artifact revision",
-    ("POST", "/v1/tasks/{task_id}/conclave/find-work"): "agent task search tool, for the person the run is for",
+    (
+        "POST",
+        "/v1/tasks/{task_id}/conclave/find-work",
+    ): "agent task search tool, for the person the run is for",
     ("POST", "/v1/tasks/{task_id}/conclave/needs-me"): "agent task inbox tool, for the person the run is for",
-    ("POST", "/v1/tasks/{task_id}/conclave/start-session"): "agent task tool, only for what that person has confirmed",
-    ("POST", "/v1/tasks/{task_id}/conclave/copy-to-room"): "agent task tool, only for what that person has confirmed",
-    ("POST", "/v1/tasks/{task_id}/conclave/create-grid"): "agent task tool, only for what that person has confirmed",
-    ("POST", "/v1/tasks/{task_id}/conclave/post-to-room"): "agent task tool, only for what that person has confirmed",
+    (
+        "POST",
+        "/v1/tasks/{task_id}/conclave/start-session",
+    ): "agent task tool, only for what that person has confirmed",
+    (
+        "POST",
+        "/v1/tasks/{task_id}/conclave/copy-to-room",
+    ): "agent task tool, only for what that person has confirmed",
+    (
+        "POST",
+        "/v1/tasks/{task_id}/conclave/create-grid",
+    ): "agent task tool, only for what that person has confirmed",
+    (
+        "POST",
+        "/v1/tasks/{task_id}/conclave/post-to-room",
+    ): "agent task tool, only for what that person has confirmed",
     ("POST", "/v1/tasks/{task_id}/grids/list"): "agent task grid list tool",
     ("POST", "/v1/tasks/{task_id}/grids/read"): "agent task grid read tool",
     ("GET", "/v1/tasks/{task_id}/history"): "agent task chat history read",
     ("GET", "/v1/tasks/{task_id}/label-set"): "agent task label-set read",
     ("GET", "/v1/tasks/{task_id}/memories"): "agent task pinned memories read",
     ("GET", "/v1/tasks/{task_id}/memories/{memory_id}"): "agent task single memory read",
-    ("GET", "/v1/tasks/{task_id}/memories/extract-context"): "agents-worker-only post-turn memory extraction transcript context",
+    (
+        "GET",
+        "/v1/tasks/{task_id}/memories/extract-context",
+    ): "agents-worker-only post-turn memory extraction transcript context",
     ("POST", "/v1/internal/memories/embeddings"): "internal worker memory embedding vector upsert",
     ("GET", "/v1/tasks/{task_id}/monitors"): "agent task monitor list",
     ("POST", "/v1/tasks/{task_id}/monitors"): "agent task monitor creation",
@@ -392,16 +618,37 @@ EXEMPT_ROUTES: dict[tuple[str, str], str] = {
     ("POST", "/v1/tasks/{task_id}/status"): "agent task status transition",
     ("POST", "/v1/tasks/at-work"): "agents ask which runs should have a workflow; returns ids only",
     ("POST", "/v1/tasks/lost"): "agents name runs whose workflow is gone; returns ids only",
-    ("POST", "/v1/tasks/stopped"): "agents ask which of the runs they name were stopped; returns ids and seconds only",
-    ("GET", "/v1/tasks/{task_id}/workflow-state"): "agent task persistent workflow state list (epoch-checked)",
-    ("GET", "/v1/tasks/{task_id}/workflow-state/{state_key}"): "agent task persistent workflow state read (epoch + read_log taint)",
-    ("PUT", "/v1/tasks/{task_id}/workflow-state/{state_key}"): "agent task persistent workflow state write (label-stamped)",
-    ("DELETE", "/v1/tasks/{task_id}/workflow-state/{state_key}"): "agent task persistent workflow state delete",
+    (
+        "POST",
+        "/v1/tasks/stopped",
+    ): "agents ask which of the runs they name were stopped; returns ids and seconds only",
+    (
+        "GET",
+        "/v1/tasks/{task_id}/workflow-state",
+    ): "agent task persistent workflow state list (epoch-checked)",
+    (
+        "GET",
+        "/v1/tasks/{task_id}/workflow-state/{state_key}",
+    ): "agent task persistent workflow state read (epoch + read_log taint)",
+    (
+        "PUT",
+        "/v1/tasks/{task_id}/workflow-state/{state_key}",
+    ): "agent task persistent workflow state write (label-stamped)",
+    (
+        "DELETE",
+        "/v1/tasks/{task_id}/workflow-state/{state_key}",
+    ): "agent task persistent workflow state delete",
     ("POST", "/v1/tasks/{task_id}/digest"): "agent task daily digest item publish (label-stamped)",
     ("GET", "/v1/tasks/{task_id}/digest/feedback"): "agent task daily digest feedback read (epoch-checked)",
-    ("GET", "/v1/internal/connector-user-secrets/{server_id}"): "agents-worker-only per-user OAuth token fetch (task-owner + shared-room guarded)",
+    (
+        "GET",
+        "/v1/internal/connector-user-secrets/{server_id}",
+    ): "agents-worker-only per-user OAuth token fetch (task-owner + shared-room guarded)",
     ("POST", "/v1/wall-crossings/expire"): "manual/cron trigger for wall-crossing expiry job",
-    ("GET", "/v1/agent-tools/manifest"): "internal agent tool schema manifest (no human viewer or room content)",
+    (
+        "GET",
+        "/v1/agent-tools/manifest",
+    ): "internal agent tool schema manifest (no human viewer or room content)",
 }
 
 
@@ -445,7 +692,7 @@ def _build_call_graph() -> tuple[dict[tuple[str, str], set[str]], dict[str, dict
                             calls.add(f.attr)
                 self.generic_visit(node)
 
-            visit_AsyncFunctionDef = visit_FunctionDef  # type: ignore[assignment]
+            visit_AsyncFunctionDef = visit_FunctionDef
 
         _Visitor(mod).visit(tree)
 
@@ -500,7 +747,6 @@ def test_every_viewer_and_room_route_uses_shared_viewer_access_helper(apps):
     routes = _collect_routes(app)
     assert len(routes) > 200, f"Expected full session_svc route table, found only {len(routes)}"
 
-    # Verify core wrapper helpers still delegate to viewer_access
     for mod, fn in (
         ("file_text", "readable_file"),
         ("artifacts_api", "viewer_artifact"),
@@ -555,7 +801,9 @@ def test_guard_catches_unprotected_synthetic_handler():
 
     func_calls_ok = {("synthetic_api", "get_secret_notes"): {"room_scope", "execute"}}
     mod_imports_ok = {"synthetic_api": {"room_scope": ("viewer_access", "room_scope")}}
-    assert "room_scope" in _uses_viewer_access("synthetic_api", "get_secret_notes", func_calls_ok, mod_imports_ok)
+    assert "room_scope" in _uses_viewer_access(
+        "synthetic_api", "get_secret_notes", func_calls_ok, mod_imports_ok
+    )
 
 
 def _collect_role_checks() -> dict[tuple[str, str], set[str]]:
@@ -572,20 +820,28 @@ def _collect_role_checks() -> dict[tuple[str, str], set[str]]:
             def visit_FunctionDef(self, node: ast.FunctionDef) -> None:
                 hits: set[str] = set()
                 for sub in ast.walk(node):
-                    if isinstance(sub, ast.Constant) and isinstance(sub.value, str) and sub.value in ROLE_CHECK_STRINGS:
+                    if (
+                        isinstance(sub, ast.Constant)
+                        and isinstance(sub.value, str)
+                        and sub.value in ROLE_CHECK_STRINGS
+                    ):
                         hits.add(sub.value)
                     elif isinstance(sub, ast.Attribute) and sub.attr == "is_compliance":
                         hits.add("is_compliance")
                     elif isinstance(sub, ast.Call):
                         f = sub.func
-                        name = f.id if isinstance(f, ast.Name) else (f.attr if isinstance(f, ast.Attribute) else "")
+                        name = (
+                            f.id
+                            if isinstance(f, ast.Name)
+                            else (f.attr if isinstance(f, ast.Attribute) else "")
+                        )
                         if name in ROLE_CHECK_CALLS:
                             hits.add(name)
                 if hits:
                     out[(self._mod, node.name)] = hits
                 self.generic_visit(node)
 
-            visit_AsyncFunctionDef = visit_FunctionDef  # type: ignore[assignment]
+            visit_AsyncFunctionDef = visit_FunctionDef
 
         _RoleVisitor(mod).visit(tree)
     return out
@@ -632,7 +888,6 @@ def test_room_content_routes_do_not_bypass_viewer_access_with_role_checks(apps):
     role_hits = _collect_role_checks()
     routes = _collect_routes(app)
 
-    # Core content-read endpoints must NEVER rely on caller-side Compliance/admin role checks.
     for forbidden in (
         ("GET", "/v1/approvals"),
         ("GET", "/v1/approvals/{approval_id}"),
@@ -646,7 +901,9 @@ def test_room_content_routes_do_not_bypass_viewer_access_with_role_checks(apps):
         ("GET", "/v1/artifacts/{artifact_id}"),
         ("POST", "/v1/search"),
     ):
-        assert forbidden not in ROLE_CHECK_ALLOWLIST, f"Content read route {forbidden} must not bypass viewer_access!"
+        assert forbidden not in ROLE_CHECK_ALLOWLIST, (
+            f"Content read route {forbidden} must not bypass viewer_access!"
+        )
 
     violations: list[str] = []
     for full_path, route in sorted(routes, key=lambda x: (x[0], sorted(x[1].methods))):
@@ -670,7 +927,6 @@ def test_room_content_routes_do_not_bypass_viewer_access_with_role_checks(apps):
 def test_guard_catches_role_bypass_after_calling_viewer_access():
     """Self-test: a handler that calls require_active_principal AND THEN checks is_compliance to skip
     membership/visibility checks passes the basic helper check but FAILS the role-bypass guard."""
-    # Handler calls require_active_principal (passes basic check) then branches on is_compliance (caught!)
     func_calls = {("leaky_api", "read_private_draft"): {"require_active_principal", "execute"}}
     mod_imports = {"leaky_api": {"require_active_principal": ("viewer_access", "require_active_principal")}}
     role_hits = {("leaky_api", "read_private_draft"): {"is_compliance"}}
@@ -680,8 +936,9 @@ def test_guard_catches_role_bypass_after_calling_viewer_access():
         "Guard failed to catch a handler that called viewer_access and then checked is_compliance!"
     )
 
-    # Safe handler delegates Compliance visibility to viewer_access.compliance_may_see_space_item (no bypass!)
-    safe_calls = {("safe_api", "read_private_draft"): {"require_active_principal", "compliance_may_see_space_item"}}
+    safe_calls = {
+        ("safe_api", "read_private_draft"): {"require_active_principal", "compliance_may_see_space_item"}
+    }
     safe_imports = {
         "safe_api": {
             "require_active_principal": ("viewer_access", "require_active_principal"),
@@ -698,7 +955,9 @@ def test_agent_tools_manifest_pinned_hash_and_routes():
 
     manifest_path = SESSION_SVC_DIR / "agent_tools_manifest.json"
     raw = manifest_path.read_bytes()
-    assert hashlib.sha256(raw).hexdigest() == "72af6e8e0a860aeef9920c63e14f5c28861ca64bafb1299995265f25c6d23282"
+    assert (
+        hashlib.sha256(raw).hexdigest() == "72af6e8e0a860aeef9920c63e14f5c28861ca64bafb1299995265f25c6d23282"
+    )
     tools = json.loads(raw.decode("utf-8"))
     assert len(tools) == 105
     assert any(t["name"] == "events.emit" and t["path"] == "/v1/bus-events/emit" for t in tools)

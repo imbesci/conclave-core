@@ -37,8 +37,6 @@ def require_service(
         raise HTTPException(status_code=401, detail=str(exc)) from exc
 
 
-# Callers that face the internet get one corner of the internal APIs, whatever a route itself allows. Everything else
-# trusts its caller to name the person acting, which is far more than a chat adapter needs.
 _CONFINED = {"conclave-chat-adapter": "/v1/chat/"}
 _Verified = Depends(require_service)
 
@@ -47,7 +45,9 @@ def _confined(request: Request, identity: ServiceIdentity = _Verified) -> Servic
     bind_log_context(caller_service=identity.name)
     corner = _CONFINED.get(identity.name)
     if corner and not request.url.path.startswith(corner):
-        raise HTTPException(status_code=403, detail=f"service {identity.name} is not authorized for this route")
+        raise HTTPException(
+            status_code=403, detail=f"service {identity.name} is not authorized for this route"
+        )
     return identity
 
 
@@ -71,10 +71,11 @@ def require_caller_roles(*allowed_k8s_accounts: str):
 
 
 EdgeOrCoreCaller = require_caller_roles("edge:conclave-edge-api", "core:conclave-core")
-# The services that run conversations. The data and sandbox servers work for one task at a time, so routes that act for
-# a person or read a whole room never use plain ``ServiceCaller``.
 _APP = (
-    "edge:conclave-edge-api", "core:conclave-core", "agents:conclave-agents-worker", "agents:conclave-agents-api",
+    "edge:conclave-edge-api",
+    "core:conclave-core",
+    "agents:conclave-agents-worker",
+    "agents:conclave-agents-api",
 )
 AppCaller = require_caller_roles(*_APP)
 
@@ -82,7 +83,9 @@ AppCaller = require_caller_roles(*_APP)
 def require_app_caller(identity: ServiceIdentity) -> None:
     """For a route the data servers need too: only the app itself may name the person it reads for."""
     if _auth.mode == "k8s" and f"{identity.namespace}:{identity.name}" not in _APP:
-        raise HTTPException(status_code=403, detail=f"service {identity.name} cannot read on a person's behalf")
+        raise HTTPException(
+            status_code=403, detail=f"service {identity.name} cannot read on a person's behalf"
+        )
 
 
 def new_id(prefix: str) -> str:
@@ -145,13 +148,14 @@ class _JsonSafetyMiddleware:
         raw_path = unquote(scope.get("path", ""))
         raw_qs = unquote(scope.get("query_string", b"").decode("latin-1"))
         if "\x00" in raw_path or "\x00" in raw_qs:
-            resp = JSONResponse({"detail": "NUL bytes are not permitted in request path or query"}, status_code=400)
+            resp = JSONResponse(
+                {"detail": "NUL bytes are not permitted in request path or query"}, status_code=400
+            )
             await resp(scope, receive, send)
             return
         if scope.get("method") not in ("POST", "PUT", "PATCH"):
             await self.app(scope, receive, send)
             return
-        # Public webhook ingest enforces a 256 KB cap and parses/validates JSON only AFTER cryptographic auth (L3).
         if scope.get("path", "").startswith("/v1/events/ingest/"):
             await self.app(scope, receive, send)
             return
@@ -186,14 +190,12 @@ class _JsonSafetyMiddleware:
                 parsed = json.loads(raw, parse_constant=_reject_json_constant)
             except (ValueError, RecursionError) as exc:
                 if isinstance(exc, json.JSONDecodeError):
-                    pass  # Let FastAPI return standard 422 json_invalid
+                    pass
                 else:
                     resp = JSONResponse({"detail": str(exc) or "invalid JSON payload"}, status_code=400)
                     await resp(scope, receive, send)
                     return
             else:
-                # json.loads(bytes) uses surrogatepass, so raw UTF-8 surrogate bytes (0xED 0xA0..0xBF) can yield lone
-                # surrogates without a \u escape; check for NUL, \u escapes, and 0xED lead bytes.
                 needs_str_check = (b"\x00" in raw) or (b"\\u" in raw) or (b"\xed" in raw)
                 err = _validate_json_tree(parsed, check_strings=needs_str_check)
                 if err:
@@ -238,11 +240,7 @@ def _redact_validation_errors(errs: Any, path: str = "") -> Any:
         if isinstance(err, dict):
             loc = err.get("loc") or ()
             is_body_root = tuple(str(p).lower() for p in loc) == ("body",)
-            if (
-                sensitive_route
-                or is_body_root
-                or any(str(part).lower() in _SENSITIVE_FIELDS for part in loc)
-            ):
+            if sensitive_route or is_body_root or any(str(part).lower() in _SENSITIVE_FIELDS for part in loc):
                 err = {k: ("[REDACTED]" if k == "input" else v) for k, v in err.items()}
             elif isinstance(err.get("input"), dict):
                 err = {
@@ -288,7 +286,7 @@ def create_app(name: str, *, ready: Callable[[], object] | None = None, **kwargs
         if ready is not None and not started.is_set():
             try:
                 ready()
-            except Exception as exc:  # noqa: BLE001 - any failure means not ready
+            except Exception as exc:
                 log.warning("%s is not ready: %s", name, type(exc).__name__)
                 return JSONResponse({"ok": False}, status_code=503)
             started.set()

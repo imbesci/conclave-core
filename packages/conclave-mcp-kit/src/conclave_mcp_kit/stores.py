@@ -20,12 +20,12 @@ _POOL_MISSING_WARNED = False
 
 try:
     from psycopg_pool import AsyncConnectionPool
-except ImportError:  # pragma: no cover - psycopg-pool is installed via psycopg[binary,pool]
-    AsyncConnectionPool = None  # type: ignore[assignment,misc]
+except ImportError:
+    AsyncConnectionPool = None
 
 _IAM_TOKEN_LOCK = threading.Lock()
 _IAM_TOKEN_CACHE: dict[tuple[str, int, str, str], tuple[str, float]] = {}
-_IAM_TOKEN_TTL_SECONDS = 600.0  # RDS IAM auth tokens stay valid for 15 minutes (900s)
+_IAM_TOKEN_TTL_SECONDS = 600.0
 
 _LOOP_POOLS_LOCK = threading.Lock()
 _LOOP_POOLS: dict[int, tuple[asyncio.AbstractEventLoop, dict[tuple[str, bool], Any]]] = {}
@@ -98,7 +98,7 @@ class _IamAsyncConnection(psycopg.AsyncConnection):
     """Supplies a cached RDS IAM auth token whenever the pool opens a fresh physical connection."""
 
     @classmethod
-    async def connect(cls, conninfo: str = "", **kwargs: Any):  # type: ignore[override]
+    async def connect(cls, conninfo: str = "", **kwargs: Any):
         iam = await _iam_kwargs_async(conninfo)
         try:
             return await super().connect(conninfo, **{**kwargs, **iam})

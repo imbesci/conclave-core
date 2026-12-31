@@ -12,7 +12,6 @@ from pydantic import BaseModel, Field, field_validator
 
 MAX_MODELS_PER_PROVIDER = 10
 PROVIDER_NAMES = {"openrouter": "OpenRouter", "bedrock": "Amazon Bedrock"}
-# Taken as the lead model when an admin switches provider without naming one.
 _PREFERRED_LEAD = {
     "openrouter": "anthropic/claude-sonnet-4.5",
     "bedrock": "us.anthropic.claude-sonnet-4-5-20250929-v1:0",
@@ -25,8 +24,6 @@ SCRIPTED_POOL = [
     }
 ]
 _OPENROUTER_MODEL_ID_RE = re.compile(r"^[A-Za-z0-9._-]+/[A-Za-z0-9._:/+-]{1,180}$")
-# Bedrock takes a model ID, or the ARN of something its Converse call can run. The agents service (bedrock-models.ts) and
-# the admin page (bedrock.ts) check the same shapes.
 _BEDROCK_ID = r"[a-z0-9-]+(?:\.[a-z0-9-]+)+(?::[a-z0-9]+)*"
 _BEDROCK_ID_RE = re.compile(_BEDROCK_ID)
 _BEDROCK_ARN_RE = re.compile(
@@ -45,7 +42,6 @@ def _pool(*rows: tuple[str, str, str]) -> list[dict[str, str]]:
     return [{"id": i, "name": n, "note": t} for i, n, t in rows]
 
 
-# What a new install starts with. Migration 0042 sets the same lists as the column's default; a test keeps them equal.
 DEFAULT_MODEL_POOLS: dict[str, list[dict[str, str]]] = {
     "openrouter": _pool(
         ("anthropic/claude-opus-4.6", "Claude Opus 4.6", _OPUS),
@@ -54,9 +50,21 @@ DEFAULT_MODEL_POOLS: dict[str, list[dict[str, str]]] = {
         ("anthropic/claude-haiku-4.5", "Claude Haiku 4.5", _HAIKU),
         ("openai/gpt-5.4", "GPT-5.4", "Hard reasoning, code and calculations. Slower and more expensive."),
         ("openai/gpt-5-mini", "GPT-5 Mini", "Routine steps that still need some reasoning. Fast and cheap."),
-        ("openai/gpt-4.1", "GPT-4.1", "Following instructions closely without a thinking step. Medium speed and cost."),
-        ("google/gemini-3.1-pro-preview", "Gemini 3.1 Pro", "Long documents, charts and images. Medium speed, higher cost."),
-        ("google/gemini-3.5-flash", "Gemini 3.5 Flash", "Reading a lot of material quickly. Fast, lower cost."),
+        (
+            "openai/gpt-4.1",
+            "GPT-4.1",
+            "Following instructions closely without a thinking step. Medium speed and cost.",
+        ),
+        (
+            "google/gemini-3.1-pro-preview",
+            "Gemini 3.1 Pro",
+            "Long documents, charts and images. Medium speed, higher cost.",
+        ),
+        (
+            "google/gemini-3.5-flash",
+            "Gemini 3.5 Flash",
+            "Reading a lot of material quickly. Fast, lower cost.",
+        ),
         ("deepseek/deepseek-r1-0528", "DeepSeek R1", "Step-by-step reasoning on a budget. Slow, but cheap."),
     ),
     "bedrock": _pool(
@@ -65,7 +73,11 @@ DEFAULT_MODEL_POOLS: dict[str, list[dict[str, str]]] = {
         ("us.anthropic.claude-sonnet-4-5-20250929-v1:0", "Claude Sonnet 4.5", _SONNET),
         ("us.anthropic.claude-opus-4-5-20251101-v1:0", "Claude Opus 4.5", _OPUS),
         ("us.anthropic.claude-haiku-4-5-20251001-v1:0", "Claude Haiku 4.5", _HAIKU),
-        ("amazon.nova-pro-v1:0", "Amazon Nova Pro", "General work on text and images. Medium speed, lower cost."),
+        (
+            "amazon.nova-pro-v1:0",
+            "Amazon Nova Pro",
+            "General work on text and images. Medium speed, lower cost.",
+        ),
         ("amazon.nova-2-lite-v1:0", "Amazon Nova 2 Lite", "Simple, high-volume steps. Fast and cheap."),
     ),
 }
@@ -75,7 +87,6 @@ class EnabledModelIn(BaseModel):
     id: str = Field(min_length=1, max_length=200)
     name: str = Field(min_length=1, max_length=80)
     note: str = Field(default="", max_length=200)
-    # The model behind a Bedrock ARN that doesn't say it, so agents know its limits and its price.
     base_model: str = Field(default="", max_length=200)
 
     @field_validator("id", "name", "note", "base_model", mode="before")
@@ -153,12 +164,16 @@ def check_defaults(provider: str, pools: dict[str, Any], lead: str, specialist: 
         if not pools[p]:
             raise HTTPException(400, f"{PROVIDER_NAMES[p]} needs at least one enabled model")
     if provider and not lead:
-        raise HTTPException(400, f"choose a lead model from the models enabled for {PROVIDER_NAMES[provider]}")
+        raise HTTPException(
+            400, f"choose a lead model from the models enabled for {PROVIDER_NAMES[provider]}"
+        )
     allowed = _ids(m for p in ([provider] if provider else PROVIDER_NAMES) for m in pools[p])
     where = f"for {PROVIDER_NAMES[provider]}" if provider else "for any provider"
     for label, model in (("lead", lead), ("specialist", specialist)):
         if model and model not in allowed:
-            raise HTTPException(400, f"the {label} model {model!r} is not enabled {where}: enable it, or choose another")
+            raise HTTPException(
+                400, f"the {label} model {model!r} is not enabled {where}: enable it, or choose another"
+            )
 
 
 def runtime_models(pc: dict[str, Any]) -> list[dict[str, str]]:
@@ -179,6 +194,10 @@ def require_enabled_model(pc: dict[str, Any], model_id: str | None) -> None:
     if provider == "scripted":
         allowed = _ids(SCRIPTED_POOL)
     else:
-        allowed = _ids(m for p in ([provider] if provider else PROVIDER_NAMES) for m in pc["model_pools"].get(p) or [])
+        allowed = _ids(
+            m for p in ([provider] if provider else PROVIDER_NAMES) for m in pc["model_pools"].get(p) or []
+        )
     if wanted not in allowed:
-        raise HTTPException(400, f"the model {wanted!r} is not enabled: choose one of the enabled models, or the default")
+        raise HTTPException(
+            400, f"the model {wanted!r} is not enabled: choose one of the enabled models, or the default"
+        )

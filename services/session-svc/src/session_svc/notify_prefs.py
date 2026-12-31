@@ -11,7 +11,6 @@ from . import mailer, webpush
 
 OUTSIDE = ("push", "email", "teams")
 
-# (id, name shown in settings, channels on by default)
 CATEGORIES: list[tuple[str, str, set[str]]] = [
     ("approvals", "Approvals waiting for you", {"push", "teams"}),
     ("alerts", "Alerts", {"push", "teams"}),
@@ -50,9 +49,6 @@ def public_url(path: str = "") -> str:
     return base + (path if path.startswith("/") and not path.startswith("//") else "/")
 
 
-# What a person chose about notifications, out of their one row of `user_preference`. That row also holds how the app
-# looks for them (see ``preferences_api``), which nothing here reads or writes. Use it as `select {PREF_COLUMNS} from
-# user_preference up`.
 PREF_COLUMNS = (
     "up.principal_id, up.notify_channels as channels, up.time_zone, up.quiet_enabled, up.quiet_start, up.quiet_end,"
     " up.urgent_in_quiet, up.brief_enabled, up.brief_time, up.brief_days, up.brief_channels, up.brief_when_empty,"
@@ -63,18 +59,33 @@ PREF_COLUMNS = (
 def preferences(conn, principal_id: str, *, for_update: bool = False) -> dict[str, Any]:
     """A person's notification choices. ``for_update`` makes their row first if there is none, and locks it."""
     if for_update:
-        conn.execute("insert into user_preference (principal_id) values (%s) on conflict do nothing", (principal_id,))
+        conn.execute(
+            "insert into user_preference (principal_id) values (%s) on conflict do nothing", (principal_id,)
+        )
     row = conn.execute(
-        f"select {PREF_COLUMNS} from user_preference up where up.principal_id = %s" + (" for update" if for_update else ""),
+        f"select {PREF_COLUMNS} from user_preference up where up.principal_id = %s"
+        + (" for update" if for_update else ""),
         (principal_id,),
     ).fetchone()
     if row:
         return row
     return {
-        "principal_id": principal_id, "channels": {}, "time_zone": "", "quiet_enabled": False,
-        "quiet_start": time(19), "quiet_end": time(7), "urgent_in_quiet": False, "brief_enabled": False,
-        "brief_time": time(8), "brief_days": [1, 2, 3, 4, 5], "brief_channels": [], "brief_when_empty": "short",
-        "next_brief_at": None, "brief_last_for_date": None, "brief_last_sent_at": None, "brief_prev_sent_at": None,
+        "principal_id": principal_id,
+        "channels": {},
+        "time_zone": "",
+        "quiet_enabled": False,
+        "quiet_start": time(19),
+        "quiet_end": time(7),
+        "urgent_in_quiet": False,
+        "brief_enabled": False,
+        "brief_time": time(8),
+        "brief_days": [1, 2, 3, 4, 5],
+        "brief_channels": [],
+        "brief_when_empty": "short",
+        "next_brief_at": None,
+        "brief_last_for_date": None,
+        "brief_last_sent_at": None,
+        "brief_prev_sent_at": None,
     }
 
 
@@ -92,12 +103,16 @@ def firm_channels(conn) -> dict[str, dict]:
             (CHAT_STALE_SECONDS,),
         ).fetchall()
     }
-    # What the chat adapter last reported for Teams, kept on the channel's row. Nothing until it has.
     chats = {
         ch: {
-            "provider": ch, "workspace_id": r["workspace_id"], "workspace_name": r["workspace_name"],
-            "bot_name": r["bot_name"], "state": r["conn_state"], "detail": r["conn_detail"],
-            "seen_at": r["conn_seen_at"], "fresh": bool(r["fresh"]),
+            "provider": ch,
+            "workspace_id": r["workspace_id"],
+            "workspace_name": r["workspace_name"],
+            "bot_name": r["bot_name"],
+            "state": r["conn_state"],
+            "detail": r["conn_detail"],
+            "seen_at": r["conn_seen_at"],
+            "fresh": bool(r["fresh"]),
         }
         for ch, r in rows.items()
         if ch == "teams" and r["conn_seen_at"] is not None
@@ -112,8 +127,12 @@ def firm_channels(conn) -> dict[str, dict]:
             ready = bool(ch in chats and chats[ch]["state"] == "ok" and chats[ch]["fresh"] and public_url())
         row = rows[ch]
         out[ch] = {
-            "configured": ready, "enabled": row["enabled"], "allow_body": row["allow_body"],
-            "allow_decisions": row["allow_decisions"], "usable": ready and row["enabled"], "chat": chats.get(ch),
+            "configured": ready,
+            "enabled": row["enabled"],
+            "allow_body": row["allow_body"],
+            "allow_decisions": row["allow_decisions"],
+            "usable": ready and row["enabled"],
+            "chat": chats.get(ch),
         }
     return out
 
@@ -124,14 +143,16 @@ def reachable(conn, principal_id: str) -> dict[str, bool]:
     linked = {
         r["provider"]
         for r in conn.execute(
-            "select provider from chat_account where principal_id = %s and unlinked_at is null", (principal_id,)
+            "select provider from chat_account where principal_id = %s and unlinked_at is null",
+            (principal_id,),
         ).fetchall()
     }
     devices = conn.execute(
         "select 1 from push_subscription where principal_id = %s limit 1", (principal_id,)
     ).fetchone()
     return {
-        "push": bool(devices), "email": bool(person and mailer.address_of(person)),
+        "push": bool(devices),
+        "email": bool(person and mailer.address_of(person)),
         "teams": "teams" in linked,
     }
 
@@ -173,7 +194,6 @@ def next_brief(pref: dict, now: datetime, *, after: datetime | None = None) -> d
         d = day + timedelta(days=i)
         if d.isoweekday() not in pref["brief_days"]:
             continue
-        # fold=0 takes the first of a repeated hour; a skipped hour lands just after the change.
         at = datetime.combine(d, pref["brief_time"], tzinfo=tz).astimezone(UTC)
         if at > (after or now):
             return at

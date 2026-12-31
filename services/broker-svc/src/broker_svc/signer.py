@@ -49,12 +49,20 @@ class LocalSigner:
             key_path.parent.mkdir(parents=True, exist_ok=True)
             key = ec.generate_private_key(ec.SECP256R1())
             key_path.write_bytes(
-                key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption())
+                key.private_bytes(
+                    serialization.Encoding.PEM,
+                    serialization.PrivateFormat.PKCS8,
+                    serialization.NoEncryption(),
+                )
             )
             key_path.chmod(0o600)
         self._key = serialization.load_pem_private_key(key_path.read_bytes(), password=None)
         digest = hashes.Hash(hashes.SHA256())
-        digest.update(self._key.public_key().public_bytes(serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo))
+        digest.update(
+            self._key.public_key().public_bytes(
+                serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo
+            )
+        )
         self.kid = _b64(digest.finalize())[:16]
 
     def sign(self, claims: dict) -> str:
@@ -83,7 +91,10 @@ class KmsSigner:
         header = {"alg": "ES256", "typ": "JWT", "kid": self.kid}
         signing_input = f"{_b64(json.dumps(header, separators=(',', ':')).encode())}.{_b64(json.dumps(claims, separators=(',', ':')).encode())}"
         der = self._kms.sign(
-            KeyId=self.key_id, Message=signing_input.encode(), MessageType="RAW", SigningAlgorithm="ECDSA_SHA_256"
+            KeyId=self.key_id,
+            Message=signing_input.encode(),
+            MessageType="RAW",
+            SigningAlgorithm="ECDSA_SHA_256",
         )["Signature"]
         r, s = decode_dss_signature(der)
         return f"{signing_input}.{_b64(r.to_bytes(32, 'big') + s.to_bytes(32, 'big'))}"

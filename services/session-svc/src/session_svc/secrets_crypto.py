@@ -46,12 +46,12 @@ def _decode_aes256_key(raw_bytes: bytes, *, strict: bool) -> bytes:
     except UnicodeDecodeError as exc:
         if strict:
             raise HTTPException(
-                503, "configured secret encryption key must be 32 raw bytes, base64-encoded 32 bytes, or 64 hex chars"
+                503,
+                "configured secret encryption key must be 32 raw bytes, base64-encoded 32 bytes, or 64 hex chars",
             ) from exc
         if len(stripped) >= 32:
             return hashlib.sha256(stripped).digest()
         raise HTTPException(503, "configured secret encryption key is too short") from exc
-    # Try base64 first (e.g. `openssl rand -base64 32` -> 32 bytes)
     try:
         decoded = base64.b64decode(text, validate=True)
         if len(decoded) == 32:
@@ -60,7 +60,6 @@ def _decode_aes256_key(raw_bytes: bytes, *, strict: bool) -> bytes:
             return hashlib.sha256(decoded).digest()
     except ValueError:
         pass
-    # Try hex (e.g. `openssl rand -hex 32` -> 64 hex chars -> 32 bytes)
     if len(text) >= 64 and len(text) % 2 == 0:
         try:
             hx = bytes.fromhex(text)
@@ -83,7 +82,6 @@ def _secret_encryption_key() -> bytes:
     is_k8s = os.environ.get("CONCLAVE_SERVICE_AUTH", "static") == "k8s"
     env_key = os.environ.get("CONCLAVE_SECRET_ENC_KEY")
     if env_key is not None and env_key != "":
-        # Use os.fsencode so non-UTF-8 raw-byte secrets round-trip via surrogateescape without UnicodeEncodeError (LOW-4).
         return _decode_aes256_key(os.fsencode(env_key), strict=is_k8s)
     for file_env in ("CONCLAVE_SECRET_ENC_KEY_FILE", "CONCLAVE_TEMPORAL_CODEC_KEY_FILE"):
         p_str = os.environ.get(file_env, "").strip()
@@ -108,9 +106,11 @@ def _encrypt_provider_secret(provider: str, secret: str) -> tuple[bytes, bytes]:
 
 
 def _decrypt_provider_secret(provider: str, ciphertext: bytes, nonce: bytes) -> str:
-    return AESGCM(_secret_encryption_key()).decrypt(
-        bytes(nonce), bytes(ciphertext), provider.encode("utf-8")
-    ).decode("utf-8")
+    return (
+        AESGCM(_secret_encryption_key())
+        .decrypt(bytes(nonce), bytes(ciphertext), provider.encode("utf-8"))
+        .decode("utf-8")
+    )
 
 
 def _mask_secret_hint(secret: str) -> str:
@@ -167,11 +167,6 @@ def decrypt_event_source_secret(source_id: str, ciphertext: bytes, nonce: bytes)
     return _decrypt_provider_secret(f"event_source:{source_id}", ciphertext, nonce)
 
 
-# ---------------------------------------------------------------------------------------------- the one secrets table
-# Every stored secret is a row of `encrypted_secret`. `scope_kind` says what it belongs to, and the columns named here
-# say which one: a connector's bearer token is ("connector", connector_id=...), a person's sign-in to a file source is
-# ("file_source_user", file_source_id=..., principal_id=...). Each column is a foreign key that deletes the secret with
-# its owner. The table has no audit trigger, so callers write their own record of the change, without the secret.
 _SECRET_SCOPES: dict[str, tuple[str, ...]] = {
     "provider": ("provider",),
     "connector": ("connector_id",),
@@ -228,7 +223,17 @@ def store_secret(
               expires_at = excluded.expires_at, updated_by = excluded.updated_by, updated_at = now()
         returning *, (xmax = 0) as fresh
         """,
-        (new_id("sec"), scope_kind, *values, ciphertext, nonce, key_hint, account or "", expires_at, updated_by),
+        (
+            new_id("sec"),
+            scope_kind,
+            *values,
+            ciphertext,
+            nonce,
+            key_hint,
+            account or "",
+            expires_at,
+            updated_by,
+        ),
     ).fetchone()
 
 
@@ -279,7 +284,13 @@ def build_secrets_router(db: Database) -> APIRouter:
                     "updated_at": None,
                 }
             else:
-                out[prov] = {"configured": False, "source": "none", "hint": "", "updated_by": None, "updated_at": None}
+                out[prov] = {
+                    "configured": False,
+                    "source": "none",
+                    "hint": "",
+                    "updated_by": None,
+                    "updated_at": None,
+                }
         return out
 
     @router.put("/v1/config/provider-secrets/{provider}")
@@ -295,7 +306,13 @@ def build_secrets_router(db: Database) -> APIRouter:
         with db.tx() as conn:
             require_permission(conn, body.actor, "keys.manage")
             row = store_secret(
-                conn, "provider", provider=provider, ciphertext=ct, nonce=nonce, key_hint=hint, updated_by=body.actor
+                conn,
+                "provider",
+                provider=provider,
+                ciphertext=ct,
+                nonce=nonce,
+                key_hint=hint,
+                updated_by=body.actor,
             )
             conn.execute(
                 """
@@ -304,7 +321,9 @@ def build_secrets_router(db: Database) -> APIRouter:
                 """,
                 (
                     provider,
-                    json.dumps({"provider": provider, "key_hint": hint, "actor": body.actor, "reason": body.reason}),
+                    json.dumps(
+                        {"provider": provider, "key_hint": hint, "actor": body.actor, "reason": body.reason}
+                    ),
                 ),
             )
         return {
@@ -354,7 +373,9 @@ def build_secrets_router(db: Database) -> APIRouter:
         """Store an AES-256-GCM encrypted bearer token for an external MCP connector (write-only)."""
         cleaned = body.token.strip()
         if len(cleaned) < 4 or any(ord(c) < 32 or c in "\r\n" for c in cleaned):
-            raise HTTPException(400, "connector token must be at least 4 printable characters without line breaks")
+            raise HTTPException(
+                400, "connector token must be at least 4 printable characters without line breaks"
+            )
         ct, nonce = encrypt_connector_secret(server_id, cleaned)
         hint = _mask_secret_hint(cleaned)
         with db.tx() as conn:
@@ -364,10 +385,18 @@ def build_secrets_router(db: Database) -> APIRouter:
 
                 if not is_feature_enabled(conn, "custom_connectors", body.actor):
                     raise HTTPException(403, "Custom MCP connectors are disabled by feature flag policy.")
-            if not conn.execute("select 1 from connector_config where server_id = %s", (server_id,)).fetchone():
+            if not conn.execute(
+                "select 1 from connector_config where server_id = %s", (server_id,)
+            ).fetchone():
                 raise HTTPException(404, f"unknown connector {server_id!r}")
             row = store_secret(
-                conn, "connector", connector_id=server_id, ciphertext=ct, nonce=nonce, key_hint=hint, updated_by=body.actor
+                conn,
+                "connector",
+                connector_id=server_id,
+                ciphertext=ct,
+                nonce=nonce,
+                key_hint=hint,
+                updated_by=body.actor,
             )
             conn.execute(
                 "update connector_config set catalog_version = catalog_version + 1, updated_at = now() where server_id = %s",
@@ -380,7 +409,9 @@ def build_secrets_router(db: Database) -> APIRouter:
                 """,
                 (
                     server_id,
-                    json.dumps({"server_id": server_id, "key_hint": hint, "actor": body.actor, "reason": body.reason}),
+                    json.dumps(
+                        {"server_id": server_id, "key_hint": hint, "actor": body.actor, "reason": body.reason}
+                    ),
                 ),
             )
         return {
@@ -431,20 +462,30 @@ def build_secrets_router(db: Database) -> APIRouter:
             if server_id not in _BUILTIN_MCP_SERVERS:
                 from .features import is_feature_enabled
 
-                if not is_feature_enabled(conn, "custom_connectors", task["requested_by"], space_id=space["space_id"]):
+                if not is_feature_enabled(
+                    conn, "custom_connectors", task["requested_by"], space_id=space["space_id"]
+                ):
                     return {"configured": False, "token": "", "blocked_reason": "feature_disabled"}
             cc = conn.execute("select * from connector_config where server_id = %s", (server_id,)).fetchone()
             if not cc or not cc.get("enabled"):
                 return {"configured": False, "token": "", "blocked_reason": "connector_unavailable"}
             if not connector_permits_space(cc, space["space_id"], space.get("division_id")):
                 return {"configured": False, "token": "", "blocked_reason": "space_not_permitted"}
-            if cc.get("auth_type") != "user_oauth" and not cc.get("label_groups") and not cc.get("is_public_data"):
+            if (
+                cc.get("auth_type") != "user_oauth"
+                and not cc.get("label_groups")
+                and not cc.get("is_public_data")
+            ):
                 return {"configured": False, "token": "", "blocked_reason": "connector_unclassified"}
             if cc.get("label_groups"):
                 conn_lid = intern_label(conn, Label.of(all_of=sorted(cc["label_groups"])))
                 ep = epoch_info(conn, task["space_id"], int(task["epoch"]))
                 if not ep or not label_set_readable([conn_lid], set(ep["permitted_label_ids"])):
-                    return {"configured": False, "token": "", "blocked_reason": "connector_label_not_permitted"}
+                    return {
+                        "configured": False,
+                        "token": "",
+                        "blocked_reason": "connector_label_not_permitted",
+                    }
             if not any(
                 p == f"{server_id}.*" or p == "*" or p.startswith(f"{server_id}.")
                 for p in (task.get("scope") or [])
@@ -504,9 +545,7 @@ def build_secrets_router(db: Database) -> APIRouter:
             scope = r.get("rollout_scope") or "global"
             out_of_scope = (
                 scope == "divisions" and not (set(r.get("allowed_divisions") or []) & my_divs)
-            ) or (
-                scope == "spaces" and not (set(r.get("allowed_spaces") or []) & my_spaces)
-            )
+            ) or (scope == "spaces" and not (set(r.get("allowed_spaces") or []) & my_spaces))
             if out_of_scope and not r["connected"]:
                 continue
             exp = r.get("expires_at")
@@ -541,7 +580,9 @@ def build_secrets_router(db: Database) -> APIRouter:
             if not cc:
                 raise HTTPException(404, f"unknown connector {server_id!r}")
             if cc["auth_type"] != "user_oauth":
-                raise HTTPException(400, f"connector {server_id!r} does not use per-user OAuth authentication")
+                raise HTTPException(
+                    400, f"connector {server_id!r} does not use per-user OAuth authentication"
+                )
             if not cc["enabled"]:
                 raise HTTPException(400, f"connector {server_id!r} is disabled")
             ct, nonce = encrypt_connector_user_secret(server_id, body.actor, cleaned)
@@ -607,7 +648,9 @@ def build_secrets_router(db: Database) -> APIRouter:
         (`space.kind == 'personal'` unless `allow_shared_room_reads=True`).
         """
         if caller.name in ("edge", "conclave-edge-api", "data", "sandbox", "conclave-sandbox-mcp"):
-            raise HTTPException(403, f"service {caller.name!r} is not authorized to read user connector secrets")
+            raise HTTPException(
+                403, f"service {caller.name!r} is not authorized to read user connector secrets"
+            )
         with db.tx() as conn:
             task = conn.execute("select * from task where task_id = %s", (task_id,)).fetchone()
             if not task or task["status"] != "running":
@@ -620,7 +663,8 @@ def build_secrets_router(db: Database) -> APIRouter:
             if not person or not person.get("active", True) or person.get("is_service"):
                 return {"configured": False, "token": "", "blocked_reason": "principal_ineligible"}
             space = conn.execute(
-                "select space_id, kind, division_id, label_mode from space where space_id = %s", (task["space_id"],)
+                "select space_id, kind, division_id, label_mode from space where space_id = %s",
+                (task["space_id"],),
             ).fetchone()
             if not space:
                 return {"configured": False, "token": "", "blocked_reason": "unknown_space"}
@@ -630,11 +674,11 @@ def build_secrets_router(db: Database) -> APIRouter:
             if server_id not in _BUILTIN_MCP_SERVERS:
                 from .features import is_feature_enabled
 
-                if not is_feature_enabled(conn, "custom_connectors", task["requested_by"], space_id=space["space_id"]):
+                if not is_feature_enabled(
+                    conn, "custom_connectors", task["requested_by"], space_id=space["space_id"]
+                ):
                     return {"configured": False, "token": "", "blocked_reason": "feature_disabled"}
-            cc = conn.execute(
-                "select * from connector_config where server_id = %s", (server_id,)
-            ).fetchone()
+            cc = conn.execute("select * from connector_config where server_id = %s", (server_id,)).fetchone()
             if not cc or not cc.get("enabled") or cc.get("auth_type") != "user_oauth":
                 return {"configured": False, "token": "", "blocked_reason": "connector_unavailable"}
             if not connector_permits_space(cc, space["space_id"], space.get("division_id")):
@@ -643,13 +687,19 @@ def build_secrets_router(db: Database) -> APIRouter:
                 conn_lid = intern_label(conn, Label.of(all_of=sorted(cc["label_groups"])))
                 ep = epoch_info(conn, space["space_id"], int(task["epoch"]))
                 if not ep or not label_set_readable([conn_lid], set(ep["permitted_label_ids"])):
-                    return {"configured": False, "token": "", "blocked_reason": "connector_label_not_permitted"}
+                    return {
+                        "configured": False,
+                        "token": "",
+                        "blocked_reason": "connector_label_not_permitted",
+                    }
             if space["kind"] != "personal" and not cc.get("allow_shared_room_reads"):
                 return {"configured": False, "token": "", "blocked_reason": "personal_space_only"}
             if space["kind"] == "division":
-                # Division spaces have open declared audiences where future joiners do not have OAuth tokens
-                # intersected at read time; never permit single-user OAuth reads into division rooms.
-                return {"configured": False, "token": "", "blocked_reason": "shared_room_oauth_requires_private_room"}
+                return {
+                    "configured": False,
+                    "token": "",
+                    "blocked_reason": "shared_room_oauth_requires_private_room",
+                }
             if not any(
                 p == f"{server_id}.*" or p == "*" or p.startswith(f"{server_id}.")
                 for p in (task.get("scope") or [])
@@ -674,7 +724,11 @@ def build_secrets_router(db: Database) -> APIRouter:
                             "blocked_reason": "shared_room_oauth_requires_read_allowlist",
                         }
                     if effective_label_mode(conn, space) == Mode.STRICT:
-                        return {"configured": False, "token": "", "blocked_reason": "strict_mode_disallows_shared_oauth"}
+                        return {
+                            "configured": False,
+                            "token": "",
+                            "blocked_reason": "strict_mode_disallows_shared_oauth",
+                        }
                 member_rows: dict[str, dict] = {}
                 for pid in active_members:
                     mrow = load_secret(conn, "connector_user", connector_id=server_id, principal_id=pid)

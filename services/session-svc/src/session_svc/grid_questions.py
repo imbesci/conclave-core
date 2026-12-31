@@ -74,7 +74,6 @@ class Question(BaseModel):
     @model_validator(mode="before")
     @classmethod
     def _no_control_chars(cls, data: Any) -> Any:
-        # Check before StringConstraints(strip_whitespace=True) strips leading/trailing \x0b, \x0c, \x1c-\x1f.
         _check_no_control_chars(data)
         return data
 
@@ -105,7 +104,6 @@ def check_rule(rule: FlagRule, title: str, answer_type: str, unit: str, options:
         raise ValueError(f"The flag rule for “{title}” needs a word to look for")
 
 
-# ------------------------------------------------------------------ values
 _UNIT_CUR_RE = re.compile(
     r"(?:(?<![A-Za-z])(?:USD|CAD|AUD|HKD|NZD|SGD|US|CA|AU|HK|NZ|SG|[CAS]))?\$"
     r"|[€£¥]"
@@ -142,8 +140,18 @@ def _wrong_currency_reason(unit: str, ours: str, theirs: str) -> str:
     return f"write an amount in {label}, not {theirs}; don't convert between currencies"
 
 
-_PERIODS = {"day": "day", "days": "day", "month": "month", "months": "month", "mo": "month", "mos": "month",
-            "year": "year", "years": "year", "yr": "year", "yrs": "year"}  # fmt: skip
+_PERIODS = {
+    "day": "day",
+    "days": "day",
+    "month": "month",
+    "months": "month",
+    "mo": "month",
+    "mos": "month",
+    "year": "year",
+    "years": "year",
+    "yr": "year",
+    "yrs": "year",
+}
 
 
 def period_of(text: str) -> str | None:
@@ -164,7 +172,7 @@ def _parse_number(text: str, unit: str, *, first: bool = False) -> float:
         raise ValueError("write a single number")
     f = figures[0]
     if first and re.match(r",\d{1,2}(?!\d)", text[f.end :]):
-        raise ValueError("write the number with a decimal point")  # "4,50x" is 4.5, not 4
+        raise ValueError("write the number with a decimal point")
     theirs, ours = period_of(text), period_of(unit)
     if theirs and ours and theirs != ours:
         factor = {("year", "month"): Decimal(12), ("month", "year"): 1 / Decimal(12)}.get((theirs, ours))
@@ -178,7 +186,6 @@ def _parse_number(text: str, unit: str, *, first: bool = False) -> float:
     if f.has_currency and kind != "amount" and unit:
         raise ValueError(f"write the number in {unit}")
     if not f.has_unit:
-        # The full amount typed into a column of millions: "$250,000,000" in $m is 250.
         full = kind == "amount" and scale >= 1_000_000 and abs(f.value) >= 1_000_000
         value = f.value / scale if full else f.value
     elif f.kind != kind:
@@ -192,13 +199,34 @@ def _parse_number(text: str, unit: str, *, first: bool = False) -> float:
     return float(value)
 
 
-_MONTHS = {m: i for i, names in enumerate(
-    ("jan january", "feb february", "mar march", "apr april", "may", "jun june", "jul july", "aug august",
-     "sep sept september", "oct october", "nov november", "dec december"), 1) for m in names.split()}  # fmt: skip
+_MONTHS = {
+    m: i
+    for i, names in enumerate(
+        (
+            "jan january",
+            "feb february",
+            "mar march",
+            "apr april",
+            "may",
+            "jun june",
+            "jul july",
+            "aug august",
+            "sep sept september",
+            "oct october",
+            "nov november",
+            "dec december",
+        ),
+        1,
+    )
+    for m in names.split()
+}
 _MONTH = "(?P<mon>" + "|".join(sorted(_MONTHS, key=len, reverse=True)) + r")\b\.?"
 _DATE_RES = [
     re.compile(r"\b(?P<y>\d{4})-(?P<m>\d{1,2})(?:-(?P<d>\d{1,2}))?\b"),
-    re.compile(rf"\b(?P<d>\d{{1,2}})(?:st|nd|rd|th)?(?:\s+day)?(?:\s+of)?[\s-]+{_MONTH},?[\s-]+(?P<y>\d{{4}}|\d{{2}})\b", re.IGNORECASE),
+    re.compile(
+        rf"\b(?P<d>\d{{1,2}})(?:st|nd|rd|th)?(?:\s+day)?(?:\s+of)?[\s-]+{_MONTH},?[\s-]+(?P<y>\d{{4}}|\d{{2}})\b",
+        re.IGNORECASE,
+    ),
     re.compile(rf"\b{_MONTH}\s*(?P<d>\d{{1,2}})(?:st|nd|rd|th)?,?\s+(?P<y>\d{{4}})\b", re.IGNORECASE),
     re.compile(rf"\b{_MONTH},?[\s-]*(?:of\s+)?(?P<y>\d{{4}})\b", re.IGNORECASE),
     re.compile(r"\b(?P<a>\d{1,2})[/.](?P<b>\d{1,2})[/.](?P<y>\d{4}|\d{2})\b"),
@@ -251,7 +279,11 @@ def parse_answer(
         if not items:
             raise ValueError("write at least one item")
         return items
-    text = str("yes" if raw is True else "no" if raw is False else "" if raw is None else raw).replace("\x00", "").strip()
+    text = (
+        str("yes" if raw is True else "no" if raw is False else "" if raw is None else raw)
+        .replace("\x00", "")
+        .strip()
+    )
     if not text:
         raise ValueError("write an answer")
     if answer_type == "number":
@@ -259,7 +291,6 @@ def parse_answer(
     if answer_type == "date":
         return _parse_date(text)
     if answer_type == "yes_no":
-        # "N/A" is neither: only the word itself counts, not the letters before a slash.
         first = re.match(r"(yes|y|true|no|n|false)(?![\w/]|\s*/)", text.casefold())
         if first:
             return first[1] in ("yes", "y", "true")
@@ -314,7 +345,6 @@ def rule_flag(rule: dict | None, stated: bool, value: Any, column: dict) -> str:
             kind, unit = column["answer_type"], column.get("unit") or ""
             target = parse_answer(limit, kind, unit, column.get("options") or [])
             shown = display_value(target, kind, unit)
-            # Dates compare as text; a bare year or month covers its whole span, so 2027 isn't "after 2027-06-30".
             width = min(len(str(value)), len(str(target)))
             hit = {
                 "above": lambda: value > target,
@@ -327,15 +357,44 @@ def rule_flag(rule: dict | None, stated: bool, value: Any, column: dict) -> str:
     if not hit:
         return ""
     says = {
-        "above": f"Above {shown}", "below": f"Below {shown}", "before": f"Before {shown}", "after": f"After {shown}",
-        "is": f"The answer is {shown}", "is_not": f"The answer isn't {shown}", "contains": f"Mentions “{shown}”",
+        "above": f"Above {shown}",
+        "below": f"Below {shown}",
+        "before": f"Before {shown}",
+        "after": f"After {shown}",
+        "is": f"The answer is {shown}",
+        "is_not": f"The answer isn't {shown}",
+        "contains": f"Mentions “{shown}”",
         "not_stated": "Not stated in the document",
-    }[when]  # fmt: skip
+    }[when]
     return f"{says}. {note}" if note else says
 
 
-_ONES = ["zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten", "eleven", "twelve", "thirteen", "fourteen", "fifteen", "sixteen", "seventeen", "eighteen", "nineteen"]
-_TENS = {w: (i + 2) * 10 for i, w in enumerate(["twenty", "thirty", "forty", "fifty", "sixty", "seventy", "eighty", "ninety"])}
+_ONES = [
+    "zero",
+    "one",
+    "two",
+    "three",
+    "four",
+    "five",
+    "six",
+    "seven",
+    "eight",
+    "nine",
+    "ten",
+    "eleven",
+    "twelve",
+    "thirteen",
+    "fourteen",
+    "fifteen",
+    "sixteen",
+    "seventeen",
+    "eighteen",
+    "nineteen",
+]
+_TENS = {
+    w: (i + 2) * 10
+    for i, w in enumerate(["twenty", "thirty", "forty", "fifty", "sixty", "seventy", "eighty", "ninety"])
+}
 _WORD = "|".join([*sorted(_ONES, key=len, reverse=True), *_TENS, "hundred"])
 _NUMBER_WORDS = re.compile(rf"\b(?:{_WORD})(?:(?:[\s-]+|\s+and\s+)(?:{_WORD}))*\b", re.IGNORECASE)
 
@@ -366,17 +425,16 @@ def number_claims(value: float, unit: str, source: str = "") -> list[Figure]:
     ours, theirs = period_of(unit), periods_in(source)
     if ours == "month" and (not source or "year" in theirs) and n % 3 == 0:
         years = (n / Decimal(12)).normalize()
-        # Converted years must match accurately (e.g. 24 months = 2.00 years must not match 1.5 years via integer rounding).
         return figures_in(plain) + [Figure(years, Decimal("0.01"), "amount", False, False, f"{years:f}")]
     if ours == "year" and (not source or "month" in theirs):
         months = (n * Decimal(12)).normalize()
         if months == months.to_integral_value() or (months * 2) == (months * 2).to_integral_value():
-            return figures_in(plain) + [Figure(months, Decimal("0.01"), "amount", False, False, f"{months:f}")]
+            return figures_in(plain) + [
+                Figure(months, Decimal("0.01"), "amount", False, False, f"{months:f}")
+            ]
     if kind == "percent":
         out = figures_in(f"{n * scale:f}%")
         if scale == Decimal("0.01"):
-            # Tables headed "Margin (bps)" write bare "350" rather than "350 bps" or "3.5%".
-            # Marking kind="bps", has_unit=True matches bare "350" while rejecting "$350", "$350M", "350%", and "350x".
             raw = figures_in(plain)
             if raw:
                 bps_bare = Figure(raw[0].value, raw[0].step, "bps", True, False, plain)
@@ -392,7 +450,7 @@ def number_claims(value: float, unit: str, source: str = "") -> list[Figure]:
         out = figures_in(f"{plain} {word}")
     else:
         out = figures_in(plain)
-        if abs(n) >= 1000:  # a table headed "$ in millions" shows 344 for 344,000,000
+        if abs(n) >= 1000:
             for power, word in ((3, "thousand"), (6, "million"), (9, "billion")):
                 if abs(n) >= Decimal(1).scaleb(power):
                     out += figures_in(f"{n.scaleb(-power):f} {word}")
@@ -402,12 +460,25 @@ def number_claims(value: float, unit: str, source: str = "") -> list[Figure]:
     return out
 
 
-# ------------------------------------------------------------------ starter sets
-def _q(title: str, question: str, answer_type: str = "text", unit: str = "", *, options=(), guidance="", rule=None) -> dict:
+def _q(
+    title: str,
+    question: str,
+    answer_type: str = "text",
+    unit: str = "",
+    *,
+    options=(),
+    guidance="",
+    rule=None,
+) -> dict:
     return Question(
-        title=title, question=question, answer_type=answer_type, unit=unit, options=list(options), guidance=guidance,
+        title=title,
+        question=question,
+        answer_type=answer_type,
+        unit=unit,
+        options=list(options),
+        guidance=guidance,
         flag_rule=dict(zip(("when", "value", "note"), rule, strict=False)) if rule else None,
-    ).model_dump()  # fmt: skip
+    ).model_dump()
 
 
 STARTER_SETS: list[dict[str, Any]] = [
@@ -418,16 +489,54 @@ STARTER_SETS: list[dict[str, Any]] = [
         "questions": [
             _q("Borrower", "Who is the borrower? Give its full legal name."),
             _q("Agreement date", "What is the date of the agreement?", "date"),
-            _q("Facility size", "What is the total amount of all commitments under the agreement?", "number", "$m"),
+            _q(
+                "Facility size",
+                "What is the total amount of all commitments under the agreement?",
+                "number",
+                "$m",
+            ),
             _q("Facilities", "Which facilities does it provide, with the amount of each?", "list"),
-            _q("Maturity", "When does the term loan mature? If there is no term loan, when does the main facility mature?", "date"),
-            _q("Margin", "What margin over the reference rate applies at closing?", "number", "bps", guidance="If pricing steps with leverage, give the margin that applies at closing."),
+            _q(
+                "Maturity",
+                "When does the term loan mature? If there is no term loan, when does the main facility mature?",
+                "date",
+            ),
+            _q(
+                "Margin",
+                "What margin over the reference rate applies at closing?",
+                "number",
+                "bps",
+                guidance="If pricing steps with leverage, give the margin that applies at closing.",
+            ),
             _q("Rate floor", "What is the reference rate floor?", "number", "%"),
-            _q("Leverage covenant", "What is the maximum leverage ratio the borrower must maintain at closing?", "number", "x", guidance="Give the first test level if it steps down.", rule=("above", "6", "High for a maintenance test.")),
-            _q("Coverage covenant", "What is the minimum interest coverage ratio the borrower must maintain?", "number", "x"),
-            _q("Covenant type", "Do the financial covenants always apply, or only when the revolver is drawn past a threshold?", "choice", options=("Always tested", "Springing", "None"), rule=("is", "None", "There is no financial covenant.")),
+            _q(
+                "Leverage covenant",
+                "What is the maximum leverage ratio the borrower must maintain at closing?",
+                "number",
+                "x",
+                guidance="Give the first test level if it steps down.",
+                rule=("above", "6", "High for a maintenance test."),
+            ),
+            _q(
+                "Coverage covenant",
+                "What is the minimum interest coverage ratio the borrower must maintain?",
+                "number",
+                "x",
+            ),
+            _q(
+                "Covenant type",
+                "Do the financial covenants always apply, or only when the revolver is drawn past a threshold?",
+                "choice",
+                options=("Always tested", "Springing", "None"),
+                rule=("is", "None", "There is no financial covenant."),
+            ),
             _q("Equity cure", "May the owners cure a covenant breach with new equity? Say how often if so."),
-            _q("EBITDA add-backs", "Is there a cap on cost savings and synergies added back to EBITDA?", "yes_no", rule=("is", "No", "Add-backs are uncapped.")),
+            _q(
+                "EBITDA add-backs",
+                "Is there a cap on cost savings and synergies added back to EBITDA?",
+                "yes_no",
+                rule=("is", "No", "Add-backs are uncapped."),
+            ),
             _q("Change of control", "What happens on a change of control?"),
             _q("Governing law", "Which law governs the agreement?"),
         ],
@@ -439,13 +548,34 @@ STARTER_SETS: list[dict[str, Any]] = [
         "questions": [
             _q("Counterparty", "Who is the other party to the agreement?"),
             _q("Effective date", "What is the effective date?", "date"),
-            _q("Mutual", "Do the confidentiality obligations bind both parties?", "yes_no", rule=("is", "No", "Only one side is bound.")),
-            _q("Term", "How long do the confidentiality obligations last, in months?", "number", "months", rule=("above", "24", "Longer than two years.")),
+            _q(
+                "Mutual",
+                "Do the confidentiality obligations bind both parties?",
+                "yes_no",
+                rule=("is", "No", "Only one side is bound."),
+            ),
+            _q(
+                "Term",
+                "How long do the confidentiality obligations last, in months?",
+                "number",
+                "months",
+                rule=("above", "24", "Longer than two years."),
+            ),
             _q("Non-solicit", "Is there a restriction on hiring or soliciting employees? Give its length."),
-            _q("Standstill", "Is there a standstill on buying the company's securities?", "yes_no", rule=("is", "Yes", "Check with compliance before trading.")),
+            _q(
+                "Standstill",
+                "Is there a standstill on buying the company's securities?",
+                "yes_no",
+                rule=("is", "Yes", "Check with compliance before trading."),
+            ),
             _q("Permitted recipients", "Who may the information be shared with?", "list"),
             _q("Return or destroy", "Must the information be returned or destroyed on request?", "yes_no"),
-            _q("Residuals clause", "Is there a residuals clause covering information kept in memory?", "yes_no", rule=("is", "Yes")),
+            _q(
+                "Residuals clause",
+                "Is there a residuals clause covering information kept in memory?",
+                "yes_no",
+                rule=("is", "Yes"),
+            ),
             _q("Governing law", "Which law governs the agreement?"),
         ],
     },
@@ -458,13 +588,43 @@ STARTER_SETS: list[dict[str, Any]] = [
             _q("Year end", "What is the end date of the latest full year covered?", "date"),
             _q("Revenue", "What was total revenue for the latest full year?", "number", "$m"),
             _q("Prior revenue", "What was total revenue for the year before?", "number", "$m"),
-            _q("EBITDA", "What was EBITDA for the latest full year, as the company reports it?", "number", "$m", guidance="Leave it as not stated if the document doesn't give an EBITDA figure. Don't calculate one.", rule=("below", "0", "EBITDA is negative.")),
-            _q("Net income", "What was net income for the latest full year?", "number", "$m", rule=("below", "0", "The company made a loss.")),
+            _q(
+                "EBITDA",
+                "What was EBITDA for the latest full year, as the company reports it?",
+                "number",
+                "$m",
+                guidance="Leave it as not stated if the document doesn't give an EBITDA figure. Don't calculate one.",
+                rule=("below", "0", "EBITDA is negative."),
+            ),
+            _q(
+                "Net income",
+                "What was net income for the latest full year?",
+                "number",
+                "$m",
+                rule=("below", "0", "The company made a loss."),
+            ),
             _q("Total debt", "What was total debt at year end?", "number", "$m"),
             _q("Cash", "What were cash and cash equivalents at year end?", "number", "$m"),
-            _q("Operating cash flow", "What was net cash from operating activities for the latest full year?", "number", "$m", rule=("below", "0", "Operations used cash.")),
-            _q("Audit opinion", "What kind of audit opinion was given?", "choice", options=("Unqualified", "Qualified", "Adverse", "Disclaimer", "Not audited"), rule=("is_not", "Unqualified")),
-            _q("Going concern", "Do the statements or the auditor raise doubt about the company as a going concern?", "yes_no", rule=("is", "Yes", "Read the auditor's paragraph.")),
+            _q(
+                "Operating cash flow",
+                "What was net cash from operating activities for the latest full year?",
+                "number",
+                "$m",
+                rule=("below", "0", "Operations used cash."),
+            ),
+            _q(
+                "Audit opinion",
+                "What kind of audit opinion was given?",
+                "choice",
+                options=("Unqualified", "Qualified", "Adverse", "Disclaimer", "Not audited"),
+                rule=("is_not", "Unqualified"),
+            ),
+            _q(
+                "Going concern",
+                "Do the statements or the auditor raise doubt about the company as a going concern?",
+                "yes_no",
+                rule=("is", "Yes", "Read the auditor's paragraph."),
+            ),
         ],
     },
     {
@@ -481,7 +641,11 @@ STARTER_SETS: list[dict[str, Any]] = [
             _q("Annual rent", "What is the base rent for the first full year?", "number", "$"),
             _q("Rent increases", "How does the rent increase during the term?"),
             _q("Renewal options", "What options does the tenant have to renew?"),
-            _q("Early termination", "May the tenant end the lease early? Give the conditions.", rule=("not_stated", "", "No early exit found.")),
+            _q(
+                "Early termination",
+                "May the tenant end the lease early? Give the conditions.",
+                rule=("not_stated", "", "No early exit found."),
+            ),
             _q("Security deposit", "How much is the security deposit?", "number", "$"),
             _q("Assignment", "Does the tenant need the landlord's consent to assign or sublet?", "yes_no"),
         ],

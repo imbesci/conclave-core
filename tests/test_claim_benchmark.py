@@ -44,7 +44,6 @@ def _src(text: str, ref: str = "doc-bench#0") -> Source:
     )
 
 
-# Shared realistic financial source documents used across multiple pairs.
 _CREDIT_MEMO = (
     "The borrower maintains a Revolving Credit Facility ($150M) with a commitment fee (50 bps) "
     "and available liquidity ($85M), providing covenant headroom (12.4%). "
@@ -130,9 +129,7 @@ _CREDIT_TERMS_SRC = (
     "Excluding one-time charges, Adjusted EBITDA was $84M."
 )
 
-# 168 hand-marked cases spanning all 14 categories + every reviewer finding example.
 BENCHMARK_CASES: tuple[Case, ...] = (
-    # ---- 1. Credit memos (14) ----
     Case("cm_01", "credit_memo", "supported", "The Revolving Credit Facility is $150M.", _CREDIT_MEMO),
     Case("cm_02", "credit_memo", "supported", "The commitment fee is 50 bps.", _CREDIT_MEMO),
     Case("cm_03", "credit_memo", "supported", "Available liquidity is $85M.", _CREDIT_MEMO),
@@ -146,8 +143,13 @@ BENCHMARK_CASES: tuple[Case, ...] = (
     Case("cm_11", "credit_memo", "wrong", "Available liquidity is $150M.", _CREDIT_MEMO),
     Case("cm_12", "credit_memo", "wrong", "Capital expenditures totaled $42.5M in FY2024.", _CREDIT_MEMO),
     Case("cm_13", "credit_memo", "wrong", "Cash on hand was $50M.", _CREDIT_MEMO),
-    Case("cm_14", "credit_memo", "checker", "Total liquidity of $85M consists of cash and revolver availability.", _CREDIT_MEMO),
-    # ---- 2. Term sheets (12) ----
+    Case(
+        "cm_14",
+        "credit_memo",
+        "checker",
+        "Total liquidity of $85M consists of cash and revolver availability.",
+        _CREDIT_MEMO,
+    ),
     Case("ts_01", "term_sheet", "supported", "Term Loan B is $500M.", _TERM_SHEET),
     Case("ts_02", "term_sheet", "supported", "Term Loan B matures on June 30, 2029.", _TERM_SHEET),
     Case("ts_03", "term_sheet", "supported", "Term Loan B carries a 0.75% SOFR floor.", _TERM_SHEET),
@@ -158,22 +160,62 @@ BENCHMARK_CASES: tuple[Case, ...] = (
     Case("ts_08", "term_sheet", "supported", "The springing leverage covenant is 5.25x.", _TERM_SHEET),
     Case("ts_09", "term_sheet", "wrong", "Term Loan B matures in 2028.", _TERM_SHEET),
     Case("ts_10", "term_sheet", "wrong", "The Senior Secured Notes carry a 3.75% coupon.", _TERM_SHEET),
-    Case("ts_11", "term_sheet", "wrong", "The springing leverage covenant triggers below 35% utilization.", _TERM_SHEET),
-    Case("ts_12", "term_sheet", "checker", "All-in initial coupon exceeds 4.50% given the SOFR floor and 375 bps spread.", _TERM_SHEET),
-    # ---- 3. Covenant certificates (12) ----
+    Case(
+        "ts_11",
+        "term_sheet",
+        "wrong",
+        "The springing leverage covenant triggers below 35% utilization.",
+        _TERM_SHEET,
+    ),
+    Case(
+        "ts_12",
+        "term_sheet",
+        "checker",
+        "All-in initial coupon exceeds 4.50% given the SOFR floor and 375 bps spread.",
+        _TERM_SHEET,
+    ),
     Case("cc_01", "covenant_cert", "supported", "Consolidated net leverage ratio was 4.10x.", _COVENANT_CERT),
-    Case("cc_02", "covenant_cert", "supported", "The maximum permitted leverage covenant is 4.50x.", _COVENANT_CERT),
+    Case(
+        "cc_02",
+        "covenant_cert",
+        "supported",
+        "The maximum permitted leverage covenant is 4.50x.",
+        _COVENANT_CERT,
+    ),
     Case("cc_03", "covenant_cert", "supported", "Interest coverage ratio was 3.40x.", _COVENANT_CERT),
-    Case("cc_04", "covenant_cert", "supported", "Minimum interest coverage requirement is 2.50x.", _COVENANT_CERT),
+    Case(
+        "cc_04",
+        "covenant_cert",
+        "supported",
+        "Minimum interest coverage requirement is 2.50x.",
+        _COVENANT_CERT,
+    ),
     Case("cc_05", "covenant_cert", "supported", "Minimum liquidity was $62.0M.", _COVENANT_CERT),
     Case("cc_06", "covenant_cert", "supported", "The liquidity floor is $25.0M.", _COVENANT_CERT),
-    Case("cc_07", "covenant_cert", "supported", "The certificate covers the quarter ended 31 December 2025.", _COVENANT_CERT),
+    Case(
+        "cc_07",
+        "covenant_cert",
+        "supported",
+        "The certificate covers the quarter ended 31 December 2025.",
+        _COVENANT_CERT,
+    ),
     Case("cc_08", "covenant_cert", "wrong", "Consolidated net leverage ratio was 4.50x.", _COVENANT_CERT),
     Case("cc_09", "covenant_cert", "wrong", "Interest coverage ratio was 2.50x.", _COVENANT_CERT),
-    Case("cc_10", "covenant_cert", "wrong", "Northwind is in compliance with its 4.5x leverage covenant.", "Northwind is not in compliance with its 4.5x leverage covenant."),
+    Case(
+        "cc_10",
+        "covenant_cert",
+        "wrong",
+        "Northwind is in compliance with its 4.5x leverage covenant.",
+        "Northwind is not in compliance with its 4.5x leverage covenant.",
+    ),
     Case("cc_11", "covenant_cert", "wrong", "The maximum leverage covenant is above 4.50x.", _COVENANT_CERT),
-    Case("cc_12", "covenant_cert", "checker", "The borrower must keep leverage at or below 4.50x.", "The Borrower shall not permit the Leverage Ratio to exceed 4.50x on any test date."),
-    # ---- 4. 10-K tables with scale headers (16) ----
+    Case(
+        "cc_12",
+        "covenant_cert",
+        "checker",
+        "The borrower must keep leverage at or below 4.50x.",
+        "The Borrower shall not permit the Leverage Ratio to exceed 4.50x on any test date.",
+    ),
     Case("t10_01", "10k_tables", "supported", "FY2025 revenue was $344.0M.", _TABLE_10K_M),
     Case("t10_02", "10k_tables", "supported", "FY2025 Adjusted EBITDA was $84.0M.", _TABLE_10K_M),
     Case("t10_03", "10k_tables", "supported", "FY2025 gross profit was $182.3M.", _TABLE_10K_M),
@@ -188,9 +230,20 @@ BENCHMARK_CASES: tuple[Case, ...] = (
     Case("t10_12", "10k_tables", "supported", "Northwind leverage was 4.1x.", _TABLE_MIXED_UNITS),
     Case("t10_13", "10k_tables", "wrong", "FY2025 revenue was $344.0B.", _TABLE_10K_M),
     Case("t10_14", "10k_tables", "wrong", "Northwind spread was 350%.", _TABLE_MIXED_UNITS),
-    Case("t10_15", "10k_tables", "wrong", "| Metric | Value |\n| --- | --- |\n| Autumn | 50 |", "Autumn is 50 million."),
-    Case("t10_16", "10k_tables", "wrong", "| Metric Value | Description |\n| --- | --- |\n| $999M | FY2026 EBITDA |", "FY2026 EBITDA was $344M."),
-    # ---- 5. Tables with several year columns (14) ----
+    Case(
+        "t10_15",
+        "10k_tables",
+        "wrong",
+        "| Metric | Value |\n| --- | --- |\n| Autumn | 50 |",
+        "Autumn is 50 million.",
+    ),
+    Case(
+        "t10_16",
+        "10k_tables",
+        "wrong",
+        "| Metric Value | Description |\n| --- | --- |\n| $999M | FY2026 EBITDA |",
+        "FY2026 EBITDA was $344M.",
+    ),
     Case("my_01", "multi_year_tables", "supported", "FY2023 revenue was $285.0M.", _TABLE_10K_M),
     Case("my_02", "multi_year_tables", "supported", "FY2024 revenue was $310.0M.", _TABLE_10K_M),
     Case("my_03", "multi_year_tables", "supported", "FY2024 Adjusted EBITDA was $74.5M.", _TABLE_10K_M),
@@ -204,8 +257,13 @@ BENCHMARK_CASES: tuple[Case, ...] = (
     Case("my_11", "multi_year_tables", "wrong", "FY2023 net leverage was 4.10x.", _TABLE_10K_M),
     Case("my_12", "multi_year_tables", "wrong", "Q3 2025 operating income was $16.5M.", _TABLE_10K_K),
     Case("my_13", "multi_year_tables", "wrong", "FY2025 Adjusted EBITDA was $344.0M.", _TABLE_10K_M),
-    Case("my_14", "multi_year_tables", "checker", "Revenue grew consistently every year from $285.0M in FY2023 to $344.0M in FY2025.", _TABLE_10K_M),
-    # ---- 6. Bank decks (12) ----
+    Case(
+        "my_14",
+        "multi_year_tables",
+        "checker",
+        "Revenue grew consistently every year from $285.0M in FY2023 to $344.0M in FY2025.",
+        _TABLE_10K_M,
+    ),
     Case("bd_01", "bank_decks", "supported", "Full-year revenue was $1.18 billion.", _BANK_DECK),
     Case("bd_02", "bank_decks", "supported", "Full-year revenue was $1.2B.", _BANK_DECK),
     Case("bd_03", "bank_decks", "supported", "Revenue rose 9.4% YoY.", _BANK_DECK),
@@ -218,60 +276,203 @@ BENCHMARK_CASES: tuple[Case, ...] = (
     Case("bd_10", "bank_decks", "wrong", "Net leverage ended the quarter at 4.12x.", _BANK_DECK),
     Case("bd_11", "bank_decks", "wrong", "Full-year revenue was $1.18M.", _BANK_DECK),
     Case("bd_12", "bank_decks", "checker", "Net leverage declined by 0.37x over the past year.", _BANK_DECK),
-    # ---- 7. Emails (10) ----
-    Case("em_01", "emails", "supported", "Available liquidity ($85M) is comfortable.", "Available liquidity is $85M."),
-    Case("em_02", "emails", "supported", "FY2025 revenue was $344M.", "Revenue was $310M in FY2024 and $344M in FY2025."),
-    Case("em_03", "emails", "supported", "FY2024 revenue was $310M.", "Revenue was $310M in FY2024 and $344M in FY2025."),
-    Case("em_04", "emails", "supported", "Northwind debt is $344M.", "Northwind debt is $344M and cash is $12M."),
-    Case("em_05", "emails", "supported", "Northwind cash is $12M.", "Northwind debt is $344M and cash is $12M."),
-    Case("em_06", "emails", "wrong", "FY2024 revenue was $344M.", "Revenue was $310M in FY2024 and $344M in FY2025."),
-    Case("em_07", "emails", "wrong", "Summary:\n```\nNorthwind leverage is 9.9x and EBITDA is $999M.\n```", _CREDIT_MEMO, include_fenced=True),
-    Case("em_08", "emails", "wrong", "Summary:\n~~~\nNorthwind leverage is 9.9x.", _CREDIT_MEMO, include_fenced=True),
-    Case("em_09", "emails", "checker", "As discussed on the call, management remains constructive on 2027 deleveraging.", _CREDIT_MEMO),
-    Case("em_10", "emails", "checker", "Leverage improved after the acquisition and should keep trending down toward 3.5x.", _CREDIT_MEMO),
-    # ---- 8. Brackets: asides vs losses (14) ----
-    Case("br_01", "brackets", "supported", "Term Loan B is $500M.", "Borrower closed a Term Loan B ($500M) due 2029."),
-    Case("br_02", "brackets", "supported", "EBITDA margin is 24.4%.", "Borrower reported strong EBITDA margin (24.4%) in Q4."),
-    Case("br_03", "brackets", "supported", "Net leverage is 4.1x.", "Consolidated net leverage (4.10x) improved in Q4."),
+    Case(
+        "em_01",
+        "emails",
+        "supported",
+        "Available liquidity ($85M) is comfortable.",
+        "Available liquidity is $85M.",
+    ),
+    Case(
+        "em_02",
+        "emails",
+        "supported",
+        "FY2025 revenue was $344M.",
+        "Revenue was $310M in FY2024 and $344M in FY2025.",
+    ),
+    Case(
+        "em_03",
+        "emails",
+        "supported",
+        "FY2024 revenue was $310M.",
+        "Revenue was $310M in FY2024 and $344M in FY2025.",
+    ),
+    Case(
+        "em_04",
+        "emails",
+        "supported",
+        "Northwind debt is $344M.",
+        "Northwind debt is $344M and cash is $12M.",
+    ),
+    Case(
+        "em_05", "emails", "supported", "Northwind cash is $12M.", "Northwind debt is $344M and cash is $12M."
+    ),
+    Case(
+        "em_06",
+        "emails",
+        "wrong",
+        "FY2024 revenue was $344M.",
+        "Revenue was $310M in FY2024 and $344M in FY2025.",
+    ),
+    Case(
+        "em_07",
+        "emails",
+        "wrong",
+        "Summary:\n```\nNorthwind leverage is 9.9x and EBITDA is $999M.\n```",
+        _CREDIT_MEMO,
+        include_fenced=True,
+    ),
+    Case(
+        "em_08",
+        "emails",
+        "wrong",
+        "Summary:\n~~~\nNorthwind leverage is 9.9x.",
+        _CREDIT_MEMO,
+        include_fenced=True,
+    ),
+    Case(
+        "em_09",
+        "emails",
+        "checker",
+        "As discussed on the call, management remains constructive on 2027 deleveraging.",
+        _CREDIT_MEMO,
+    ),
+    Case(
+        "em_10",
+        "emails",
+        "checker",
+        "Leverage improved after the acquisition and should keep trending down toward 3.5x.",
+        _CREDIT_MEMO,
+    ),
+    Case(
+        "br_01",
+        "brackets",
+        "supported",
+        "Term Loan B is $500M.",
+        "Borrower closed a Term Loan B ($500M) due 2029.",
+    ),
+    Case(
+        "br_02",
+        "brackets",
+        "supported",
+        "EBITDA margin is 24.4%.",
+        "Borrower reported strong EBITDA margin (24.4%) in Q4.",
+    ),
+    Case(
+        "br_03",
+        "brackets",
+        "supported",
+        "Net leverage is 4.1x.",
+        "Consolidated net leverage (4.10x) improved in Q4.",
+    ),
     Case("br_04", "brackets", "supported", "Net income was -$50M.", "Net Income: ($50M)."),
     Case("br_05", "brackets", "supported", "FY2025 net income was -$12.5M.", _TABLE_10K_M),
-    Case("br_06", "brackets", "supported", "Free cash flow was -$12.5M.", "Free cash flow was ($12.5) million."),
-    Case("br_07", "brackets", "supported", "Operating loss was -$18.2M.", "Operating loss ($18.2M) widened in Q4."),
-    Case("br_08", "brackets", "supported", "Net cash used in operating activities was -$14.2M.", "Net cash used in operating activities ($14.2M)."),
+    Case(
+        "br_06", "brackets", "supported", "Free cash flow was -$12.5M.", "Free cash flow was ($12.5) million."
+    ),
+    Case(
+        "br_07",
+        "brackets",
+        "supported",
+        "Operating loss was -$18.2M.",
+        "Operating loss ($18.2M) widened in Q4.",
+    ),
+    Case(
+        "br_08",
+        "brackets",
+        "supported",
+        "Net cash used in operating activities was -$14.2M.",
+        "Net cash used in operating activities ($14.2M).",
+    ),
     Case("br_09", "brackets", "wrong", "Net income was $50M.", "Net Income: ($50M)."),
     Case("br_10", "brackets", "wrong", "FY2025 net income was $12.5M.", _TABLE_10K_M),
     Case("br_11", "brackets", "wrong", "Free cash flow was $12.5M.", "Free cash flow was ($12.5) million."),
-    Case("br_12", "brackets", "wrong", "Operating loss was $18.2M.", "Operating loss ($18.2M) widened in Q4."),
+    Case(
+        "br_12", "brackets", "wrong", "Operating loss was $18.2M.", "Operating loss ($18.2M) widened in Q4."
+    ),
     Case("br_13", "brackets", "wrong", "The Revolving Credit Facility is -$150M.", _CREDIT_MEMO),
     Case("br_14", "brackets", "checker", "Northwind debt is $344M.", "Northwind debt was $344M ($12M cash)."),
-    # ---- 9. Currencies (12) ----
     Case("cu_01", "currencies", "supported", "Debt is $100M.", "Debt is USD 100 million."),
     Case("cu_02", "currencies", "supported", "FY2025 European revenue was €465.0M.", _TABLE_EUR),
     Case("cu_03", "currencies", "supported", "FY2025 European EBITDA was EUR 104.5 million.", _TABLE_EUR),
-    Case("cu_04", "currencies", "supported", "UK facility size is £75M.", "UK facility size is GBP 75 million."),
+    Case(
+        "cu_04", "currencies", "supported", "UK facility size is £75M.", "UK facility size is GBP 75 million."
+    ),
     Case("cu_05", "currencies", "supported", "Japanese debt is ¥100M.", "Japanese debt is JPY 100 million."),
     Case("cu_06", "currencies", "supported", "Swiss tranche is CHF 50M.", "Swiss tranche is CHF 50 million."),
     Case("cu_07", "currencies", "wrong", "Debt is $100M.", "Debt is ¥100M."),
     Case("cu_08", "currencies", "wrong", "Debt is $100M.", "Debt is €100M."),
     Case("cu_09", "currencies", "wrong", "FY2025 revenue was €344.0M.", _TABLE_10K_M),
     Case("cu_10", "currencies", "wrong", "FY2025 European revenue was $465.0M.", _TABLE_EUR),
-    Case("cu_11", "currencies", "wrong", "EBITDA guidance upper bound is €350M.", "Guidance for FY26 EBITDA is $340–350M."),
-    Case("cu_12", "currencies", "checker", "Revenue was approximately $500M at current FX rates.", _TABLE_EUR),
-    # ---- 10. Ranges (10) ----
-    Case("rg_01", "ranges", "supported", "FY26 EBITDA guidance is $340M to $350M.", "Guidance for FY26 EBITDA is $340–350M."),
-    Case("rg_02", "ranges", "supported", "Lower end of FY26 EBITDA guidance is $340M.", "Guidance for FY26 EBITDA is $340–350M."),
-    Case("rg_03", "ranges", "supported", "Upper end of FY26 EBITDA guidance is $350M.", "Guidance for FY26 EBITDA is $340–350M."),
-    Case("rg_04", "ranges", "supported", "Target leverage is 3.0x to 3.5x.", "Target leverage is 3.0 to 3.5x."),
-    Case("rg_05", "ranges", "supported", "Margin guidance is 14% to 16%.", "Margin guidance is 14%–16% for FY26."),
-    Case("rg_06", "ranges", "supported", "Pricing spread is 250 bps to 300 bps.", "Pricing spread ranges from 250–300 bps."),
-    Case("rg_07", "ranges", "wrong", "FY26 EBITDA guidance is $345M.", "Guidance for FY26 EBITDA is $340–350M."),
+    Case(
+        "cu_11",
+        "currencies",
+        "wrong",
+        "EBITDA guidance upper bound is €350M.",
+        "Guidance for FY26 EBITDA is $340–350M.",
+    ),
+    Case(
+        "cu_12", "currencies", "checker", "Revenue was approximately $500M at current FX rates.", _TABLE_EUR
+    ),
+    Case(
+        "rg_01",
+        "ranges",
+        "supported",
+        "FY26 EBITDA guidance is $340M to $350M.",
+        "Guidance for FY26 EBITDA is $340–350M.",
+    ),
+    Case(
+        "rg_02",
+        "ranges",
+        "supported",
+        "Lower end of FY26 EBITDA guidance is $340M.",
+        "Guidance for FY26 EBITDA is $340–350M.",
+    ),
+    Case(
+        "rg_03",
+        "ranges",
+        "supported",
+        "Upper end of FY26 EBITDA guidance is $350M.",
+        "Guidance for FY26 EBITDA is $340–350M.",
+    ),
+    Case(
+        "rg_04", "ranges", "supported", "Target leverage is 3.0x to 3.5x.", "Target leverage is 3.0 to 3.5x."
+    ),
+    Case(
+        "rg_05",
+        "ranges",
+        "supported",
+        "Margin guidance is 14% to 16%.",
+        "Margin guidance is 14%–16% for FY26.",
+    ),
+    Case(
+        "rg_06",
+        "ranges",
+        "supported",
+        "Pricing spread is 250 bps to 300 bps.",
+        "Pricing spread ranges from 250–300 bps.",
+    ),
+    Case(
+        "rg_07", "ranges", "wrong", "FY26 EBITDA guidance is $345M.", "Guidance for FY26 EBITDA is $340–350M."
+    ),
     Case("rg_08", "ranges", "wrong", "Target leverage is 4.0x.", "Target leverage is 3.0 to 3.5x."),
     Case("rg_09", "ranges", "wrong", "Margin guidance is 18%.", "Margin guidance is 14%–16% for FY26."),
-    Case("rg_10", "ranges", "checker", "Midpoint of FY26 EBITDA guidance is $345M.", "Guidance for FY26 EBITDA is $340–350M."),
-    # ---- 11. Basis points & ratios (12) ----
+    Case(
+        "rg_10",
+        "ranges",
+        "checker",
+        "Midpoint of FY26 EBITDA guidance is $345M.",
+        "Guidance for FY26 EBITDA is $340–350M.",
+    ),
     Case("bp_01", "bps_ratios", "supported", "The spread widened by 0.45%.", "The spread widened 45 bps."),
     Case("bp_02", "bps_ratios", "supported", "Margin widened 1.2pp.", "Margin widened 120 basis points."),
-    Case("bp_03", "bps_ratios", "supported", "Interest coverage is 4.1 times.", "Interest coverage ratio is 4.1x."),
+    Case(
+        "bp_03",
+        "bps_ratios",
+        "supported",
+        "Interest coverage is 4.1 times.",
+        "Interest coverage ratio is 4.1x.",
+    ),
     Case("bp_04", "bps_ratios", "supported", "Leverage is 4.1 turns.", "Net leverage is 4.1x."),
     Case("bp_05", "bps_ratios", "supported", "Operating margin is 18.2%.", "operating_margin: 0.182"),
     Case("bp_06", "bps_ratios", "supported", "Harbor spread is 2.75%.", _TABLE_MIXED_UNITS),
@@ -280,42 +481,161 @@ BENCHMARK_CASES: tuple[Case, ...] = (
     Case("bp_09", "bps_ratios", "wrong", "Revenue was $344M.", "Revenue was 344."),
     Case("bp_10", "bps_ratios", "wrong", "Revenue was 344.", "Revenue was $344M."),
     Case("bp_11", "bps_ratios", "wrong", "Dividend yield is 18.2%.", "Dividend is $0.182 per share."),
-    Case("bp_12", "bps_ratios", "checker", "Spread narrowed by 50 bps relative to the prior refinancing.", "Spread is 350 bps compared to 400 bps previously."),
-    # ---- 12. Dates (10) ----
-    Case("dt_01", "dates", "supported", "The credit agreement matured on 31 December 2026.", "The credit agreement matures as at December 31, 2026."),
+    Case(
+        "bp_12",
+        "bps_ratios",
+        "checker",
+        "Spread narrowed by 50 bps relative to the prior refinancing.",
+        "Spread is 350 bps compared to 400 bps previously.",
+    ),
+    Case(
+        "dt_01",
+        "dates",
+        "supported",
+        "The credit agreement matured on 31 December 2026.",
+        "The credit agreement matures as at December 31, 2026.",
+    ),
     Case("dt_02", "dates", "supported", "Audit report is dated Dec 2026.", "Audit report date: 2026-12-31."),
-    Case("dt_03", "dates", "supported", "Earnings recovery is expected in 2027.", "Management expects earnings recovery in Q2 2027."),
-    Case("dt_04", "dates", "supported", "Earnings were reported for Q3 2026.", "Earnings results for 3Q26 were released."),
-    Case("dt_05", "dates", "supported", "Revenue guidance applies to FY26.", "Revenue guidance applies to fiscal 2026."),
-    Case("dt_06", "dates", "wrong", "Earnings recovery is expected in Q2 2027.", "Management expects earnings recovery sometime in 2027."),
-    Case("dt_07", "dates", "wrong", "The senior revolver matures in 2028.", "The Los Angeles Olympics take place in 2028."),
+    Case(
+        "dt_03",
+        "dates",
+        "supported",
+        "Earnings recovery is expected in 2027.",
+        "Management expects earnings recovery in Q2 2027.",
+    ),
+    Case(
+        "dt_04",
+        "dates",
+        "supported",
+        "Earnings were reported for Q3 2026.",
+        "Earnings results for 3Q26 were released.",
+    ),
+    Case(
+        "dt_05",
+        "dates",
+        "supported",
+        "Revenue guidance applies to FY26.",
+        "Revenue guidance applies to fiscal 2026.",
+    ),
+    Case(
+        "dt_06",
+        "dates",
+        "wrong",
+        "Earnings recovery is expected in Q2 2027.",
+        "Management expects earnings recovery sometime in 2027.",
+    ),
+    Case(
+        "dt_07",
+        "dates",
+        "wrong",
+        "The senior revolver matures in 2028.",
+        "The Los Angeles Olympics take place in 2028.",
+    ),
     Case("dt_08", "dates", "wrong", "Bond issuance closed in H1 2026.", "Bond issuance closed in H2 2026."),
     Case("dt_09", "dates", "wrong", "Management targets 3.5x by 2028.", _CREDIT_MEMO),
     Case("dt_10", "dates", "checker", "Closing occurred on 4 March 2026.", "Closing date: 03/04/2026."),
-    # ---- 13. Negations & polarity (12) ----
-    Case("ng_01", "negations_polarity", "wrong", "Northwind cash is $344M.", "Northwind debt is $344M and cash is $12M."),
+    Case(
+        "ng_01",
+        "negations_polarity",
+        "wrong",
+        "Northwind cash is $344M.",
+        "Northwind debt is $344M and cash is $12M.",
+    ),
     Case("ng_02", "negations_polarity", "wrong", "Net revenue was $344M.", "Net debt was $344M."),
-    Case("ng_03", "negations_polarity", "wrong", "Adjusted net income was $84M.", "Adjusted EBITDA was $84M."),
+    Case(
+        "ng_03", "negations_polarity", "wrong", "Adjusted net income was $84M.", "Adjusted EBITDA was $84M."
+    ),
     Case("ng_04", "negations_polarity", "wrong", "Gross leverage is 4.1x.", "Net leverage is 4.1x."),
     Case("ng_05", "negations_polarity", "wrong", "Gross margin was 18%.", "Net margin was 18%."),
-    Case("ng_06", "negations_polarity", "wrong", "Leverage must stay above 4.5x.", "Leverage must stay below 4.5x."),
-    Case("ng_07", "negations_polarity", "wrong", "The borrower breached its 4.5x leverage covenant.", "The borrower did not breach its 4.5x leverage covenant."),
-    Case("ng_08", "negations_polarity", "wrong", "An Event of Default occurred under the 5.0x covenant.", "No Event of Default has occurred under the 5.0x covenant."),
-    Case("ng_09", "negations_polarity", "wrong", "Northwind's Term Loan is $150M.", "Northwind's Revolving Credit Facility is $150M."),
-    Case("ng_10", "negations_polarity", "checker", "The borrower did not breach its 4.5x leverage covenant.", "The borrower did not breach its 4.5x leverage covenant."),
-    Case("ng_11", "negations_polarity", "checker", "The borrower is not in compliance with the 4.5x covenant.", "Northwind is not in compliance with its 4.5x leverage covenant."),
-    Case("ng_12", "negations_polarity", "checker", "No debt matures in 2026.", "The borrower has no debt maturing in 2026."),
-    # ---- 14. Credit terms (10) ----
-    Case("ct_01", "credit_terms", "supported", "An Event of Default occurs above 5.0x net leverage.", _CREDIT_TERMS_SRC),
+    Case(
+        "ng_06",
+        "negations_polarity",
+        "wrong",
+        "Leverage must stay above 4.5x.",
+        "Leverage must stay below 4.5x.",
+    ),
+    Case(
+        "ng_07",
+        "negations_polarity",
+        "wrong",
+        "The borrower breached its 4.5x leverage covenant.",
+        "The borrower did not breach its 4.5x leverage covenant.",
+    ),
+    Case(
+        "ng_08",
+        "negations_polarity",
+        "wrong",
+        "An Event of Default occurred under the 5.0x covenant.",
+        "No Event of Default has occurred under the 5.0x covenant.",
+    ),
+    Case(
+        "ng_09",
+        "negations_polarity",
+        "wrong",
+        "Northwind's Term Loan is $150M.",
+        "Northwind's Revolving Credit Facility is $150M.",
+    ),
+    Case(
+        "ng_10",
+        "negations_polarity",
+        "checker",
+        "The borrower did not breach its 4.5x leverage covenant.",
+        "The borrower did not breach its 4.5x leverage covenant.",
+    ),
+    Case(
+        "ng_11",
+        "negations_polarity",
+        "checker",
+        "The borrower is not in compliance with the 4.5x covenant.",
+        "Northwind is not in compliance with its 4.5x leverage covenant.",
+    ),
+    Case(
+        "ng_12",
+        "negations_polarity",
+        "checker",
+        "No debt matures in 2026.",
+        "The borrower has no debt maturing in 2026.",
+    ),
+    Case(
+        "ct_01",
+        "credit_terms",
+        "supported",
+        "An Event of Default occurs above 5.0x net leverage.",
+        _CREDIT_TERMS_SRC,
+    ),
     Case("ct_02", "credit_terms", "supported", "Default interest rate is 2.0%.", _CREDIT_TERMS_SRC),
     Case("ct_03", "credit_terms", "supported", "Historical default rate is 0.5%.", _CREDIT_TERMS_SRC),
     Case("ct_04", "credit_terms", "supported", "Non-GAAP Adjusted EBITDA was $84M.", _CREDIT_TERMS_SRC),
     Case("ct_05", "credit_terms", "supported", "Non-current debt totaled $344M.", _CREDIT_TERMS_SRC),
-    Case("ct_06", "credit_terms", "supported", "Non-cash stock-based compensation was $11.5M.", _CREDIT_TERMS_SRC),
+    Case(
+        "ct_06",
+        "credit_terms",
+        "supported",
+        "Non-cash stock-based compensation was $11.5M.",
+        _CREDIT_TERMS_SRC,
+    ),
     Case("ct_07", "credit_terms", "supported", "Non-performing loans totaled $45M.", _CREDIT_TERMS_SRC),
-    Case("ct_08", "credit_terms", "supported", "Excluding one-time charges, Adjusted EBITDA was $84M.", _CREDIT_TERMS_SRC),
-    Case("ct_09", "credit_terms", "wrong", "An Event of Default occurs below 5.0x net leverage.", _CREDIT_TERMS_SRC),
-    Case("ct_10", "credit_terms", "checker", "Adjusted EBITDA was $84M.", "Excluding one-time charges, Adjusted EBITDA was $84M."),
+    Case(
+        "ct_08",
+        "credit_terms",
+        "supported",
+        "Excluding one-time charges, Adjusted EBITDA was $84M.",
+        _CREDIT_TERMS_SRC,
+    ),
+    Case(
+        "ct_09",
+        "credit_terms",
+        "wrong",
+        "An Event of Default occurs below 5.0x net leverage.",
+        _CREDIT_TERMS_SRC,
+    ),
+    Case(
+        "ct_10",
+        "credit_terms",
+        "checker",
+        "Adjusted EBITDA was $84M.",
+        "Excluding one-time charges, Adjusted EBITDA was $84M.",
+    ),
 )
 
 
@@ -347,7 +667,6 @@ def test_realistic_claim_benchmark_meets_precision_and_recall_limits():
         elif case.mark == "supported":
             missed_supported.append(f"{case.id} ({case.category}): {case.claim!r}")
 
-    # Print comparison table in test output.
     lines = [
         "",
         f"{'Category':<20} | {'Total':>5} | {'Supp Pass':>11} | {'Wrong Pass':>10} | {'Checker Def':>11}",
@@ -368,21 +687,24 @@ def test_realistic_claim_benchmark_meets_precision_and_recall_limits():
     wt, wp = totals["wrong_total"], totals["wrong_pass"]
     ct, cp = totals["checker_total"], totals["checker_pass"]
     recall = sp / st
-    lines.extend([
-        "-" * 70,
-        (
-            f"{'TOTAL':<20} | {len(BENCHMARK_CASES):>5} | {sp:>3}/{st:<3} ({100 * recall:>5.1f}%)"
-            f" | {wp:>3}/{wt:<6} | {ct - cp:>3}/{ct:<7}"
-        ),
-        "",
-    ])
+    lines.extend(
+        [
+            "-" * 70,
+            (
+                f"{'TOTAL':<20} | {len(BENCHMARK_CASES):>5} | {sp:>3}/{st:<3} ({100 * recall:>5.1f}%)"
+                f" | {wp:>3}/{wt:<6} | {ct - cp:>3}/{ct:<7}"
+            ),
+            "",
+        ]
+    )
     print("\n".join(lines))
 
-    # Hard limit 1: NO wrong claim may ever pass by rule.
-    assert not wrong_passes, f"{len(wrong_passes)} wrong claim(s) falsely passed by rule:\n" + "\n".join(wrong_passes)
-    # Hard limit 2: at least 90% of plainly correct claims must pass by rule.
+    assert not wrong_passes, f"{len(wrong_passes)} wrong claim(s) falsely passed by rule:\n" + "\n".join(
+        wrong_passes
+    )
     assert recall >= 0.90, (
-        f"Supported recall {100 * recall:.1f}% ({sp}/{st}) is below 90%.\nMissed:\n" + "\n".join(missed_supported)
+        f"Supported recall {100 * recall:.1f}% ({sp}/{st}) is below 90%.\nMissed:\n"
+        + "\n".join(missed_supported)
     )
 
 
@@ -396,7 +718,6 @@ def test_recheck_does_not_overrule_correct_checker_answers_on_headers_or_bracket
     k_src = _src(_TABLE_10K_K, ref="10k-k#0")
     locate = verification._locator([tbl_src, memo_src, k_src])
 
-    # Correct table-row quotes (direct & calculated) must pass recheck.
     for ans, ref, quote in (
         ("FY2025 revenue was $344.0M.", "10k#0", "| Revenue | 285.0 | 310.0 | 344.0 | +11.0% |"),
         ("FY2025 net income was -$12.5M.", "10k#0", "| Net Income | 18.4 | 21.2 | (12.5) | -159.0% |"),
@@ -405,10 +726,13 @@ def test_recheck_does_not_overrule_correct_checker_answers_on_headers_or_bracket
         ("Available liquidity ($85M) is comfortable.", "memo#0", "available liquidity ($85M)"),
     ):
         c = split_claims(ans)[0]
-        got = recheck(c, {"verdict": "supported", "sources": [{"server": "docs", "object_ref": ref, "quote": quote}]}, locate)
+        got = recheck(
+            c,
+            {"verdict": "supported", "sources": [{"server": "docs", "object_ref": ref, "quote": quote}]},
+            locate,
+        )
         assert got.verdict == "supported", f"recheck overruled {ans!r}: {got.note}"
 
-    # Calculated margin from two isolated rows of a ($ in millions) table must pass recheck.
     c_margin = split_claims("FY2025 EBITDA margin was 24.4%.")[0]
     got_calc = recheck(
         c_margin,
@@ -418,8 +742,20 @@ def test_recheck_does_not_overrule_correct_checker_answers_on_headers_or_bracket
                 {
                     "expression": "ebitda / revenue * 100",
                     "inputs": [
-                        {"name": "ebitda", "value": "$84.0M", "server": "docs", "object_ref": "10k#0", "quote": "| Adjusted EBITDA | 66.0 | 74.5 | 84.0 | +12.8% |"},
-                        {"name": "revenue", "value": "$344.0M", "server": "docs", "object_ref": "10k#0", "quote": "| Revenue | 285.0 | 310.0 | 344.0 | +11.0% |"},
+                        {
+                            "name": "ebitda",
+                            "value": "$84.0M",
+                            "server": "docs",
+                            "object_ref": "10k#0",
+                            "quote": "| Adjusted EBITDA | 66.0 | 74.5 | 84.0 | +12.8% |",
+                        },
+                        {
+                            "name": "revenue",
+                            "value": "$344.0M",
+                            "server": "docs",
+                            "object_ref": "10k#0",
+                            "quote": "| Revenue | 285.0 | 310.0 | 344.0 | +11.0% |",
+                        },
                     ],
                 }
             ],
@@ -428,16 +764,39 @@ def test_recheck_does_not_overrule_correct_checker_answers_on_headers_or_bracket
     )
     assert got_calc.verdict == "calculated", f"recheck overruled calculated table margin: {got_calc.note}"
 
-    # Wrong year column or wrong sign must still fail recheck.
     c_wrong_yr = split_claims("FY2024 revenue was $344.0M.")[0]
-    assert recheck(
-        c_wrong_yr,
-        {"verdict": "supported", "sources": [{"server": "docs", "object_ref": "10k#0", "quote": "| Revenue | 285.0 | 310.0 | 344.0 | +11.0% |"}]},
-        locate,
-    ).verdict != "supported"
+    assert (
+        recheck(
+            c_wrong_yr,
+            {
+                "verdict": "supported",
+                "sources": [
+                    {
+                        "server": "docs",
+                        "object_ref": "10k#0",
+                        "quote": "| Revenue | 285.0 | 310.0 | 344.0 | +11.0% |",
+                    }
+                ],
+            },
+            locate,
+        ).verdict
+        != "supported"
+    )
     c_wrong_sign = split_claims("FY2025 net income was $12.5M.")[0]
-    assert recheck(
-        c_wrong_sign,
-        {"verdict": "supported", "sources": [{"server": "docs", "object_ref": "10k#0", "quote": "| Net Income | 18.4 | 21.2 | (12.5) | -159.0% |"}]},
-        locate,
-    ).verdict != "supported"
+    assert (
+        recheck(
+            c_wrong_sign,
+            {
+                "verdict": "supported",
+                "sources": [
+                    {
+                        "server": "docs",
+                        "object_ref": "10k#0",
+                        "quote": "| Net Income | 18.4 | 21.2 | (12.5) | -159.0% |",
+                    }
+                ],
+            },
+            locate,
+        ).verdict
+        != "supported"
+    )

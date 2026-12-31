@@ -70,7 +70,8 @@ def load_comments(
     roots: dict[str, dict] = {}
     for row in rows:
         if not all(
-            label_set_readable(row["label_ids"], r) and label_set_readable(row["parent_label_ids"], r) for r in readers
+            label_set_readable(row["label_ids"], r) and label_set_readable(row["parent_label_ids"], r)
+            for r in readers
         ):
             continue
         if row["parent_comment_id"] is None:
@@ -78,8 +79,10 @@ def load_comments(
         elif (root := roots.get(row["parent_comment_id"])) and row["deleted_at"] is None:
             root["replies"].append(row)
     kept = [
-        c for c in roots.values()
-        if (c["deleted_at"] is None or (c["replies"] and not open_only)) and not (open_only and c["status"] != "open")
+        c
+        for c in roots.values()
+        if (c["deleted_at"] is None or (c["replies"] and not open_only))
+        and not (open_only and c["status"] != "open")
     ]
     return kept[-limit:]
 
@@ -111,7 +114,11 @@ def for_agent(comment: dict) -> dict:
         "anchor": comment["anchor"],
         "body": comment["body"],
         **(
-            {"replies": [{"author_name": r["author_name"], "body": r["body"]} for r in comment["replies"][:10]]}
+            {
+                "replies": [
+                    {"author_name": r["author_name"], "body": r["body"]} for r in comment["replies"][:10]
+                ]
+            }
             if comment["replies"]
             else {}
         ),
@@ -156,7 +163,9 @@ def build_comments_router(db: Database) -> APIRouter:
         if seers:
             from .notify_delivery import safe_outside_title
 
-            who = conn.execute("select display_name from principal where principal_id = %s", (row["author"],)).fetchone()
+            who = conn.execute(
+                "select display_name from principal where principal_id = %s", (row["author"],)
+            ).fetchone()
             raw_safe = f"{who['display_name']} mentioned you in a comment in {space['name']}"
             safe_title = safe_outside_title(conn, {"space_id": space["space_id"], "safe_title": raw_safe})
             notify(
@@ -170,12 +179,19 @@ def build_comments_router(db: Database) -> APIRouter:
                 space_id=space["space_id"],
                 epoch=where["since"],
                 label_ids=sorted(set(where["labels"] or [])),
-                source={"feature": "comment", "ref": row["comment_id"], "comment_id": row["comment_id"], "artifact_id": art["artifact_id"]},
+                source={
+                    "feature": "comment",
+                    "ref": row["comment_id"],
+                    "comment_id": row["comment_id"],
+                    "artifact_id": art["artifact_id"],
+                },
                 dedupe_key=f"mention:{row['comment_id']}",
             )
 
     def _shown(conn, row: dict) -> dict:
-        p = conn.execute("select display_name from principal where principal_id = %s", (row["author"],)).fetchone()
+        p = conn.execute(
+            "select display_name from principal where principal_id = %s", (row["author"],)
+        ).fetchone()
         return public({**row, "author_name": p["display_name"] if p else row["author"]})
 
     @router.get("/v1/spaces/{space_id}/artifacts/{artifact_id}/comments")
@@ -185,7 +201,9 @@ def build_comments_router(db: Database) -> APIRouter:
             min_epoch = mem["joined_epoch"] if space["kind"] == "private" else 0
             return [
                 public(c)
-                for c in load_comments(conn, space_id, [art["series_id"]], min_epoch=min_epoch, readers=[mine])
+                for c in load_comments(
+                    conn, space_id, [art["series_id"]], min_epoch=min_epoch, readers=[mine]
+                )
             ]
 
     @router.post("/v1/spaces/{space_id}/artifacts/{artifact_id}/comments", status_code=201)
@@ -200,11 +218,11 @@ def build_comments_router(db: Database) -> APIRouter:
             parent_id = None
             comment_epoch = version_epoch(space, int(art["epoch"]))
             if body.reply_to:
-                # Replies sit under the first comment, on the version it was written on.
                 parent = _one(conn, space, art, mem, mine, body.reply_to)
                 parent_id = parent["parent_comment_id"] or parent["comment_id"]
                 count = conn.execute(
-                    "select count(*)::int as n from artifact_comment where parent_comment_id = %s", (parent_id,)
+                    "select count(*)::int as n from artifact_comment where parent_comment_id = %s",
+                    (parent_id,),
                 ).fetchone()["n"]
                 if count >= MAX_REPLIES:
                     raise HTTPException(409, "this comment has too many replies; start a new one")
@@ -245,13 +263,27 @@ def build_comments_router(db: Database) -> APIRouter:
                 returning *
                 """,
                 (
-                    new_id("cmt"), on, art["series_id"], space_id, comment_epoch, sorted_labels,
-                    body.author, stored, text, parent_id, people,
+                    new_id("cmt"),
+                    on,
+                    art["series_id"],
+                    space_id,
+                    comment_epoch,
+                    sorted_labels,
+                    body.author,
+                    stored,
+                    text,
+                    parent_id,
+                    people,
                 ),
             ).fetchone()
             _tell(conn, space, art, row, people)
             hub.publish_space_event(
-                space_id, "comment", epoch=comment_epoch, vis_epoch=comment_epoch, vis_labels=sorted_labels, conn=conn
+                space_id,
+                "comment",
+                epoch=comment_epoch,
+                vis_epoch=comment_epoch,
+                vis_labels=sorted_labels,
+                conn=conn,
             )
             return _shown(conn, row)
 
@@ -327,7 +359,9 @@ def build_comments_router(db: Database) -> APIRouter:
             return _shown(conn, row)
 
     @router.delete("/v1/spaces/{space_id}/artifacts/{artifact_id}/comments/{comment_id}")
-    def delete_comment(space_id: str, artifact_id: str, comment_id: str, actor: str, _=EdgeOrCoreCaller) -> dict:
+    def delete_comment(
+        space_id: str, artifact_id: str, comment_id: str, actor: str, _=EdgeOrCoreCaller
+    ) -> dict:
         """Take back your own comment. Its replies stay, under a note that the comment was deleted."""
         with db.tx() as conn:
             space, mem, art, mine = viewer_artifact(conn, space_id, artifact_id, actor)
@@ -340,7 +374,8 @@ def build_comments_router(db: Database) -> APIRouter:
                 (comment_id,),
             )
             conn.execute(
-                "delete from notification where dedupe_key = %s and space_id = %s", (f"mention:{comment_id}", space_id)
+                "delete from notification where dedupe_key = %s and space_id = %s",
+                (f"mention:{comment_id}", space_id),
             )
             ev_epoch = (
                 min(version_epoch(space, int(art["epoch"])), int(c["epoch"]))

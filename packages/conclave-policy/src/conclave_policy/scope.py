@@ -116,8 +116,6 @@ def compute_scope(conn: psycopg.Connection, space: dict, participants: list[str]
 
 def viewer_permitted(conn: psycopg.Connection, viewer: str) -> frozenset[int]:
     """Everything one person could read alone; used to filter what a viewer is shown."""
-    # The rule of ``readable_by`` for one person, where the per-person and strict modes agree. It is asked on every room
-    # read, so the indexes on ``label`` answer it instead of the whole catalog being loaded.
     rows = conn.execute(
         """select label_id from label where any_of && %(groups)s and all_of <@ %(groups)s and not (none_of && %(groups)s)
            union all
@@ -127,7 +125,9 @@ def viewer_permitted(conn: psycopg.Connection, viewer: str) -> frozenset[int]:
     return frozenset(int(r["label_id"]) for r in rows)
 
 
-def who_cannot_read(conn: psycopg.Connection, principal_ids: Iterable[str], label_ids: Iterable[int]) -> set[str]:
+def who_cannot_read(
+    conn: psycopg.Connection, principal_ids: Iterable[str], label_ids: Iterable[int]
+) -> set[str]:
     """Those of ``principal_ids`` who alone couldn't read something carrying all of ``label_ids``.
 
     The same answer as asking ``viewer_permitted`` for each, with one query however many people there are.
@@ -163,7 +163,9 @@ def flow_allowed(conn: psycopg.Connection, label_ids: Iterable[int], readers: It
         return True
     catalog = load_catalog(conn, labels_list)
     by_reader = groups_of_many(conn, readers_list)
-    audience = Audience.participants([by_reader[r] for r in readers_list], effective_platform_label_mode(conn))
+    audience = Audience.participants(
+        [by_reader[r] for r in readers_list], effective_platform_label_mode(conn)
+    )
     return label_set_readable(labels_list, permitted_label_ids(catalog, audience))
 
 
@@ -199,7 +201,6 @@ def extend_open_epochs(conn: psycopg.Connection, label_id: int, label: Label) ->
     for r in rows:
         if not readable_by_audience(label, audience_of(conn, r["audience"])):
             continue
-        # Only the epochs that change are locked, always in the same order.
         now = conn.execute(
             """select permitted_label_ids from epoch
                where space_id = %s and epoch = %s and (ended_at is null or coalesce(end_reason, '') <> 'revocation')

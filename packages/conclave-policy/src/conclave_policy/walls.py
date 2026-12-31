@@ -19,7 +19,6 @@ _WORKFLOW_INTERNAL_SERVERS = frozenset({"workflow_state", "digest", "events"})
 def barrier_conflicts(conn: psycopg.Connection) -> set[tuple[str, str]]:
     """The configured ethical-wall pairs (always with the default private <-> public)."""
     pairs: set[tuple[str, str]] = {("private", "public")}
-    # Never swallow a read error here: missing pairs would let someone through a configured wall.
     for r in conn.execute("select barrier_a, barrier_b from barrier_conflict").fetchall():
         a, b = str(r["barrier_a"]).strip().lower(), str(r["barrier_b"]).strip().lower()
         if a and b and a != b:
@@ -77,7 +76,12 @@ def may_stay(conn: psycopg.Connection, principal_id: str, space: dict, *, crosse
     else:
         qualifies = (not admission) or meets_admission(groups_of(conn, principal_id), admission)
     return authorize_join(
-        person_with_barriers, space, others, qualifies, has_wall_crossing=crossed, conflict_pairs=barrier_conflicts(conn)
+        person_with_barriers,
+        space,
+        others,
+        qualifies,
+        has_wall_crossing=crossed,
+        conflict_pairs=barrier_conflicts(conn),
     ).allowed
 
 
@@ -156,17 +160,40 @@ def expire_space_wall_crossings(
         conn.execute(
             """insert into epoch (space_id, epoch, participants, audience, permitted_label_ids, plabels_hash)
                values (%s, %s, %s, %s, %s, %s)""",
-            (space_id, nxt, scope.participants, json.dumps(scope.audience), scope.permitted_label_ids, scope.plabels_hash),
+            (
+                space_id,
+                nxt,
+                scope.participants,
+                json.dumps(scope.audience),
+                scope.permitted_label_ids,
+                scope.plabels_hash,
+            ),
         )
         conn.execute("update space set current_epoch = %s where space_id = %s", (nxt, space_id))
         conn.execute(
             """insert into message (message_id, space_id, epoch, author, kind, body)
                values (%s, %s, %s, 'system', 'event', %s)""",
-            (f"msg_{uuid.uuid4().hex[:20]}", space_id, nxt, json.dumps({"text": notice, "kind_detail": "wall_crossing_ended"})),
+            (
+                f"msg_{uuid.uuid4().hex[:20]}",
+                space_id,
+                nxt,
+                json.dumps({"text": notice, "kind_detail": "wall_crossing_ended"}),
+            ),
         )
         conn.execute(
             "select pg_notify('conclave_live', %s)",
-            (json.dumps({"type": "space_event", "kind": "epoch_rotated", "space_id": space_id, "epoch": nxt, "origin": origin}, separators=(",", ":")),),
+            (
+                json.dumps(
+                    {
+                        "type": "space_event",
+                        "kind": "epoch_rotated",
+                        "space_id": space_id,
+                        "epoch": nxt,
+                        "origin": origin,
+                    },
+                    separators=(",", ":"),
+                ),
+            ),
         )
     return True
 
@@ -204,9 +231,13 @@ def check_platform_connector_policy(
             if cc["rollout_scope"] == "spaces" and space_id not in (cc["allowed_spaces"] or []):
                 return f"connector {server} is not enabled for this space"
         if check_division and division_id and server not in _WORKFLOW_INTERNAL_SERVERS:
-            div = conn.execute("select enabled_tools from division where division_id = %s", (division_id,)).fetchone()
-            if div and div["enabled_tools"] and not all(
-                any(tool_matches(p, t_name) for p in div["enabled_tools"]) for t_name in tools
+            div = conn.execute(
+                "select enabled_tools from division where division_id = %s", (division_id,)
+            ).fetchone()
+            if (
+                div
+                and div["enabled_tools"]
+                and not all(any(tool_matches(p, t_name) for p in div["enabled_tools"]) for t_name in tools)
             ):
                 return f"{tool} is disabled for division {division_id}"
     return None

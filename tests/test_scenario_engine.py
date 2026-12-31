@@ -29,7 +29,11 @@ def _problems(doc: dict) -> str:
 
 def agrees(got, want) -> bool:
     if isinstance(want, list):
-        return isinstance(got, list) and len(got) == len(want) and all(agrees(g, w) for g, w in zip(got, want, strict=True))
+        return (
+            isinstance(got, list)
+            and len(got) == len(want)
+            and all(agrees(g, w) for g, w in zip(got, want, strict=True))
+        )
     if want is None or isinstance(want, bool) or isinstance(got, bool):
         return got is want or (want is None and not isinstance(got, (int, float)))
     return isinstance(got, (int, float)) and math.isclose(got, want, rel_tol=1e-9, abs_tol=1e-12)
@@ -63,8 +67,14 @@ def test_normalising_twice_changes_nothing_and_fills_in_ranges():
                 values = i["default"] if isinstance(i["default"], list) else [i["default"]]
                 assert i["min"] <= min(values) and max(values) <= i["max"] and i["step"] > 0
     for value in (-20, -0.3, 0, 7, 0.001, 250000):
-        i = normalise({"title": "t", "inputs": [{"name": "a", "default": value}], "formulas": [{"name": "b", "formula": "a"}],
-                       "outputs": ["b"]})[0]["inputs"][0]  # fmt: skip
+        i = normalise(
+            {
+                "title": "t",
+                "inputs": [{"name": "a", "default": value}],
+                "formulas": [{"name": "b", "formula": "a"}],
+                "outputs": ["b"],
+            }
+        )[0]["inputs"][0]
         assert i["min"] <= value <= i["max"] and i["min"] < i["max"]
 
 
@@ -120,9 +130,7 @@ def test_circles_name_the_way_round():
     said = _problems(_with(("a", "c + 1"), ("b", "a * 2"), ("c", "b - 1")))
     assert "`a` needs `c`, `c` needs `b`, `b` needs `a`" in said
     assert "prev(a, start)" in _problems(_with(("a", "a + flow")))
-    # Reading every period of something that is still being worked out is a circle as well.
     assert "goes round in a circle" in _problems(_with(("a", "prev(a, 1) + sum(a)")))
-    # Through the period before it is not a circle, in either direction.
     doc, _ = normalise(_with(("total", "sum(b)"), ("a", "prev(b, 1) + 1"), ("b", "a * 2")))
     run = load(doc).run()
     assert run.values["a"] == [2, 5, 11, 23, 47] and run.values["total"] == 176
@@ -137,7 +145,15 @@ def test_a_document_says_everything_that_is_wrong_at_once():
     doc["inputs"].append({"name": "Sum", "default": 1})
     doc["inputs"].append({"name": "period", "default": 1})
     said = _problems(doc)
-    for m in ("`default`", "`percent`", "inputs.amount.default", "twice", "already used", "lower case", "another name"):
+    for m in (
+        "`default`",
+        "`percent`",
+        "inputs.amount.default",
+        "twice",
+        "already used",
+        "lower case",
+        "another name",
+    ):
         assert m in said, (m, said)
 
 
@@ -154,8 +170,14 @@ def test_a_document_says_everything_that_is_wrong_at_once():
         ({"cases": [{"name": "Down", "values": {"growth": [1, 2]}}]}, "5 values"),
         ({"cases": [{"name": "Down", "values": {"region": "East"}}]}, "North, South"),
         ({"cases": [{"name": "Down", "values": {"day": "31/12/2026"}}]}, "2026-12-31"),
-        ({"sensitivity": {"output": "answer", "rows": {"input": "rate"}, "columns": {"input": "rate"}}}, "different"),
-        ({"sensitivity": {"output": "answer", "rows": {"input": "growth"}, "columns": {"input": "rate"}}}, "growth"),
+        (
+            {"sensitivity": {"output": "answer", "rows": {"input": "rate"}, "columns": {"input": "rate"}}},
+            "different",
+        ),
+        (
+            {"sensitivity": {"output": "answer", "rows": {"input": "growth"}, "columns": {"input": "rate"}}},
+            "growth",
+        ),
         ({"charts": [{"over": "periods", "show": ["answer"]}]}, "`answer`"),
         ({"charts": [{"over": "rate", "show": ["flow"]}]}, "`flow`"),
         ({"periods": 500}, "60"),
@@ -169,8 +191,19 @@ def test_the_rest_of_a_document_is_checked(change, mentions):
     assert mentions in _problems(_with(("answer", "amount * rate"), **change))
 
 
-@pytest.mark.parametrize("raw", [None, [], "x", {}, {"title": 1, "inputs": {}, "formulas": "x"}, {"title": "t", "inputs": [None], "formulas": [3]},
-                                 {"title": "t", "inputs": [{"name": ["a"]}], "outputs": [{"name": {}}]}, {"title": "t", "tables": [{"name": "t", "keys": 1}]}])  # fmt: skip
+@pytest.mark.parametrize(
+    "raw",
+    [
+        None,
+        [],
+        "x",
+        {},
+        {"title": 1, "inputs": {}, "formulas": "x"},
+        {"title": "t", "inputs": [None], "formulas": [3]},
+        {"title": "t", "inputs": [{"name": ["a"]}], "outputs": [{"name": {}}]},
+        {"title": "t", "tables": [{"name": "t", "keys": 1}]},
+    ],
+)
 def test_nonsense_is_refused_not_a_crash(raw):
     with pytest.raises(ScenarioProblems):
         normalise(raw)
@@ -179,15 +212,24 @@ def test_nonsense_is_refused_not_a_crash(raw):
 def test_a_calculator_that_would_take_too_long_is_refused():
     many = [(f"f{k}", "+".join(["sum(flow)"] * 20)) for k in range(70)]
     big = _with(("answer", "f0"), *many, periods=60)
-    big["inputs"] = [i for i in big["inputs"] if not i.get("per_period")] + [{"name": "growth", "type": "percent", "default": 1}]
-    big["sensitivity"] = {"output": "answer", "rows": {"input": "amount", "values": list(range(1, 10))},
-                          "columns": {"input": "rate", "values": list(range(1, 10))}}  # fmt: skip
+    big["inputs"] = [i for i in big["inputs"] if not i.get("per_period")] + [
+        {"name": "growth", "type": "percent", "default": 1}
+    ]
+    big["sensitivity"] = {
+        "output": "answer",
+        "rows": {"input": "amount", "values": list(range(1, 10))},
+        "columns": {"input": "rate", "values": list(range(1, 10))},
+    }
     assert "too many steps" in _problems(big)
 
 
 def test_the_sensitivity_table_matches_running_each_pair():
     doc = _with(("answer", "sum(flow) * rate"), ("other", "answer / amount"))
-    doc["sensitivity"] = {"output": "answer", "rows": {"input": "amount"}, "columns": {"input": "rate", "values": [2, 4, 8]}}
+    doc["sensitivity"] = {
+        "output": "answer",
+        "rows": {"input": "amount"},
+        "columns": {"input": "rate", "values": [2, 4, 8]},
+    }
     model = load(normalise(doc)[0])
     s = model.doc["sensitivity"]
     grid = model.grid()
@@ -218,7 +260,16 @@ def test_the_description_uses_plain_names():
 
 
 def test_formulas_are_never_run_as_code():
-    for text in ("x.__class__", "lambda: 1", "[].append", "f'{1}'", "a := 1", "1 if 2 else 3", "import os", "a\nb"):
+    for text in (
+        "x.__class__",
+        "lambda: 1",
+        "[].append",
+        "f'{1}'",
+        "a := 1",
+        "1 if 2 else 3",
+        "import os",
+        "a\nb",
+    ):
         with pytest.raises(FormulaError):
             parse(text)
 
@@ -231,7 +282,14 @@ def test_xirr_rejects_same_day_and_offsetting_cash_flows():
             "title": "XIRR edge",
             "periods": len(cfs),
             "inputs": [
-                {"name": "cf", "type": "currency", "per_period": True, "min": -500, "max": 500, "default": cfs},
+                {
+                    "name": "cf",
+                    "type": "currency",
+                    "per_period": True,
+                    "min": -500,
+                    "max": 500,
+                    "default": cfs,
+                },
                 {"name": "dt", "type": "date", "per_period": True, "default": dates},
             ],
             "formulas": [{"name": "r", "formula": "xirr(cf, dt)", "format": "percent"}],
@@ -239,7 +297,6 @@ def test_xirr_rejects_same_day_and_offsetting_cash_flows():
         }
         return load(normalise(doc)[0]).run().values["r"]
 
-    # Same-day offsetting cash flows must fail instead of returning -98.995%.
     for cfs, dates in [
         ([-100, 100], ["2025-01-01", "2025-01-01"]),
         ([0, -100, 100], ["2025-01-01", "2026-01-01", "2026-01-01"]),
@@ -251,18 +308,21 @@ def test_xirr_rejects_same_day_and_offsetting_cash_flows():
         got = _run_xirr(cfs, dates)
         assert isinstance(got, scenario_lang.Failure), (cfs, dates, got)
 
-    # Mid-schedule same-day offsetting flows net to zero cleanly, and leading zeros work.
-    assert math.isclose(_run_xirr([-100, 50, -50, 121], ["2025-01-01", "2025-06-01", "2025-06-01", "2026-01-01"]), 0.21, rel_tol=1e-9)
-    assert math.isclose(_run_xirr([0, -100, 121], ["2025-01-01", "2026-01-01", "2027-01-01"]), 0.21, rel_tol=1e-9)
+    assert math.isclose(
+        _run_xirr([-100, 50, -50, 121], ["2025-01-01", "2025-06-01", "2025-06-01", "2026-01-01"]),
+        0.21,
+        rel_tol=1e-9,
+    )
+    assert math.isclose(
+        _run_xirr([0, -100, 121], ["2025-01-01", "2026-01-01", "2027-01-01"]), 0.21, rel_tol=1e-9
+    )
     assert math.isclose(_run_xirr([-100, 1], ["2025-01-01", "2026-01-01"]), -0.99, rel_tol=1e-9)
-    # Fractional serial dates truncate to whole days like Excel's XIRR.
     assert math.isclose(scenario_lang.xirr([-100.0, 121.0], [45658.9, 46023.1]), 0.21, rel_tol=1e-9)
 
 
 def test_solve_accepts_unique_root_at_grid_point():
     from session_svc import scenario_lang
 
-    # Exact interior grid point with multiple sign changes must not be double-counted as two roots.
     for idx in (0, 100, 200, 300, len(scenario_lang._FACTORS) - 1):
         x0 = scenario_lang._FACTORS[idx]
         cfs = [-x0 * 1000.0, 1000.0, -x0 * 1000.0, 1000.0]
@@ -274,7 +334,6 @@ def test_solve_accepts_unique_root_at_grid_point():
         got_rate = scenario_lang.irr(cfs)
         assert math.isclose(got_rate, expected_rate, rel_tol=1e-9), (idx, got_rate, expected_rate)
 
-    # Same for xirr when a multi-sign-change unique root lands on an interior _LOG_RATES grid point.
     u0 = scenario_lang._LOG_RATES[200]
     days = [45658.0, 46023.0, 46388.0, 46753.0]
     cfs_x = [-1000.0, 1000.0 * math.exp(u0), -1000.0, 1000.0 * math.exp(u0)]
@@ -293,7 +352,14 @@ def _grid(keys: list, key: str = "ltv", *, formulas: tuple[dict, ...] = (), **lt
             {"name": "debt", "default": 60},
             {"name": "value", "default": 100},
         ],
-        "tables": [{"name": "spread", "type": "bps", "keys": keys, "values": [150 + 50 * k for k in range(len(keys))]}],
+        "tables": [
+            {
+                "name": "spread",
+                "type": "bps",
+                "keys": keys,
+                "values": [150 + 50 * k for k in range(len(keys))],
+            }
+        ],
         "formulas": [*formulas, {"name": "s", "formula": f"lookup(spread, {key})", "format": "bps"}],
         "outputs": ["s"],
     }

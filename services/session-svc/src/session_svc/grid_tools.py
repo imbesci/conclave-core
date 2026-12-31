@@ -27,10 +27,10 @@ class ListIn(BaseModel):
 
 class ReadIn(BaseModel):
     grid_id: str = Field(min_length=1, max_length=120)
-    questions: list[str] = Field(default_factory=list, max_length=MAX_COLUMNS)  # titles or ids; empty means all
-    file: str = Field(default="", max_length=200)  # part of a file's name
+    questions: list[str] = Field(default_factory=list, max_length=MAX_COLUMNS)
+    file: str = Field(default="", max_length=200)
     only: Literal["all", "flagged", "not_stated"] = "all"
-    from_file: int = Field(default=0, ge=0, le=100_000)  # carry on where the last read stopped
+    from_file: int = Field(default=0, ge=0, le=100_000)
 
 
 def _reader(conn, task_id: str, tool: str) -> tuple[dict, dict, Reader]:
@@ -51,7 +51,8 @@ def build_grid_tools_router(db: Database) -> APIRouter:
             found = [
                 g
                 for g in conn.execute(
-                    "select * from grid where space_id = %s order by updated_at desc limit 200", (space["space_id"],)
+                    "select * from grid where space_id = %s order by updated_at desc limit 200",
+                    (space["space_id"],),
                 ).fetchall()
                 if can_read(reader, g) and body.query.casefold().strip() in g["title"].casefold()
             ][:20]
@@ -66,7 +67,11 @@ def build_grid_tools_router(db: Database) -> APIRouter:
                         "title": g["title"],
                         "questions": [c["title"] for c in columns],
                         "columns": [
-                            {"column_id": c["column_id"], "title": c["title"], "answer_type": c["answer_type"]}
+                            {
+                                "column_id": c["column_id"],
+                                "title": c["title"],
+                                "answer_type": c["answer_type"],
+                            }
                             for c in columns
                         ],
                         "files": done["files"],
@@ -77,13 +82,20 @@ def build_grid_tools_router(db: Database) -> APIRouter:
                 row_labels = {
                     lid
                     for r in conn.execute(
-                        f"select r.label_ids || a.label_ids as label_ids {VISIBLE_ROWS}", reader.args(g["grid_id"])
+                        f"select r.label_ids || a.label_ids as label_ids {VISIBLE_ROWS}",
+                        reader.args(g["grid_id"]),
                     ).fetchall()
                     for lid in r["label_ids"]
                 }
-                labels = sorted({*g["label_ids"], *(lid for c in columns for lid in c["label_ids"]), *row_labels})
-                about = f"{g['title']}: {done['files']} files. Questions: " + "; ".join(c["question"] for c in columns)
-                reads.append((g["grid_id"], labels, {"kind": "passage", "title": g["title"], "text": about[:4000]}))
+                labels = sorted(
+                    {*g["label_ids"], *(lid for c in columns for lid in c["label_ids"]), *row_labels}
+                )
+                about = f"{g['title']}: {done['files']} files. Questions: " + "; ".join(
+                    c["question"] for c in columns
+                )
+                reads.append(
+                    (g["grid_id"], labels, {"kind": "passage", "title": g["title"], "text": about[:4000]})
+                )
             log_reads(conn, task, "grids", reads)
             return {"items": items}
 
@@ -119,26 +131,39 @@ def build_grid_tools_router(db: Database) -> APIRouter:
                         continue
                     a = _for_agent(c, cell)
                     answers.append(a)
-                    parts.append(f"{a['question']}: {a['answer']}" + (f" ({a['where']})" if a.get("where") else "")
-                                 + (f" [flagged: {a['flag']}]" if a.get("flag") else ""))  # fmt: skip
+                    parts.append(
+                        f"{a['question']}: {a['answer']}"
+                        + (f" ({a['where']})" if a.get("where") else "")
+                        + (f" [flagged: {a['flag']}]" if a.get("flag") else "")
+                    )
                 line = f"{r['name']}\n  " + "\n  ".join(parts)
                 if items and (size + len(line) > MAX_CHARS or len(items) >= ROWS_PER_READ):
                     stop_at = i
                     break
                 size += len(line)
                 lines.append(line)
-                items.append({"row_id": r["row_id"], "file": r["name"], "artifact_id": r["artifact_id"], "answers": answers})
+                items.append(
+                    {
+                        "row_id": r["row_id"],
+                        "file": r["name"],
+                        "artifact_id": r["artifact_id"],
+                        "answers": answers,
+                    }
+                )
             text = "\n".join(lines) or "No matching answers."
-            # Taint with every visible row and column that entered files_matching / still_running, not just the page.
             labels = {*grid["label_ids"], *(lid for c in all_columns for lid in c["label_ids"])}
             for r in conn.execute(
                 f"select r.label_ids || a.label_ids as label_ids {VISIBLE_ROWS}",
                 reader.args(grid["grid_id"]),
             ).fetchall():
                 labels |= set(r["label_ids"])
-            # The reference names the exact answers read, so a grid read again after a correction is a new source.
             ref = f"{grid['grid_id']}#{hashlib.sha256(text.encode()).hexdigest()[:10]}"
-            evidence = {"kind": "passage", "title": grid["title"], "heading": f"{len(items)} files", "text": text}
+            evidence = {
+                "kind": "passage",
+                "title": grid["title"],
+                "heading": f"{len(items)} files",
+                "text": text,
+            }
             log_reads(conn, task, "grids", [(ref, sorted(labels), evidence)])
             out: dict[str, Any] = {
                 "id": ref,
@@ -185,4 +210,9 @@ def _for_agent(column: dict, cell: dict) -> dict[str, Any]:
     return out
 
 
-_PENDING = {"queued": "Not read yet", "running": "Being read now", "failed": "Couldn't be answered", "cancelled": "Stopped"}
+_PENDING = {
+    "queued": "Not read yet",
+    "running": "Being read now",
+    "failed": "Couldn't be answered",
+    "cancelled": "Stopped",
+}

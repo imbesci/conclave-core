@@ -31,7 +31,7 @@ _COST = _usd("t.usage")
 class CapIn(BaseModel):
     actor: str
     scope_id: str = Field(min_length=1, max_length=60)
-    monthly_usd: float | None = Field(default=None, ge=0, le=100_000_000)  # none removes the cap
+    monthly_usd: float | None = Field(default=None, ge=0, le=100_000_000)
 
 
 def _month(text: str | None) -> tuple[date, date]:
@@ -98,7 +98,8 @@ def require_budget(conn, division_id: str | None) -> None:
         if _spent(conn, start, end, None if firm else division_id) >= usd:
             who = "The firm" if firm else "This division"
             raise HTTPException(
-                429, f"{who} has reached its spending cap for this month, so no new runs can start. An admin can raise it."
+                429,
+                f"{who} has reached its spending cap for this month, so no new runs can start. An admin can raise it.",
             )
 
 
@@ -109,7 +110,9 @@ def build_spend_router(db: Database) -> APIRouter:
     def spend(viewer: str, month: str | None = None, _=EdgeOrCoreCaller) -> dict:
         with db.tx() as conn:
             require_active_principal(conn, viewer)
-            scopes = permission_scopes(conn, viewer, "spend.view") | permission_scopes(conn, viewer, "spend.manage")
+            scopes = permission_scopes(conn, viewer, "spend.view") | permission_scopes(
+                conn, viewer, "spend.manage"
+            )
             if not scopes:
                 raise HTTPException(403, "you need the 'see spend' permission")
             firm = "*" in scopes
@@ -124,8 +127,12 @@ def build_spend_router(db: Database) -> APIRouter:
                     and t.created_at < %(end)s::timestamp at time zone 'utc'
                     and (%(firm)s or s.division_id = any(%(divs)s))
                 )"""
-            total = conn.execute(base + " select coalesce(sum(usd), 0)::float8 as usd, count(*)::int as runs from run", args).fetchone()
-            days = conn.execute(base + " select day, sum(usd)::float8 as usd from run group by day order by day", args).fetchall()
+            total = conn.execute(
+                base + " select coalesce(sum(usd), 0)::float8 as usd, count(*)::int as runs from run", args
+            ).fetchone()
+            days = conn.execute(
+                base + " select day, sum(usd)::float8 as usd from run group by day order by day", args
+            ).fetchall()
             divisions = conn.execute(
                 base
                 + """ select r.division_id as id, coalesce(d.display_name, 'Chats and private rooms') as name,
@@ -142,7 +149,7 @@ def build_spend_router(db: Database) -> APIRouter:
             ).fetchall()
             models = conn.execute(
                 base
-                + f""" select m.key as id, m.key as name, sum({_usd('m.value')})::float8 as usd,
+                + f""" select m.key as id, m.key as name, sum({_usd("m.value")})::float8 as usd,
                              count(*)::int as runs
                       from run, jsonb_each(case when jsonb_typeof(run.usage -> 'models') = 'object'
                                                 then run.usage -> 'models' else '{{}}'::jsonb end) m
@@ -176,13 +183,15 @@ def build_spend_router(db: Database) -> APIRouter:
     def set_cap(body: CapIn, _=EdgeOrCoreCaller) -> dict:
         with db.tx() as conn:
             require_permission(conn, body.actor, "spend.manage")
-            if body.scope_id != "*" and not conn.execute(
-                "select 1 from division where division_id = %s", (body.scope_id,)
-            ).fetchone():
+            if (
+                body.scope_id != "*"
+                and not conn.execute(
+                    "select 1 from division where division_id = %s", (body.scope_id,)
+                ).fetchone()
+            ):
                 raise HTTPException(404, "unknown division")
             usd = None if body.monthly_usd is None else round(body.monthly_usd, 2)
             if body.scope_id == "*":
-                # The firm's cap is one of the platform's settings: this writes their next version.
                 lock_platform_config(conn)
                 was = latest_platform_config(conn)["firm_monthly_spend_cap_usd"]
                 if (None if was is None else float(was)) != usd:
@@ -193,7 +202,7 @@ def build_spend_router(db: Database) -> APIRouter:
                         reason="Changed the firm's monthly spending cap",
                     )
             else:
-                conn.execute("select set_config('conclave.actor', %s, true)", (body.actor,))  # for the audit record
+                conn.execute("select set_config('conclave.actor', %s, true)", (body.actor,))
                 conn.execute(
                     "update division set monthly_spend_cap_usd = %s where division_id = %s",
                     (usd, body.scope_id),

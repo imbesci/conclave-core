@@ -37,11 +37,14 @@ _MONITOR_EVENT_KINDS = (
 def _on_events(conn) -> int:
     seen_files: set[str] = set()
     noticed: dict[str, dict[str, Any]] = {}
-    told_by: dict[str, list[int]] = {}  # monitor -> the events its alerts came from
+    told_by: dict[str, list[int]] = {}
 
     def _one(c, e: dict) -> None:
         kind = e["kind"]
-        if kind in ("file.uploaded", "file.text_ready", "artifact.created", "artifact.revised") and e["ref_id"]:
+        if (
+            kind in ("file.uploaded", "file.text_ready", "artifact.created", "artifact.revised")
+            and e["ref_id"]
+        ):
             if e["ref_id"] in seen_files:
                 return
             mine: dict[str, dict[str, Any]] = {}
@@ -52,7 +55,7 @@ def _on_events(conn) -> int:
                 if (all_of := noticed.setdefault(mid, n)) is not n:
                     all_of["alerts"] += n["alerts"]
                     all_of["epoch"] = min(all_of["epoch"], n["epoch"])
-                    all_of["by"] = n["by"] if n["by"] == all_of["by"] else None  # someone else's file is news to everyone
+                    all_of["by"] = n["by"] if n["by"] == all_of["by"] else None
         elif kind in ("document.added", "document.changed") and e["ref_id"]:
             _document_event(c, e)
         elif kind == "data.changed":
@@ -65,7 +68,7 @@ def _on_events(conn) -> int:
             try:
                 with c.transaction():
                     raise_alerts(c, n["monitor"], n["space"], n["alerts"], epoch=n["epoch"], skip=n["by"])
-            except Exception as exc:  # noqa: BLE001 - recorded, and tried again
+            except Exception as exc:
                 again |= dict.fromkeys(told_by[mid], exc)
         return again
 
@@ -94,11 +97,11 @@ def _file_event(conn, e: dict, noticed: dict[str, dict[str, Any]]) -> bool:
     if not art or not label_set_readable(art["label_ids"], set(art["permitted_label_ids"])):
         return False
     if e["kind"] == "file.uploaded" and art["text_state"] is not None:
-        return False  # file_text emits file.text_ready when ready, so never handle the same file twice
+        return False
     if art["text_state"] in ("waiting", "reading", "failed"):
         return False
     if art["epoch"] < newest_member_epoch(conn, art["space_id"], art["space_kind"]):
-        return False  # checks can't read it any more
+        return False
     monitors = conn.execute(
         "select * from monitor where space_id = %s and state in ('watching', 'attention') and 'files' = any(on_changes) limit 200",
         (art["space_id"],),
@@ -133,19 +136,28 @@ def _file_event(conn, e: dict, noticed: dict[str, dict[str, Any]]) -> bool:
             a
             for s, chunk in named
             for a in mentions(
-                m, s, key=art["series_id"], title=art["title"] or art["name"], labels=labels,
+                m,
+                s,
+                key=art["series_id"],
+                title=art["title"] or art["name"],
+                labels=labels,
                 evidence={
-                    "server": "room_files", "object_ref": chunk.get("chunk_id") or art["artifact_id"],
-                    "artifact_id": art["artifact_id"], "quote": quote_naming(None, chunk.get("text", ""), s["name"]),
+                    "server": "room_files",
+                    "object_ref": chunk.get("chunk_id") or art["artifact_id"],
+                    "artifact_id": art["artifact_id"],
+                    "quote": quote_naming(None, chunk.get("text", ""), s["name"]),
                     **({"page": chunk["page"]} if chunk.get("page") else {}),
                 },
             )
-        ]  # fmt: skip
+        ]
         if alerts:
             noticed[m["monitor_id"]] = {
-                "monitor": m, "epoch": art["epoch"], "alerts": alerts, "by": art["uploaded_by"],
+                "monitor": m,
+                "epoch": art["epoch"],
+                "alerts": alerts,
+                "by": art["uploaded_by"],
                 "space": conn.execute("select * from space where space_id = %s", (m["space_id"],)).fetchone(),
-            }  # fmt: skip
+            }
     _look_soon(conn, due)
     return True
 
@@ -175,9 +187,7 @@ _CAN_READ = """
 def _document_event(conn, e: dict) -> None:
     """A library document arrived or changed. Core never sees its text, so a check opens it."""
     added, doc = e["kind"] == "document.added", e["ref_id"]
-    watching = conn.execute(
-        f"select m.* {_CAN_READ} limit 500", ("documents", e["label_ids"])
-    ).fetchall()
+    watching = conn.execute(f"select m.* {_CAN_READ} limit 500", ("documents", e["label_ids"])).fetchall()
     due = []
     for m in watching:
         known = any(src.get("document") == doc for src in m["sources"])
@@ -203,8 +213,9 @@ def _data_event(conn, e: dict) -> None:
         if not m["figures"]:
             continue
         mine = [s for s in m["sources"] if s.get("server") == store]
-        known = any(s.get("ref") == e["ref_id"] or str(s.get("ref", "")).startswith(f"agg:{kind}:") for s in mine)
-        # Before the first reading anything could matter, and so could a new record in a store it already uses.
+        known = any(
+            s.get("ref") == e["ref_id"] or str(s.get("ref", "")).startswith(f"agg:{kind}:") for s in mine
+        )
         if known or not m["sources"] or (op == "added" and mine):
             due.append(m["monitor_id"])
     _look_soon(conn, due)

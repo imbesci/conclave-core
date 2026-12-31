@@ -56,7 +56,9 @@ def _outgoing(approval: dict) -> tuple[str, list[str]] | None:
     if _args_digest(canon) != approval["args_digest"]:
         return None
     files = canon.pop("attachments", None) or []
-    names = [str(f.get("name") or f.get("artifact_id") or "file") if isinstance(f, dict) else str(f) for f in files]
+    names = [
+        str(f.get("name") or f.get("artifact_id") or "file") if isinstance(f, dict) else str(f) for f in files
+    ]
     if approval["tool"] == "actions.email_send":
         return f"{canon['subject']}\n\n{canon['body']}", names
     return "\n\n".join(_strings(canon)), names
@@ -79,11 +81,10 @@ def _approval_content(conn, approval_id: str) -> tuple[str, str, list[str]] | No
 
 @content_reader("release")
 def _release_content(conn, release_id: str) -> tuple[str, str, list[str]] | None:
-    row = conn.execute("select redacted_text from release_request where release_id = %s", (release_id,)).fetchone()
+    row = conn.execute(
+        "select redacted_text from release_request where release_id = %s", (release_id,)
+    ).fetchone()
     return (row["redacted_text"], text_digest(row["redacted_text"]), []) if row else None
-
-
-# ---------------------------------------------------------------- starting checks
 
 
 def _effective_room_mode(conn, space_id: str, principal_id: str | None = None) -> str:
@@ -102,9 +103,12 @@ def approval_requested(conn, approval: dict, task: dict) -> dict:
     if _effective_room_mode(conn, task["space_id"], task.get("requested_by")) != "required":
         return approval
     check_approval(conn, approval, task)
-    if approval["status"] == "approved" and _problem(conn, "approval", approval["approval_id"], approval["args_digest"]):
+    if approval["status"] == "approved" and _problem(
+        conn, "approval", approval["approval_id"], approval["args_digest"]
+    ):
         stages = [
-            {**s, "status": "pending", "decided_by": None, "decided_at": None} for s in approval.get("stages") or []
+            {**s, "status": "pending", "decided_by": None, "decided_at": None}
+            for s in approval.get("stages") or []
         ]
         conn.execute(
             """delete from notification
@@ -121,14 +125,24 @@ def approval_requested(conn, approval: dict, task: dict) -> dict:
 
 def check_approval(conn, approval: dict, task: dict, *, again: bool = False) -> dict:
     return start_check(
-        conn, kind="approval", subject_id=approval["approval_id"], space_id=task["space_id"], epoch=task["epoch"],
-        label_ids=_context_label_set(conn, task), sha=approval["args_digest"], root_task_id=task["root_task_id"],
-        requested_by=approval["approver"], required=True, again=again,
-    )  # fmt: skip
+        conn,
+        kind="approval",
+        subject_id=approval["approval_id"],
+        space_id=task["space_id"],
+        epoch=task["epoch"],
+        label_ids=_context_label_set(conn, task),
+        sha=approval["args_digest"],
+        root_task_id=task["root_task_id"],
+        requested_by=approval["approver"],
+        required=True,
+        again=again,
+    )
 
 
 def check_release(conn, release: dict, *, again: bool = False) -> dict:
-    src = conn.execute("select * from message where message_id = %s", (release["source_message_id"],)).fetchone()
+    src = conn.execute(
+        "select * from message where message_id = %s", (release["source_message_id"],)
+    ).fetchone()
     prov = _message_provenance(conn, src) if src else None
     source_msg = next((m for m in reversed(prov.messages) if m.get("task_id")), src) if prov else src
     run = (
@@ -139,10 +153,18 @@ def check_release(conn, release: dict, *, again: bool = False) -> dict:
     ours = run and source_msg and run["space_id"] == source_msg["space_id"]
     labels = sorted(set(release["original_label_ids"] or ()) | (prov.check_labels if prov else set()))
     return start_check(
-        conn, kind="release", subject_id=release["release_id"], space_id=release["source_space_id"], epoch=src["epoch"],
-        label_ids=labels, sha=text_digest(release["redacted_text"]),
-        root_task_id=run["root_task_id"] if ours else None, requested_by=release["requested_by"], required=True, again=again,
-    )  # fmt: skip
+        conn,
+        kind="release",
+        subject_id=release["release_id"],
+        space_id=release["source_space_id"],
+        epoch=src["epoch"],
+        label_ids=labels,
+        sha=text_digest(release["redacted_text"]),
+        root_task_id=run["root_task_id"] if ours else None,
+        requested_by=release["requested_by"],
+        required=True,
+        again=again,
+    )
 
 
 def _release_required(conn, release: dict) -> bool:
@@ -151,9 +173,17 @@ def _release_required(conn, release: dict) -> bool:
 
     if not _verification_enabled_for_space(conn, release["source_space_id"], release.get("requested_by")):
         return False
-    if _required(conn, "release", release["release_id"], release["source_space_id"], principal_id=release.get("requested_by")):
+    if _required(
+        conn,
+        "release",
+        release["release_id"],
+        release["source_space_id"],
+        principal_id=release.get("requested_by"),
+    ):
         return True
-    src = conn.execute("select * from message where message_id = %s", (release["source_message_id"],)).fetchone()
+    src = conn.execute(
+        "select * from message where message_id = %s", (release["source_message_id"],)
+    ).fetchone()
     return bool(src and _message_provenance(conn, src).needs_verification)
 
 
@@ -192,9 +222,6 @@ def _check_pending_sends(conn) -> int:
         release_requested(conn, r)
         n += 1
     return n
-
-
-# ---------------------------------------------------------------- the gate
 
 
 def _cited_source_labels(conn, check: dict) -> set[int]:
@@ -244,7 +271,9 @@ def _claims_rest_on_unreadable_sources(conn, check: dict, recipients: list[str])
 
 
 def _space_permitted_labels(conn, space_id: str) -> set[int] | None:
-    target = conn.execute("select space_id, current_epoch from space where space_id = %s", (space_id,)).fetchone()
+    target = conn.execute(
+        "select space_id, current_epoch from space where space_id = %s", (space_id,)
+    ).fetchone()
     if not target:
         return None
     info = epoch_info(conn, target["space_id"], target["current_epoch"])
@@ -282,10 +311,12 @@ def _problem(conn, kind: str, subject_id: str, sha: str) -> tuple[str, str] | No
         what = "1 claim isn't" if open_ == 1 else f"{open_} claims aren't"
         return "needs_look", f"{what} backed by a source. Accept each one with a reason, or send it back."
     if kind in ("approval", "release") and check["claims_total"] == 0:
-        # Guard existing pre-fix 0-claim checks (e.g. content wrapped in a markdown fence) from auto-passing.
         content = _CONTENT[kind](conn, subject_id)
         if content and split_claims(content[0], include_fenced=True):
-            return "waiting", "The checking rules changed since this was checked. Check it again before approving."
+            return (
+                "waiting",
+                "The checking rules changed since this was checked. Check it again before approving.",
+            )
     if kind == "approval":
         recipients = approval_recipients(conn, subject_id)
         if recipients and _claims_rest_on_unreadable_sources(conn, check, recipients):
@@ -300,7 +331,9 @@ def _required(conn, kind: str, subject_id: str, space_id: str, *, principal_id: 
     if not _verification_enabled_for_space(conn, space_id, principal_id):
         return False
     check = current_check(conn, kind, subject_id)
-    return bool(check and check["required"]) or _effective_room_mode(conn, space_id, principal_id) == "required"
+    return (
+        bool(check and check["required"]) or _effective_room_mode(conn, space_id, principal_id) == "required"
+    )
 
 
 def require_passed_approval(conn, approval: dict, task: dict) -> None:
@@ -309,7 +342,10 @@ def require_passed_approval(conn, approval: dict, task: dict) -> None:
     ):
         return
     if _outgoing(approval) is None:
-        raise _blocked("failed", "What would be sent isn't recorded with this request, so it can't be checked. Send it back.")
+        raise _blocked(
+            "failed",
+            "What would be sent isn't recorded with this request, so it can't be checked. Send it back.",
+        )
     problem = _problem(conn, "approval", approval["approval_id"], approval["args_digest"])
     if problem:
         raise _blocked(*problem)
@@ -327,7 +363,9 @@ def approval_requires_in_app_check(conn, approval: dict, space_id: str) -> bool:
     """True when an outgoing approval requires verification that hasn't passed yet."""
     if not leaves_firm(approval["tool"]):
         return False
-    t_row = conn.execute("select requested_by from task where task_id = %s", (approval["task_id"],)).fetchone()
+    t_row = conn.execute(
+        "select requested_by from task where task_id = %s", (approval["task_id"],)
+    ).fetchone()
     req_by = t_row["requested_by"] if t_row else None
     if not _required(conn, "approval", approval["approval_id"], space_id, principal_id=req_by):
         return False
@@ -416,15 +454,15 @@ def _message_provenance(conn, msg: dict) -> _Provenance:
                 needs = True
             check_labels.update(_check_used_labels(conn, chk))
 
-        # Every space pointer stamped on forks, shares, and personal-workspace redirects.
         for key in ("forked_from_space_id", "shared_from_space_id", "origin_space_id"):
             sid = body.get(key)
             if isinstance(sid, str) and sid:
                 spaces.add(sid)
 
-        # Follow task_id for old copies or personal-workspace redirects lacking explicit origin pointers.
         if cur.get("task_id"):
-            task_row = conn.execute("select space_id from task where task_id = %s", (cur["task_id"],)).fetchone()
+            task_row = conn.execute(
+                "select space_id from task where task_id = %s", (cur["task_id"],)
+            ).fetchone()
             if task_row and task_row["space_id"]:
                 spaces.add(task_row["space_id"])
                 if task_row["space_id"] != cur_space:
@@ -437,7 +475,6 @@ def _message_provenance(conn, msg: dict) -> _Provenance:
                     if orig:
                         enqueue_id(orig["message_id"])
 
-        # Follow release_request linkage when traversing a compliance-released copy.
         rid = body.get("release_id")
         if isinstance(rid, str) and rid and rid not in seen_releases:
             seen_releases.add(rid)
@@ -458,7 +495,6 @@ def _message_provenance(conn, msg: dict) -> _Provenance:
             else:
                 unbounded = True
 
-        # Follow ALL copy pointers (a message that was forked then shared carries both).
         for key in ("forked_from_message_id", "shared_from_message_id", "source_message_id"):
             enqueue_id(body.get(key))
 
@@ -497,28 +533,31 @@ def message_egress_block(
     prov = _message_provenance(conn, msg)
     is_released = bool((msg.get("body") or {}).get("released"))
 
-    # Check-source labels follow every copy: if any check in the lineage rests on labels the destination can't read,
-    # block even when the destination or intermediate room has verification turned off.
     if target_space_id:
         if prov.unbounded:
             return "needs_look", "This copied answer's original sources can no longer be verified."
         if prov.check_labels:
             permitted = _space_permitted_labels(conn, target_space_id)
             if permitted is None or not label_set_readable(prov.check_labels, permitted):
-                return "needs_look", "This relies on sources that not everyone in the target room is allowed to read."
+                return (
+                    "needs_look",
+                    "This relies on sources that not everyone in the target room is allowed to read.",
+                )
     elif not is_released:
         if prov.unbounded:
             return "needs_look", "This copied answer's original sources can no longer be verified."
         if prov.check_labels and msg.get("space_id"):
             permitted = _space_permitted_labels(conn, msg["space_id"])
             if permitted is None or not label_set_readable(prov.check_labels, permitted):
-                return "needs_look", "This relies on sources that not everyone in this room is allowed to read."
+                return (
+                    "needs_look",
+                    "This relies on sources that not everyone in this room is allowed to read.",
+                )
 
     if not prov.needs_verification:
         return None
 
     sha = text_digest(message_text(msg))
-    # Any intact check along the copy chain matching this exact text clears the verification requirement.
     matching: list[dict] = []
     for cand in prov.messages:
         if text_digest(message_text(cand)) == sha:
@@ -532,7 +571,6 @@ def message_egress_block(
     if prov.unbounded:
         return "waiting", "This copied answer hasn't been checked against its sources."
 
-    # Start a check on the runnable message whose text matches, if requested.
     runnable = next((m for m in matching if message_run(conn, m) is not None), None)
     if runnable is not None:
         if start_if_missing:
@@ -571,14 +609,11 @@ def may_send(conn, approval_id: str, args_digest: str) -> tuple[bool, str]:
         task = conn.execute("select * from task where task_id = %s", (row["task_id"],)).fetchone()
         if not task:
             return False, "blocked: this was not approved"
-        if _required(conn, "approval", approval_id, task["space_id"], principal_id=task.get("requested_by")) and (
-            _outgoing(row) is None or _problem(conn, "approval", approval_id, args_digest)
-        ):
+        if _required(
+            conn, "approval", approval_id, task["space_id"], principal_id=task.get("requested_by")
+        ) and (_outgoing(row) is None or _problem(conn, "approval", approval_id, args_digest)):
             return False, "blocked: the content has not passed its check"
     return True, ""
-
-
-# ---------------------------------------------------------------- what an approver sees and does
 
 
 def _can_open_sources(conn, check: dict, viewer: str) -> bool:
@@ -596,17 +631,21 @@ def _can_open_sources(conn, check: dict, viewer: str) -> bool:
         if check["epoch"] < mem["joined_epoch"]:
             return False
         if check.get("root_task_id"):
-            rt = conn.execute("select epoch from task where task_id = %s", (check["root_task_id"],)).fetchone()
+            rt = conn.execute(
+                "select epoch from task where task_id = %s", (check["root_task_id"],)
+            ).fetchone()
             if rt and int(rt["epoch"]) < int(mem["joined_epoch"]):
                 return False
     from .viewer_access import check_calculators_readable
 
-    return label_set_readable(check["label_ids"], viewer_permitted(conn, viewer)) and check_calculators_readable(
-        conn, check["check_id"], viewer
-    )
+    return label_set_readable(
+        check["label_ids"], viewer_permitted(conn, viewer)
+    ) and check_calculators_readable(conn, check["check_id"], viewer)
 
 
-def _load(conn, kind: str, subject_id: str, viewer: str, *, lock: bool = True) -> tuple[dict, dict | None, str, str, bool]:
+def _load(
+    conn, kind: str, subject_id: str, viewer: str, *, lock: bool = True
+) -> tuple[dict, dict | None, str, str, bool]:
     """The approval or release, its task, its content hash, its space, and whether ``viewer`` may decide it now."""
     from .approval_engine import can_decide_approval_stage
     from .viewer_access import viewer_may_read_approval
@@ -620,7 +659,6 @@ def _load(conn, kind: str, subject_id: str, viewer: str, *, lock: bool = True) -
 
     held = " for update" if lock else ""
     if kind == "approval":
-        # Lock order: task -> approval, with wall-crossing expiry BEFORE taking row locks.
         meta = conn.execute(
             """select a.task_id, t.space_id from approval a
                join task t using (task_id) where a.approval_id = %s""",
@@ -667,7 +705,10 @@ def gate_view(conn, kind: str, subject_id: str, viewer: str) -> dict:
     if not is_req:
         return {"required": False, "state": "not_required", "can_decide": decides, "claims": []}
     if kind == "approval" and _outgoing(row) is None:
-        problem = ("failed", "What would be sent isn't recorded with this request, so it can't be checked. Send it back.")
+        problem = (
+            "failed",
+            "What would be sent isn't recorded with this request, so it can't be checked. Send it back.",
+        )
     else:
         problem = _problem(conn, kind, subject_id, sha)
     check = current_check(conn, kind, subject_id)
@@ -700,7 +741,6 @@ def accept_claim(conn, kind: str, subject_id: str, viewer: str, n: int, reason: 
         raise HTTPException(404, "unknown claim")
     if claim["verdict"] in PASSING:
         raise HTTPException(409, "this claim already passes")
-    # Once: whoever accepted it first stays on the record, and the database refuses any later change.
     conn.execute(
         """update content_claim set accepted_by = %s, accepted_reason = %s, accepted_at = now()
            where check_id = %s and n = %s and accepted_at is null""",

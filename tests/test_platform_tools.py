@@ -8,23 +8,37 @@ import pytest
 from conftest import ok
 from test_search import World
 
-TOOLS = ["conclave.find_work", "conclave.needs_me", "room_files.search", "scenarios.read", "diagrams.read", "grids.read"]
+TOOLS = [
+    "conclave.find_work",
+    "conclave.needs_me",
+    "room_files.search",
+    "scenarios.read",
+    "diagrams.read",
+    "grids.read",
+]
 
 
 class Desk(World):
     def __init__(self, apps) -> None:
         super().__init__(apps)
         self.role = f"helper{uuid.uuid4().hex[:6]}"
-        ok(self.s.post("/v1/agent-definitions", json={"role": self.role, "version": 1, "tools": TOOLS, "description": "t"}))
+        ok(
+            self.s.post(
+                "/v1/agent-definitions",
+                json={"role": self.role, "version": 1, "tools": TOOLS, "description": "t"},
+            )
+        )
         self.mine = self.f.space(self.id("ivy"), name="Ivy alone", kind="personal")
 
     def run(self, room: str, who: str = "ivy", **kw) -> str:
         return self.f.task(room, self.id(who), role=self.role, **kw)["task_id"]
 
-    def call(self, tool: str, room: str, who: str = "ivy", *, task: str | None = None, status: int = 200, **body):
+    def call(
+        self, tool: str, room: str, who: str = "ivy", *, task: str | None = None, status: int = 200, **body
+    ):
         ran = task or self.run(room, who)
         reply = self.s.post(f"/v1/tasks/{ran}/conclave/{tool}", json=body)
-        if not task:  # a room runs only so many at once
+        if not task:
             self.f.sql("update task set status = 'done' where task_id = %s", ran)
         return ok(reply, status)
 
@@ -35,15 +49,18 @@ class Desk(World):
         return {i["id"] for i in self.find(*a, **kw)["items"]}
 
     def labels_read(self, task: str) -> set[int]:
-        return {r["label_id"] for r in self.f.sql("select label_id from read_log where task_id = %s and server = 'conclave'", task)}
+        return {
+            r["label_id"]
+            for r in self.f.sql(
+                "select label_id from read_log where task_id = %s and server = 'conclave'", task
+            )
+        }
 
 
 @pytest.fixture(scope="module")
 def d(apps) -> Desk:
     return Desk(apps)
 
-
-# ---------------------------------------------------------------- finding work
 
 def test_alone_it_finds_what_the_persons_own_search_finds(d):
     msg = d.say("The marmalade covenant resets in June")
@@ -54,7 +71,11 @@ def test_alone_it_finds_what_the_persons_own_search_finds(d):
     ids = {i["id"] for i in out["items"]}
     assert ids == {msg, answer, note, file} == set(d.ids("marmalade"))
     one = next(i for i in out["items"] if i["id"] == msg)
-    assert one["link"] == f"/spaces/{d.room}/messages/{msg}" and one["room"].startswith("Harbor Deal") and "covenant" in one["excerpt"]
+    assert (
+        one["link"] == f"/spaces/{d.room}/messages/{msg}"
+        and one["room"].startswith("Harbor Deal")
+        and "covenant" in one["excerpt"]
+    )
     assert "everything" in out["scope"] and out["problems"] == []
     assert d.found('marmalade type:file in:"Harbor Deal"') == {file}
     assert d.found("marmalade type:room") == d.found("marmalade type:person") == set()
@@ -73,9 +94,10 @@ def test_in_a_shared_room_only_what_everyone_there_may_open(d):
     both, only_ivy = d.make_room("Both", "ivy", "joe", "kim"), d.make_room("Ivy and Kim", "ivy", "kim")
     seen = [d.say("pangolin here", room=here), d.say("pangolin both", room=both)]
     hidden = [
-        d.say("pangolin elsewhere", room=only_ivy), d.say("pangolin alone", room=d.mine),
+        d.say("pangolin elsewhere", room=only_ivy),
+        d.say("pangolin alone", room=d.mine),
         d.say("pangolin restricted", room=both, labels=[d.label]),
-    ]  # fmt: skip
+    ]
     assert d.found("pangolin", here) == set(seen)
     assert d.found("pangolin", limit=8) == {*seen, *hidden}
 
@@ -111,14 +133,31 @@ def test_an_exception_that_ran_out_for_somebody_else_counts_at_once(d):
     source, here = d.make_room("Walled source", "ivy", "kim"), d.make_room("Walled asking", "ivy", "kim")
     crossings = {}
     for room in (source, here):
-        made = ok(d.s.post("/v1/wall-crossings", json={
-            "principal_id": d.id("dan"), "space_id": room, "requested_by": d.id("ivy"), "purpose": "Diligence", "duration_hours": 1,
-        }))
-        ok(d.s.post(f"/v1/wall-crossings/{made['crossing_id']}/decide", json={"approver": d.id("eve"), "allow": True}))
+        made = ok(
+            d.s.post(
+                "/v1/wall-crossings",
+                json={
+                    "principal_id": d.id("dan"),
+                    "space_id": room,
+                    "requested_by": d.id("ivy"),
+                    "purpose": "Diligence",
+                    "duration_hours": 1,
+                },
+            )
+        )
+        ok(
+            d.s.post(
+                f"/v1/wall-crossings/{made['crossing_id']}/decide",
+                json={"approver": d.id("eve"), "allow": True},
+            )
+        )
         crossings[room] = made["crossing_id"]
     said = d.say("ibex terms", room=source)
     assert d.found("ibex", here) == {said}
-    d.f.sql("update wall_crossing set expires_at = now() - interval '1 second' where crossing_id = %s", crossings[source])
+    d.f.sql(
+        "update wall_crossing set expires_at = now() - interval '1 second' where crossing_id = %s",
+        crossings[source],
+    )
     assert d.found("ibex", here) == set()
 
 
@@ -126,12 +165,15 @@ def test_a_linked_channel_gets_this_room_only(d):
     here, both = d.make_room("Linked", "ivy", "joe"), d.make_room("Not linked", "ivy", "joe")
     a, b = d.say("lemur here", room=here), d.say("lemur there", room=both)
     assert d.found("lemur", here) == {a, b}
-    # Slack was removed: a connection left from then reaches nobody.
     for provider, found in (("slack", {a, b}), ("teams", {a})):
         d.f.sql(
             """insert into channel_binding (binding_id, space_id, provider, external_channel_id, external_channel_name,
                                             signing_secret, created_by) values (%s, %s, %s, %s, 'c', 'x', %s)""",
-            f"b{uuid.uuid4().hex[:8]}", here, provider, uuid.uuid4().hex, d.id("ivy"),
+            f"b{uuid.uuid4().hex[:8]}",
+            here,
+            provider,
+            uuid.uuid4().hex,
+            d.id("ivy"),
         )
         assert d.found("lemur", here) == found
 
@@ -144,16 +186,22 @@ def test_a_division_room_hears_only_from_rooms_its_later_members_could_join(d):
 
     extra = d.f.group("xg", "Extra")
     for p in ("ivy", "kim"):
-        d.f.sql("insert into principal_group (principal_id, group_id) values (%s, %s) on conflict do nothing", d.id(p), extra)
+        d.f.sql(
+            "insert into principal_group (principal_id, group_id) values (%s, %s) on conflict do nothing",
+            d.id(p),
+            extra,
+        )
     here, open_, tight = (
-        division_room("Open A", [[d.group]]), division_room("Open B", [[d.group]]), division_room("Tight", [[d.group, extra]])
-    )  # fmt: skip
+        division_room("Open A", [[d.group]]),
+        division_room("Open B", [[d.group]]),
+        division_room("Tight", [[d.group, extra]]),
+    )
     private = d.make_room("Two of us", "ivy", "kim")
     a, b = d.say("tapir a", room=here), d.say("tapir b", room=open_)
     d.say("tapir tight", room=tight)
     d.say("tapir private", room=private)
     assert d.found("tapir", here) == {a, b}
-    assert d.found("tapir", tight) >= {a, b}  # who can join the tight one can join the open ones
+    assert d.found("tapir", tight) >= {a, b}
 
 
 def test_a_division_room_hears_nothing_from_behind_a_wall_a_later_member_may_be_on_the_other_side_of(d):
@@ -166,19 +214,35 @@ def test_a_division_room_hears_nothing_from_behind_a_wall_a_later_member_may_be_
     fine = d.say("okapi neutral", "nia", open_)
     assert d.found("okapi", here, "nia") == {fine}
     d.add_member(here, "pia", by="nia")
-    refused = d.s.post(f"/v1/spaces/{walled}/members", json={"principal_id": d.id("pia"), "added_by": d.id("nia")})
+    refused = d.s.post(
+        f"/v1/spaces/{walled}/members", json={"principal_id": d.id("pia"), "added_by": d.id("nia")}
+    )
     assert refused.status_code == 403
 
 
 def test_a_kind_is_found_only_where_agents_may_read_it(d):
     div = "dv" + uuid.uuid4().hex[:6]
-    ok(d.s.post("/v1/divisions", json={"division_id": div, "display_name": div, "group_ids": [d.group],
-                                       "enabled_tools": ["conclave.*", "grids.*"]}))
-    room = d.f.space(d.id("ivy"), [d.id("kim")], name="Listed", kind="division", admission=[[d.group]], division_id=div)
+    ok(
+        d.s.post(
+            "/v1/divisions",
+            json={
+                "division_id": div,
+                "display_name": div,
+                "group_ids": [d.group],
+                "enabled_tools": ["conclave.*", "grids.*"],
+            },
+        )
+    )
+    room = d.f.space(
+        d.id("ivy"), [d.id("kim")], name="Listed", kind="division", admission=[[d.group]], division_id=div
+    )
     d.upload("zebra.pdf", ["Zebra terms"], room=room)
     said = d.say("zebra said", room=room)
     assert d.found("zebra", room) == {said}
-    d.f.sql("update division set enabled_tools = array_append(enabled_tools, 'room_files.*') where division_id = %s", div)
+    d.f.sql(
+        "update division set enabled_tools = array_append(enabled_tools, 'room_files.*') where division_id = %s",
+        div,
+    )
     assert len(d.found("zebra", room)) == 2
 
 
@@ -197,19 +261,21 @@ def test_limits_and_newest_first(d):
     d.call("find-work", d.mine, query="narwhal", limit=50, status=422)
 
 
-# ---------------------------------------------------------------- what needs me
-
 def test_what_needs_me_is_private_and_only_reads(d):
     room = d.make_room("Mentions", "ivy", "joe")
     d.f.message(room, d.id("joe"), f"@{d.id('ivy')} please look")
     d.f.sql(
         """insert into message_mention (message_id, space_id, epoch, principal_id, label_ids, created_at)
            select message_id, space_id, epoch, %s, '{}', now() from message where space_id = %s on conflict do nothing""",
-        d.id("ivy"), room,
+        d.id("ivy"),
+        room,
     )
     done = d.run(room)
     d.f.message(room, d.id("ivy"), "size the bond", kind="task", task_id=done)
-    d.f.sql("update message set body = '{\"prompt\": \"size the bond\"}' where task_id = %s and kind = 'task'", done)
+    d.f.sql(
+        "update message set body = '{\"prompt\": \"size the bond\"}' where task_id = %s and kind = 'task'",
+        done,
+    )
     ok(d.s.post(f"/v1/tasks/{done}/deliver", json={"body": {"text": "Sized."}}))
     d.f.sql("update message set label_ids = %s where task_id = %s and kind = 'agent'", [d.label], done)
     task = d.run(d.mine)
@@ -236,19 +302,21 @@ def test_it_says_so_when_something_could_not_be_checked(d, monkeypatch):
     assert out["incomplete"] is True and "couldn't be checked" in out["note"]
 
 
-# ---------------------------------------------------------------- who may use them
-
 def test_only_a_run_somebody_asked_for_in_a_conversation(d):
     for tool in ("find-work", "needs-me"):
         background = d.run(d.mine)
         d.f.sql("update task set purpose = 'monitor.check' where task_id = %s", background)
         assert "conversation" in d.call(tool, d.mine, task=background, status=403)["detail"]
         task = d.run(d.mine)
-        d.f.sql("update principal set is_service = true, can_act = false where principal_id = %s", d.id("ivy"))
+        d.f.sql(
+            "update principal set is_service = true, can_act = false where principal_id = %s", d.id("ivy")
+        )
         try:
             d.call(tool, d.mine, task=task, status=403)
         finally:
-            d.f.sql("update principal set is_service = false, can_act = true where principal_id = %s", d.id("ivy"))
+            d.f.sql(
+                "update principal set is_service = false, can_act = true where principal_id = %s", d.id("ivy")
+            )
         d.f.sql("update task set status = 'done' where task_id = %s", task)
         d.call(tool, d.mine, task=task, status=409)
 
@@ -261,9 +329,7 @@ def test_each_can_be_turned_off_and_so_can_what_it_finds(d):
         from session_svc.features import ensure_feature_catalog
 
         ensure_feature_catalog(conn)
-    for key, blocked, allowed in (
-        ("platform_tools", ["find-work", "needs-me"], []),
-    ):
+    for key, blocked, allowed in (("platform_tools", ["find-work", "needs-me"], []),):
         turn(key, False)
         try:
             for t in blocked:
@@ -275,7 +341,10 @@ def test_each_can_be_turned_off_and_so_can_what_it_finds(d):
     d.f.sql(
         """insert into artifact (artifact_id, series_id, version, space_id, epoch, title, name, kind, uri, size_bytes, uploaded_by, label_ids)
            select %s, %s, 1, space_id, current_epoch, 'Gecko model', 'gecko', 'scenario', '', 1, %s, '{}' from space where space_id = %s""",
-        "art_gecko" + d.tag, "ser_gecko" + d.tag, d.id("ivy"), d.room,
+        "art_gecko" + d.tag,
+        "ser_gecko" + d.tag,
+        d.id("ivy"),
+        d.room,
     )
     assert [i["kind"] for i in d.find("gecko")["items"]] == ["calculator"]
     turn("calculators", False)

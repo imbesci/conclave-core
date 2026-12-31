@@ -70,7 +70,6 @@ class FeatureSpec:
 
 
 FEATURE_CATALOG: tuple[FeatureSpec, ...] = (
-    # Workspaces & analytical suites
     FeatureSpec(
         "data_rooms",
         "workspaces",
@@ -112,7 +111,6 @@ FEATURE_CATALOG: tuple[FeatureSpec, ...] = (
         "Saving on pages",
         "Let pages keep what people do on them, such as ticked tasks, votes and sign-ups, shared by everybody who can open the page.",
         parent_key="pages",
-        # No tool has this name. It tells the harness to leave out what `description_if` in the manifest says about saving.
         tool_patterns=("pages.store",),
     ),
     FeatureSpec(
@@ -130,7 +128,6 @@ FEATURE_CATALOG: tuple[FeatureSpec, ...] = (
         "A home page for each person, made of widgets that read the firm's data with that person's own access.",
         tool_patterns=("widgets.*",),
     ),
-    # Documents, sandbox & visuals
     FeatureSpec(
         "sandbox_python",
         "room_tools",
@@ -187,7 +184,6 @@ FEATURE_CATALOG: tuple[FeatureSpec, ...] = (
         "Inline visuals & interactive frames",
         "Render interactive inline charts, Mermaid diagrams, and sandboxed HTML/SVG previews.",
     ),
-    # Automations & briefings
     FeatureSpec(
         "monitors",
         "automations",
@@ -223,7 +219,6 @@ FEATURE_CATALOG: tuple[FeatureSpec, ...] = (
         "AI-curated daily digest feed and scheduled morning brief summaries.",
         tool_patterns=("digest.*", "conclave.morning_brief"),
     ),
-    # AI & quality controls
     FeatureSpec(
         "parallel_subagents",
         "ai_controls",
@@ -258,7 +253,6 @@ FEATURE_CATALOG: tuple[FeatureSpec, ...] = (
         "Claim-by-claim Proof Drawer checks, room verification policies, pre-send gates, workbook formula audits, and model quality telemetry.",
         tool_patterns=("verification.*",),
     ),
-    # Sign-off, releases & integrations
     FeatureSpec(
         "desk_signoff",
         "integrations",
@@ -360,9 +354,11 @@ def get_feature_settings(conn, *, who: bool = False) -> dict[str, Any]:
         "select version, feature_private_room_policy as policy from platform_config order by version desc limit 1"
     ).fetchone()
     out = {
-        "only_row": True, "private_room_policy": row["policy"] if row else "acting_user",
-        "updated_by": "system", "updated_at": None,
-    }  # fmt: skip
+        "only_row": True,
+        "private_room_policy": row["policy"] if row else "acting_user",
+        "updated_by": "system",
+        "updated_at": None,
+    }
     if row and who:
         since = conn.execute(
             """select p.changed_by, p.created_at from platform_config p
@@ -371,7 +367,6 @@ def get_feature_settings(conn, *, who: bool = False) -> dict[str, Any]:
                order by p.version limit 1""",
             (row["policy"],),
         ).fetchone()
-        # A firm that never chose has what it started with, which nobody set.
         if since and since["changed_by"] != "system":
             out |= {"updated_by": since["changed_by"], "updated_at": since["created_at"]}
         elif since:
@@ -383,7 +378,9 @@ def _principal_context(conn, principal_id: str) -> tuple[set[str], set[str]]:
     """Return ``(groups, division_ids)`` for ``principal_id``."""
     groups = {
         r["group_id"]
-        for r in conn.execute("select group_id from principal_group where principal_id = %s", (principal_id,)).fetchall()
+        for r in conn.execute(
+            "select group_id from principal_group where principal_id = %s", (principal_id,)
+        ).fetchall()
     }
     divisions: set[str] = set()
     if groups:
@@ -473,7 +470,6 @@ def evaluate_features(
         """
     ).fetchall()
 
-    # Fast path: without overrides a flag depends on nobody's groups, divisions or rooms, so skip those queries.
     if not active_rules:
         firm = {f["feature_key"]: bool(f["default_enabled"] and not f["kill_switched"]) for f in flags}
         return _apply_parent_cascade(flags_by_key, firm)
@@ -484,7 +480,9 @@ def evaluate_features(
         rules_by_key.setdefault(r["feature_key"], []).append(r)
 
     space = (
-        conn.execute("select space_id, kind, division_id from space where space_id = %s", (space_id,)).fetchone()
+        conn.execute(
+            "select space_id, kind, division_id from space where space_id = %s", (space_id,)
+        ).fetchone()
         if space_id
         else None
     )
@@ -602,7 +600,6 @@ def is_firm_feature_enabled(conn, feature_key: str) -> bool:
                 if not has_allow:
                     return False
         elif not row["default_enabled"]:
-            # If globally default-off, still allow background runner only if at least one active scoped allow exists.
             has_allow = conn.execute(
                 """
                 select 1 from feature_flag_rule
@@ -643,17 +640,17 @@ def globally_disabled_feature_tools(conn) -> list[str]:
             """
         ).fetchall()
     }
+
     def _is_globally_off(key: str) -> bool:
         f = flags.get(key)
         p = flags.get(f.get("parent_key")) if (f and f.get("parent_key")) else None
         killed = bool((f and f.get("kill_switched")) or (p and p.get("kill_switched")))
-        off_everywhere = (
-            bool(f and (not f.get("default_enabled", True) or key in global_denies) and key not in allow_rules)
-            or bool(
-                p
-                and (not p.get("default_enabled", True) or f.get("parent_key") in global_denies)
-                and f.get("parent_key") not in allow_rules
-            )
+        off_everywhere = bool(
+            f and (not f.get("default_enabled", True) or key in global_denies) and key not in allow_rules
+        ) or bool(
+            p
+            and (not p.get("default_enabled", True) or f.get("parent_key") in global_denies)
+            and f.get("parent_key") not in allow_rules
         )
         return killed or off_everywhere
 
@@ -663,7 +660,6 @@ def globally_disabled_feature_tools(conn) -> list[str]:
             continue
         if _is_globally_off(spec.key):
             patterns.update(spec.tool_patterns)
-    # When both Python execution and Office deliverables are globally disabled, disable the entire sandbox server.
     if _is_globally_off("sandbox_python") and _is_globally_off("office_deliverables"):
         patterns.add("sandbox.*")
     return sorted(patterns)
@@ -683,12 +679,15 @@ def disabled_tools_for_task(conn, task: dict[str, Any], space: dict[str, Any] | 
     return sorted(set(disabled))
 
 
-# ---------------------------------------------------------------- ownership & stage authz
-
-
 def validate_owners(conn, owners: list[dict[str, Any]]) -> list[dict[str, str]]:
     return validate_target_list(
-        conn, owners, allowed_kinds=VALID_OWNER_KINDS, min_items=1, max_items=20, dedupe=True, list_name="owners"
+        conn,
+        owners,
+        allowed_kinds=VALID_OWNER_KINDS,
+        min_items=1,
+        max_items=20,
+        dedupe=True,
+        list_name="owners",
     )
 
 
@@ -721,7 +720,9 @@ def validate_approval_policy(conn, policy: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def principal_matches_target(conn, principal_id: str, target: dict[str, Any], owners: list[dict[str, Any]]) -> bool:
+def principal_matches_target(
+    conn, principal_id: str, target: dict[str, Any], owners: list[dict[str, Any]]
+) -> bool:
     return _stage_matches_target(conn, principal_id, target, owners=owners)
 
 
@@ -831,7 +832,6 @@ def apply_feature_change_in_tx(conn, req_row: dict[str, Any], *, actor: str = "s
             "default_enabled": bool(flag["default_enabled"]),
             "global_rule": _serialize_rule_snapshot(prev_global),
         }
-        # Never clear an active emergency kill switch via plain `enable` (H4).
         res = conn.execute(
             """
             update feature_flag
@@ -943,7 +943,7 @@ def _restore_rule_in_tx(conn, fkey: str, rule_snap: dict[str, Any] | None) -> No
     exp_raw = rule_snap.get("expires_at")
     exp_dt = datetime.fromisoformat(exp_raw) if isinstance(exp_raw, str) and exp_raw else None
     if exp_dt is not None and exp_dt <= datetime.now(UTC):
-        return  # Prior temporary rule had already expired on its own.
+        return
     conn.execute(
         """
         insert into feature_flag_rule (rule_id, feature_key, scope_kind, scope_id, effect, expires_at, request_id, created_by)
@@ -985,7 +985,6 @@ def revert_feature_change_in_tx(conn, req_row: dict[str, Any]) -> dict[str, Any]
 
     applied_ver = req_row.get("applied_flag_version")
     if applied_ver is not None and int(flag["version"]) != int(applied_ver):
-        # A newer manual/approved change superseded this time-boxed request; record as closed without clobbering it.
         return conn.execute(
             """
             update feature_change_request
@@ -1021,7 +1020,6 @@ def revert_feature_change_in_tx(conn, req_row: dict[str, Any]) -> dict[str, Any]
     elif action in ("enable", "disable"):
         if isinstance(prior, dict) and "default_enabled" in prior:
             restore_enabled = bool(prior["default_enabled"])
-            # Defense-in-depth (H2): a disable request that skipped enable approval can never restore to True if prior wasn't True.
             conn.execute(
                 "update feature_flag set default_enabled = %s, version = version + 1, updated_by = 'system', updated_at = now() where feature_key = %s",
                 (restore_enabled, fkey),
@@ -1089,7 +1087,11 @@ def notify_feature_stage_in_tx(
         body=body,
         link="/inbox",
         dedupe_key=dedupe,
-        source={"feature_request_id": req_row["request_id"], "feature_key": flag["feature_key"], "stage": idx + 1},
+        source={
+            "feature_request_id": req_row["request_id"],
+            "feature_key": flag["feature_key"],
+            "stage": idx + 1,
+        },
     )
 
 

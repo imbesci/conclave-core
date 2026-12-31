@@ -43,7 +43,6 @@ class DivisionIn(BaseModel):
     group_ids: list[str] = Field(default_factory=list)
     enabled_tools: list[str] = Field(default_factory=list)
     label_mode: Literal["per_person", "strict"] | None = None
-    # Left out: a new division gets the default, and an existing one keeps the limit an admin set.
     token_budget_per_task: int | None = Field(default=None, ge=1000, le=5000000)
     max_concurrent_tasks_per_room: int = Field(default=4, ge=1, le=50)
     allow_cross_division_rooms: bool = True
@@ -121,7 +120,10 @@ def _checked_groups(conn, groups: list[str], had: list[str]) -> list[str]:
     """The group list to save. A new group must be one the firm's directory has."""
     groups = _clean(groups)
     added = [g for g in groups if g not in had]
-    known = {r["group_id"] for r in conn.execute("select group_id from acg_group where group_id = any(%s)", (added,)).fetchall()}
+    known = {
+        r["group_id"]
+        for r in conn.execute("select group_id from acg_group where group_id = any(%s)", (added,)).fetchall()
+    }
     unknown = [g for g in added if g not in known]
     if unknown:
         raise HTTPException(400, f"no such group in the directory: {', '.join(unknown)}")
@@ -132,7 +134,8 @@ def _rooms_by_group(conn, division_id: str) -> dict[str, list[str]]:
     """For each group, the division's open spaces whose admission rule names it."""
     out: dict[str, list[str]] = {}
     for sp in conn.execute(
-        "select name, admission from space where division_id = %s and closed_by is null order by name", (division_id,)
+        "select name, admission from space where division_id = %s and closed_by is null order by name",
+        (division_id,),
     ).fetchall():
         for g in sorted({g for alternative in sp["admission"] or [] for g in alternative}):
             out.setdefault(g, []).append(sp["name"])
@@ -163,8 +166,6 @@ def build_divisions_playbooks_router(db: Database) -> APIRouter:
             from .content_guard import check_text_dlp_global
 
             check_text_dlp_global(conn, texts=[body.display_name], actor=None if internal else body.actor)
-            # R3-L-d: Omitting label_mode on upsert preserves existing division mode; relaxing strict->per_person
-            # requires 'sharing.relax' and cannot contradict platform strict mode (matching PATCH /v1/divisions/{id}).
             eff_label_mode = (
                 body.label_mode
                 if body.label_mode is not None
@@ -234,7 +235,9 @@ def build_divisions_playbooks_router(db: Database) -> APIRouter:
     @router.get("/v1/divisions")
     def list_divisions(viewer: str | None = None, _=EdgeOrCoreCaller) -> list[dict]:
         with db.tx() as conn:
-            all_divs = [_shown(d) for d in conn.execute("select * from division order by display_name").fetchall()]
+            all_divs = [
+                _shown(d) for d in conn.execute("select * from division order by display_name").fetchall()
+            ]
             if not viewer:
                 return all_divs
             p = conn.execute("select active from principal where principal_id = %s", (viewer,)).fetchone()
@@ -257,9 +260,16 @@ def build_divisions_playbooks_router(db: Database) -> APIRouter:
         groups it has, and only whoever may customize barriers gets those."""
         with db.tx() as conn:
             require_permission(
-                conn, viewer, "divisions.settings", "divisions.manage", "spaces.manage", division_id=division_id
+                conn,
+                viewer,
+                "divisions.settings",
+                "divisions.manage",
+                "spaces.manage",
+                division_id=division_id,
             )
-            div = conn.execute("select group_ids from division where division_id = %s", (division_id,)).fetchone()
+            div = conn.execute(
+                "select group_ids from division where division_id = %s", (division_id,)
+            ).fetchone()
             if not div:
                 raise HTTPException(404, "unknown division")
             rows = conn.execute(
@@ -277,11 +287,13 @@ def build_divisions_playbooks_router(db: Database) -> APIRouter:
             everything = can(conn, viewer, "divisions.manage")
             out = [
                 {**r, "known": True, "also_in": r["also_in"] if everything else []}
-                for r in rows if everything or r["group_id"] in owned
+                for r in rows
+                if everything or r["group_id"] in owned
             ]
-            # A group typed in before this was checked, or deleted from the directory since.
             out += [
-                {"group_id": g, "display_name": g, "people": 0, "also_in": [], "known": False} for g in owned if g not in listed
+                {"group_id": g, "display_name": g, "people": 0, "also_in": [], "known": False}
+                for g in owned
+                if g not in listed
             ]
             barriers: list[str] = []
             if can(conn, viewer, "sharing.relax"):
@@ -296,7 +308,10 @@ def build_divisions_playbooks_router(db: Database) -> APIRouter:
                     ).fetchall()
                     if is_valid_barrier(r["b"])
                 ]
-            return {"groups": [{**g, "rooms": rooms.get(g["group_id"], [])} for g in out], "barriers": barriers}
+            return {
+                "groups": [{**g, "rooms": rooms.get(g["group_id"], [])} for g in out],
+                "barriers": barriers,
+            }
 
     @router.get("/v1/group-names")
     def group_names(viewer: str, _=EdgeOrCoreCaller) -> list[dict]:
@@ -322,7 +337,6 @@ def build_divisions_playbooks_router(db: Database) -> APIRouter:
             widens = can(conn, body.actor, "divisions.manage")
             if not widens:
                 require_permission(conn, body.actor, "divisions.settings", division_id=division_id)
-            # Only platform/compliance admins may change which IdP groups a division owns.
             if body.group_ids is not None and not widens:
                 raise HTTPException(
                     403, "only platform or compliance admins may change a division's group list"
@@ -338,12 +352,12 @@ def build_divisions_playbooks_router(db: Database) -> APIRouter:
                 for g in cur["group_ids"]:
                     if g not in body.group_ids and g in rooms:
                         raise HTTPException(
-                            409, f"{', '.join(rooms[g])} still lets in the group {g!r}. Change who may join there first"
+                            409,
+                            f"{', '.join(rooms[g])} still lets in the group {g!r}. Change who may join there first",
                         )
             if body.enabled_tools is not None:
                 body.enabled_tools = _checked_tools(conn, body.enabled_tools, cur["enabled_tools"])
             pc = latest_platform_config(conn)
-            # Monotonic security ceilings for division_admin: can narrow, never widen above platform/current ceiling.
             if not widens:
                 if body.enabled_tools is not None:
                     cur_tools = list(cur["enabled_tools"] or [])
@@ -377,7 +391,6 @@ def build_divisions_playbooks_router(db: Database) -> APIRouter:
                 if body.max_concurrent_tasks_per_room is not None
                 else cur["max_concurrent_tasks_per_room"]
             )
-            # Ceiling enforcement: division concurrency cannot exceed platform ceiling.
             if max_conc > pc["max_concurrent_tasks_per_room"]:
                 raise HTTPException(
                     400,
@@ -412,7 +425,6 @@ def build_divisions_playbooks_router(db: Database) -> APIRouter:
                     division_id,
                 ),
             ).fetchone()
-            # If label_mode changed, check strict multi-alt private rooms (M3) then rotate all division spaces affected.
             if mode_changed:
                 if new_mode == "strict":
                     bad_priv = conn.execute(
@@ -452,9 +464,6 @@ def build_divisions_playbooks_router(db: Database) -> APIRouter:
                 )
 
     def _check_division_space_name_dlp(conn, name: str, admission: list[list[str]], actor: str) -> None:
-        # N14 / R3-9 / R4-N8: Screen division room name against group DLP rules on creation AND admission edits;
-        # allow naming a division room after its own deal ONLY when every admission alternative requires the
-        # matched deal group(s) AND the actor holds them (or has barriers.manage).
         from .content_guard import NEUTRAL_RESTRICTED_MSG, match_group_dlp_patterns
 
         name_dlp = match_group_dlp_patterns(conn, [name])
@@ -470,8 +479,6 @@ def build_divisions_playbooks_router(db: Database) -> APIRouter:
             actor = _require_active(conn, body.actor)
             require_permission(conn, body.actor, "spaces.manage", division_id=division_id)
             _validate_division_admission(conn, division_id, body.admission)
-            # Prevent personal-space ID squatting and cross-space existence oracles:
-            # caller-supplied space_id must belong to this division's namespace.
             if body.space_id is not None:
                 valid_prefixes = (
                     f"{division_id}-",
@@ -492,7 +499,6 @@ def build_divisions_playbooks_router(db: Database) -> APIRouter:
                     raise HTTPException(409, "space_id already exists")
             _check_division_space_name_dlp(conn, body.name, body.admission, body.actor)
             sid = body.space_id or new_id("div")
-            # Derive barriers safely using the full multi-barrier set; only compliance_admin may customize barriers (P1-H10).
             from conclave_policy import barriers_of
 
             actor_barriers = barriers_of(conn, body.actor)
@@ -503,10 +509,13 @@ def build_divisions_playbooks_router(db: Database) -> APIRouter:
                 if any(not is_valid_barrier(b) for b in body.barriers):
                     raise HTTPException(400, "invalid barrier value")
                 norm_barriers = sorted({b.strip().lower() for b in body.barriers if b})
-                if not can(conn, body.actor, "sharing.relax") and norm_barriers != sorted(set(default_barriers)):
-                    raise HTTPException(403, "you need the 'loosen data sharing' permission to customize barriers")
+                if not can(conn, body.actor, "sharing.relax") and norm_barriers != sorted(
+                    set(default_barriers)
+                ):
+                    raise HTTPException(
+                        403, "you need the 'loosen data sharing' permission to customize barriers"
+                    )
                 barriers = norm_barriers
-            # Prevent division_admin from creating a space that relaxes division/platform strict mode.
             div_row = conn.execute(
                 "select label_mode from division where division_id = %s", (division_id,)
             ).fetchone()
@@ -514,7 +523,9 @@ def build_divisions_playbooks_router(db: Database) -> APIRouter:
             if body.label_mode == "per_person" and (
                 (div_row and div_row["label_mode"] == "strict") or pc["default_label_mode"] == "strict"
             ):
-                raise HTTPException(403, "cannot set per_person label_mode under a strict division or platform")
+                raise HTTPException(
+                    403, "cannot set per_person label_mode under a strict division or platform"
+                )
             conn.execute(
                 """insert into space (space_id, kind, name, created_by, admission, barriers, division_id, label_mode)
                    values (%s, 'division', %s, %s, %s, %s, %s, %s)""",
@@ -531,9 +542,17 @@ def build_divisions_playbooks_router(db: Database) -> APIRouter:
             space = conn.execute("select * from space where space_id = %s for update", (sid,)).fetchone()
             qualifies = meets_admission(groups_of(conn, body.actor), body.admission)
             actor_with_barriers = {**dict(actor), "barriers": actor_barriers}
-            if qualifies and authorize_join(
-                actor_with_barriers, space, [], qualifies, has_wall_crossing=False, conflict_pairs=barrier_conflicts(conn)
-            ).allowed:
+            if (
+                qualifies
+                and authorize_join(
+                    actor_with_barriers,
+                    space,
+                    [],
+                    qualifies,
+                    has_wall_crossing=False,
+                    conflict_pairs=barrier_conflicts(conn),
+                ).allowed
+            ):
                 conn.execute("insert into space_member values (%s, %s, 1)", (sid, body.actor))
             info = start_new_epoch(conn, space, None)
         return {"space_id": sid, "epoch": info["epoch"], "division_id": division_id}
@@ -615,7 +634,9 @@ def build_divisions_playbooks_router(db: Database) -> APIRouter:
             if body.label_mode == "per_person" and old_mode.value == "strict":
                 require_permission(conn, body.actor, "sharing.relax")
                 div_row = (
-                    conn.execute("select label_mode from division where division_id = %s", (div_id,)).fetchone()
+                    conn.execute(
+                        "select label_mode from division where division_id = %s", (div_id,)
+                    ).fetchone()
                     if div_id
                     else None
                 )
@@ -664,7 +685,9 @@ def build_divisions_playbooks_router(db: Database) -> APIRouter:
                 for rem_pid in removed:
                     disable_bindings_for_removed_member(conn, space_id, rem_pid)
                     cancel_member_work_in_space(conn, space_id, rem_pid)
-            info = start_new_epoch(conn, space, "revocation" if (removed or scope_narrowed) else "policy_changed")
+            info = start_new_epoch(
+                conn, space, "revocation" if (removed or scope_narrowed) else "policy_changed"
+            )
             conn.execute(
                 "insert into message (message_id, space_id, epoch, author, kind, body) values (%s, %s, %s, 'system', 'event', %s)",
                 (
@@ -678,8 +701,6 @@ def build_divisions_playbooks_router(db: Database) -> APIRouter:
             )
             hub.publish_space_event(space_id, "message", epoch=info["epoch"], conn=conn)
         return {"space_id": space_id, "epoch": info["epoch"], "removed_count": len(removed)}
-
-    # ------------------------------------------------------------ playbooks & scheduled briefs
 
     @router.get("/v1/playbooks")
     def list_playbooks(
@@ -709,7 +730,7 @@ def build_divisions_playbooks_router(db: Database) -> APIRouter:
             raise HTTPException(400, "slug must be lowercase letters, digits, '-' or '_'")
         if body.role not in _VALID_AGENT_ROLES:
             raise HTTPException(400, f"unknown agent role {body.role!r}")
-        if body.role == "subagent":  # core starts one only under a lead, so no run of this playbook could ever begin
+        if body.role == "subagent":
             raise HTTPException(400, "a playbook can't run as a subagent")
         _validate_cron(body.schedule_cron)
         tz = _validate_timezone(body.schedule_timezone)
@@ -725,9 +746,7 @@ def build_divisions_playbooks_router(db: Database) -> APIRouter:
                 require_permission(conn, body.actor, "automations.manage", division_id=body.division_id)
             sp_row: dict | None = None
             if body.space_id:
-                sp = conn.execute(
-                    "select * from space where space_id = %s", (body.space_id,)
-                ).fetchone()
+                sp = conn.execute("select * from space where space_id = %s", (body.space_id,)).fetchone()
                 if not sp:
                     raise HTTPException(404, "unknown space")
                 if sp["kind"] != "division":
@@ -758,7 +777,6 @@ def build_divisions_playbooks_router(db: Database) -> APIRouter:
                 )
             else:
                 check_text_dlp_global(conn, texts=pb_texts, actor=None if internal else body.actor)
-            # Serialize concurrent version increments for the same (division_id, slug).
             lock_key = int.from_bytes(
                 hashlib.sha256(f"pbk:{body.division_id or ''}:{body.slug}".encode()).digest()[:8],
                 "big",
@@ -830,9 +848,12 @@ def build_divisions_playbooks_router(db: Database) -> APIRouter:
             if body.schedule_enabled and not pb.get("space_id"):
                 raise HTTPException(400, "playbook has no target space_id")
             require_permission(conn, body.actor, "automations.manage", division_id=pb["division_id"])
-            if body.schedule_enabled and conn.execute(
-                "select 1 from space where space_id = %s and closed_by is not null", (pb["space_id"],)
-            ).fetchone():
+            if (
+                body.schedule_enabled
+                and conn.execute(
+                    "select 1 from space where space_id = %s and closed_by is not null", (pb["space_id"],)
+                ).fetchone()
+            ):
                 raise HTTPException(409, "the room this runs in is closed")
             return conn.execute(
                 "update playbook set schedule_enabled = %s, updated_at = now() where playbook_id = %s returning *",

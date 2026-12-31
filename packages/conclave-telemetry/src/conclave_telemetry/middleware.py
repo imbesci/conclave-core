@@ -161,7 +161,6 @@ class ObservabilityMiddleware:
         caller = headers.get("x-conclave-service")
         t0 = time.perf_counter()
 
-        # Short fixed-name connect span; detach before entering the long-lived socket loop.
         with (
             self._tracer.start_as_current_span(
                 "WS <connect>",
@@ -220,11 +219,14 @@ class ObservabilityMiddleware:
             tp = current_trace_headers().get("traceparent")
             if long_lived:
                 otel_context.detach(token)
-                token = otel_context.attach(otel_context.set_value(_SUPPRESS_INSTRUMENTATION_KEY, True, Context()))
+                token = otel_context.attach(
+                    otel_context.set_value(_SUPPRESS_INSTRUMENTATION_KEY, True, Context())
+                )
             elif tid is None:
-                # Suppress orphan root DB spans on untraced idle polls (/v1/launches/claim, /healthz, etc.).
                 otel_context.detach(token)
-                token = otel_context.attach(otel_context.set_value(_SUPPRESS_INSTRUMENTATION_KEY, True, Context()))
+                token = otel_context.attach(
+                    otel_context.set_value(_SUPPRESS_INSTRUMENTATION_KEY, True, Context())
+                )
 
             async def _send_passthrough(message: dict[str, Any]) -> None:
                 nonlocal status_code
@@ -232,7 +234,9 @@ class ObservabilityMiddleware:
                     status_code = int(message.get("status", 200))
                     message = {
                         **message,
-                        "headers": _inject_response_trace_headers(list(message.get("headers") or ()), tid, tp),
+                        "headers": _inject_response_trace_headers(
+                            list(message.get("headers") or ()), tid, tp
+                        ),
                     }
                 await send(message)
 
@@ -247,7 +251,9 @@ class ObservabilityMiddleware:
                 raise
             finally:
                 dur_ms = round((time.perf_counter() - t0) * 1000.0, 2)
-                effective_status = status_code if status_code is not None else (500 if exc_raised is not None else None)
+                effective_status = (
+                    status_code if status_code is not None else (500 if exc_raised is not None else None)
+                )
                 if self.log_requests and (
                     path not in self.quiet_log_paths
                     or (effective_status is not None and effective_status >= 400)
@@ -295,7 +301,9 @@ class ObservabilityMiddleware:
                     status_code = int(message.get("status", 200))
                     message = {
                         **message,
-                        "headers": _inject_response_trace_headers(list(message.get("headers") or ()), tid, tp),
+                        "headers": _inject_response_trace_headers(
+                            list(message.get("headers") or ()), tid, tp
+                        ),
                     }
                 await send(message)
 
@@ -318,7 +326,9 @@ class ObservabilityMiddleware:
                         span.update_name(f"{method} {route}")
                     else:
                         span.update_name(f"{method} <unrouted>")
-                    effective_status = status_code if status_code is not None else (500 if exc_raised is not None else None)
+                    effective_status = (
+                        status_code if status_code is not None else (500 if exc_raised is not None else None)
+                    )
                     if effective_status is not None:
                         span.set_attribute("http.response.status_code", effective_status)
                         if effective_status >= 500 and exc_raised is None and not cancelled:

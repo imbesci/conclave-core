@@ -55,9 +55,6 @@ AgentsOrCoreCaller = require_caller_roles(
 )
 
 
-# ---------------------------------------------------------------- request models
-
-
 class LibraryCalculatorCreateIn(BaseModel):
     actor: str = Field(min_length=1, max_length=120)
     slug: str | None = Field(default=None, max_length=48)
@@ -122,7 +119,6 @@ class PromotionCreateIn(BaseModel):
     target_slug: str | None = Field(default=None, max_length=48)
     target_calc_id: str | None = Field(default=None, max_length=120)
     desired_agent_discoverable: bool = False
-    # The figures agents must use this calculator for. Left out, a calculator that already has some keeps them.
     desired_required_for: list[str] | None = Field(default=None, max_length=house.MAX_FIGURES)
     when_to_use: str | None = Field(default=None, max_length=400)
     category: str | None = Field(default=None, max_length=60)
@@ -181,9 +177,6 @@ class AnswerCheckIn(BaseModel):
     text: str = Field(max_length=400_000)
 
 
-# ---------------------------------------------------------------- serialization helpers
-
-
 def _unique_personal_slug(conn, owner_id: str, desired: str, *, exclude_calc_id: str | None = None) -> str:
     base = lib.normalize_slug(desired)
     candidate = base
@@ -205,21 +198,55 @@ def _unique_personal_slug(conn, owner_id: str, desired: str, *, exclude_calc_id:
 
 def _batch_scope_label_maps(conn, rows: list[dict[str, Any]]) -> dict[str, dict[str, str]]:
     """M10: Pre-fetch division, group, and space display names in 3 tiny queries instead of N+1."""
-    div_ids = sorted({str(r.get("division_id") or r.get("target_division_id")) for r in rows if r.get("division_id") or r.get("target_division_id")})
-    grp_ids = sorted({str(r.get("group_id") or r.get("target_group_id")) for r in rows if r.get("group_id") or r.get("target_group_id")})
-    sp_ids = sorted({str(r.get("space_id") or r.get("target_space_id")) for r in rows if r.get("space_id") or r.get("target_space_id")})
+    div_ids = sorted(
+        {
+            str(r.get("division_id") or r.get("target_division_id"))
+            for r in rows
+            if r.get("division_id") or r.get("target_division_id")
+        }
+    )
+    grp_ids = sorted(
+        {
+            str(r.get("group_id") or r.get("target_group_id"))
+            for r in rows
+            if r.get("group_id") or r.get("target_group_id")
+        }
+    )
+    sp_ids = sorted(
+        {
+            str(r.get("space_id") or r.get("target_space_id"))
+            for r in rows
+            if r.get("space_id") or r.get("target_space_id")
+        }
+    )
     divs = (
-        {r["division_id"]: r["display_name"] for r in conn.execute("select division_id, display_name from division where division_id = any(%s::text[])", (div_ids,)).fetchall()}
+        {
+            r["division_id"]: r["display_name"]
+            for r in conn.execute(
+                "select division_id, display_name from division where division_id = any(%s::text[])",
+                (div_ids,),
+            ).fetchall()
+        }
         if div_ids
         else {}
     )
     grps = (
-        {r["group_id"]: r["display_name"] for r in conn.execute("select group_id, display_name from acg_group where group_id = any(%s::text[])", (grp_ids,)).fetchall()}
+        {
+            r["group_id"]: r["display_name"]
+            for r in conn.execute(
+                "select group_id, display_name from acg_group where group_id = any(%s::text[])", (grp_ids,)
+            ).fetchall()
+        }
         if grp_ids
         else {}
     )
     sps = (
-        {r["space_id"]: r["name"] for r in conn.execute("select space_id, name from space where space_id = any(%s::text[])", (sp_ids,)).fetchall()}
+        {
+            r["space_id"]: r["name"]
+            for r in conn.execute(
+                "select space_id, name from space where space_id = any(%s::text[])", (sp_ids,)
+            ).fetchall()
+        }
         if sp_ids
         else {}
     )
@@ -266,11 +293,12 @@ def _promotion_viewer_access(conn, rd: dict[str, Any], viewer: str) -> tuple[boo
         can_decide, why_not = lib.can_decide_promotion_stage(conn, rd, viewer)
     decided_by_me = any(s.get("decided_by") == viewer for s in (rd.get("stages") or []))
 
-    # Scoped governance visibility (metadata only): division admins see their division; firmwide compliance/manage sees global or managed divisions.
     scope = rd.get("target_scope")
     div_id = rd.get("target_division_id")
     if scope == "space" and rd.get("target_space_id") and not div_id:
-        sp = conn.execute("select division_id from space where space_id = %s", (rd["target_space_id"],)).fetchone()
+        sp = conn.execute(
+            "select division_id from space where space_id = %s", (rd["target_space_id"],)
+        ).fetchone()
         if sp:
             div_id = sp.get("division_id")
     is_scoped_gov = False
@@ -284,7 +312,6 @@ def _promotion_viewer_access(conn, rd: dict[str, Any], viewer: str) -> tuple[boo
         is_scoped_gov = can(conn, viewer, "calculators.manage", division_id=div_id)
 
     can_view_meta = is_requester or can_decide or decided_by_me or is_scoped_gov
-    # H2: Snapshot is NEVER visible on cancelled/declined/expired requests, and only to requester, active deciders, or past deciders on pending/approved/applied.
     live_or_applied = status in ("pending", "approved", "applied")
     can_view_snapshot = bool(
         rd.get("document_snapshot") is not None
@@ -296,7 +323,6 @@ def _promotion_viewer_access(conn, rd: dict[str, Any], viewer: str) -> tuple[boo
 
 def _expire(conn, row: dict[str, Any]) -> dict[str, Any]:
     request_id = row["request_id"]
-    # H2: Redact snapshot on expiry.
     updated = conn.execute(
         """
         update calculator_promotion_request
@@ -370,7 +396,9 @@ def _serialize_library_summary(
         "tags": list(row.get("tags") or []),
         "agent_discoverable": bool(row.get("agent_discoverable")),
         "required_for": list(row.get("required_for") or []),
-        "effectively_agent_discoverable": bool(row.get("agent_discoverable")) and agents_flag_on and row["status"] == "active",
+        "effectively_agent_discoverable": bool(row.get("agent_discoverable"))
+        and agents_flag_on
+        and row["status"] == "active",
         "status": row["status"],
         "active_version": int(row["active_version"]),
         "is_builtin": bool(row.get("is_builtin")),
@@ -409,10 +437,17 @@ def _serialize_library_detail(
         """,
         (calc["calc_id"],),
     ).fetchall()
-    active_ver = next((v for v in ver_rows if int(v["version"]) == int(calc["active_version"])), ver_rows[0] if ver_rows else None)
+    active_ver = next(
+        (v for v in ver_rows if int(v["version"]) == int(calc["active_version"])),
+        ver_rows[0] if ver_rows else None,
+    )
     if not active_ver:
         raise HTTPException(404, "calculator version not found")
-    doc = active_ver["document"] if isinstance(active_ver["document"], dict) else json.loads(active_ver["document"])
+    doc = (
+        active_ver["document"]
+        if isinstance(active_ver["document"], dict)
+        else json.loads(active_ver["document"])
+    )
     model = sm.load(doc)
     run = model.run()
     test_cases = list(active_ver.get("test_cases") or [])
@@ -448,7 +483,6 @@ def _serialize_library_detail(
         can_view, _can_snap, _can_dec, _why = _promotion_viewer_access(conn, prd, viewer)
         if can_view:
             enriched = _enrich_promotion(conn, prd, viewer=viewer, include_preview=False)
-            # Low (detail leak): omit test_results on shared-calc summary promotion list for non-requesters.
             if prd.get("requested_by") != viewer:
                 enriched.pop("test_results", None)
             visible_promos.append(enriched)
@@ -499,9 +533,15 @@ def _enrich_promotion(
     if viewer and row.get("status") == "pending":
         can_decide, why_not = lib.can_decide_promotion_stage(conn, row, viewer)
     if row.get("desired_required_for") is None:
-        # It named none, so it keeps those of the calculator it changes.
-        live = conn.execute("select required_for from calculator_def where calc_id = %s", (row.get("target_calc_id"),)).fetchone()
-        row = {**row, "desired_required_for": list((live or {}).get("required_for") or []) if row.get("desired_agent_discoverable") else []}
+        live = conn.execute(
+            "select required_for from calculator_def where calc_id = %s", (row.get("target_calc_id"),)
+        ).fetchone()
+        row = {
+            **row,
+            "desired_required_for": list((live or {}).get("required_for") or [])
+            if row.get("desired_agent_discoverable")
+            else [],
+        }
     out: dict[str, Any] = {
         **row,
         "target_scope_label": _scope_label(conn, row, label_maps),
@@ -513,7 +553,11 @@ def _enrich_promotion(
         out.pop("test_cases_snapshot", None)
         return out
 
-    doc = row["document_snapshot"] if isinstance(row["document_snapshot"], dict) else json.loads(row["document_snapshot"])
+    doc = (
+        row["document_snapshot"]
+        if isinstance(row["document_snapshot"], dict)
+        else json.loads(row["document_snapshot"])
+    )
     model = sm.load(doc)
     run = model.run()
     old_doc: dict[str, Any] | None = None
@@ -530,7 +574,11 @@ def _enrich_promotion(
             (row["target_calc_id"],),
         ).fetchone()
         if live_ver:
-            old_doc = live_ver["document"] if isinstance(live_ver["document"], dict) else json.loads(live_ver["document"])
+            old_doc = (
+                live_ver["document"]
+                if isinstance(live_ver["document"], dict)
+                else json.loads(live_ver["document"])
+            )
             old_meta = {
                 "title": live_ver["title"],
                 "description": live_ver.get("description") or "",
@@ -595,7 +643,47 @@ def _visible_room_scenarios_for_task(
 MAX_LISTED = 50
 CITE_RUN = "Put the run_id in backticks beside each figure you take from this run, so that people can see how it was worked out."
 _SEARCH_NOISE = frozenset(
-    ["a", "an", "and", "any", "are", "as", "at", "by", "calc", "calculate", "calculation", "calculator", "calculators", "compute", "do", "find", "for", "from", "get", "how", "i", "in", "is", "it", "model", "of", "on", "or", "our", "the", "this", "to", "use", "we", "what", "which", "with", "work", "out"]
+    [
+        "a",
+        "an",
+        "and",
+        "any",
+        "are",
+        "as",
+        "at",
+        "by",
+        "calc",
+        "calculate",
+        "calculation",
+        "calculator",
+        "calculators",
+        "compute",
+        "do",
+        "find",
+        "for",
+        "from",
+        "get",
+        "how",
+        "i",
+        "in",
+        "is",
+        "it",
+        "model",
+        "of",
+        "on",
+        "or",
+        "our",
+        "the",
+        "this",
+        "to",
+        "use",
+        "we",
+        "what",
+        "which",
+        "with",
+        "work",
+        "out",
+    ]
 )
 
 
@@ -614,7 +702,6 @@ def _fit(wanted: list[str], names: list[str], rest: list[str]) -> float | None:
         return 0.0
 
     def has(word: str, among: list[str]) -> bool:
-        # The start of a word is enough either way round, so that "covenants" finds "covenant".
         return any(w.startswith(word) or (len(w) >= 3 and word.startswith(w)) for w in among)
 
     in_names = re.findall(r"[^\W_]+", " ".join(names).casefold())
@@ -638,7 +725,6 @@ def _compact_input_schema(doc: dict[str, Any]) -> list[dict[str, Any]]:
             entry["per_period"] = True
         if i.get("options"):
             entry["options"] = i["options"]
-        # Only a limit its author set. The ends of a slider say nothing about what the input can be.
         suggested = sm.suggested_ends(i)
         if i.get("min") is not None and "min" not in suggested:
             entry["min"] = i["min"]
@@ -663,13 +749,8 @@ def _compact_output_schema(doc: dict[str, Any]) -> list[dict[str, Any]]:
     ]
 
 
-# ---------------------------------------------------------------- router
-
-
 def build_calculator_library_router(db: Database) -> APIRouter:
     router = APIRouter()
-
-    # -------------------------------------------------------------- human library CRUD
 
     @router.get("/v1/calculators")
     def list_library_calculators(
@@ -740,7 +821,6 @@ def build_calculator_library_router(db: Database) -> APIRouter:
             needle = (q or "").strip().casefold()
             for r in rows:
                 rd = dict(r)
-                # M12: Respect private-room joined_epoch for space-scoped calculators.
                 if rd["scope"] == "space":
                     info = v_space_mems.get(rd["space_id"])
                     if not info:
@@ -758,7 +838,6 @@ def build_calculator_library_router(db: Database) -> APIRouter:
                         continue
                 filtered_rows.append(rd)
 
-            # M10: Batch scope label lookups (3 queries total instead of N+1).
             label_maps = _batch_scope_label_maps(conn, filtered_rows)
             items = [
                 _serialize_library_summary(
@@ -773,7 +852,6 @@ def build_calculator_library_router(db: Database) -> APIRouter:
                 for rd in filtered_rows
             ]
 
-            # Include eligible divisions and groups so promotion UI knows valid target scopes.
             divisions = conn.execute(
                 "select division_id, display_name as name from division where division_id = any(%s::text[]) order by display_name",
                 (sorted(v_divs),),
@@ -830,7 +908,11 @@ def build_calculator_library_router(db: Database) -> APIRouter:
                 _tc, test_results = lib.validate_and_run_test_cases(model, body.test_cases)
             except HTTPException as exc:
                 detail = exc.detail if isinstance(exc.detail, dict) else {"problems": [str(exc.detail)]}
-                return {"valid": False, "problems": detail.get("problems") or [str(exc.detail)], "warnings": warnings}
+                return {
+                    "valid": False,
+                    "problems": detail.get("problems") or [str(exc.detail)],
+                    "warnings": warnings,
+                }
             run = model.run()
             return {
                 "valid": True,
@@ -912,7 +994,6 @@ def build_calculator_library_router(db: Database) -> APIRouter:
                 sp, _mem, art, _mine = _require_viewer_scenario(conn, body.from_scenario_id or "", body.actor)
                 lib.require_calculators_enabled(conn, body.actor, space_id=sp["space_id"])
                 lib.require_user_authoring_enabled(conn, body.actor, space_id=sp["space_id"])
-                # M3: Preserve IFC label_ids from room calculators copied into the library so labels can never be laundered!
                 carried_labels = sorted(set(art.get("label_ids") or []))
                 raw_doc = lib.strip_room_provenance(json.loads(art["inline_content"]))
 
@@ -941,18 +1022,28 @@ def build_calculator_library_router(db: Database) -> APIRouter:
             from .content_guard import classify_text_to_label_ids, extract_text_values
 
             calc_dlp_lids = classify_text_to_label_ids(
-                conn, [*extract_text_values(doc), clean_title, clean_desc, clean_when, clean_cat, change_note, *tags]
+                conn,
+                [
+                    *extract_text_values(doc),
+                    clean_title,
+                    clean_desc,
+                    clean_when,
+                    clean_cat,
+                    change_note,
+                    *tags,
+                ],
             )
             if calc_dlp_lids:
                 if not label_set_readable(calc_dlp_lids, viewer_permitted(conn, body.actor)):
                     raise HTTPException(403, "This content is restricted and cannot be saved here.")
                 carried_labels = sorted(set(carried_labels) | set(calc_dlp_lids))
 
-            desired_slug = body.slug.strip() if body.slug and body.slug.strip() else lib.slugify_title(clean_title)
+            desired_slug = (
+                body.slug.strip() if body.slug and body.slug.strip() else lib.slugify_title(clean_title)
+            )
             _raw, sha = lib.document_digest(doc)
             hl = words.headline(model)
             calc_id = new_id("clc")
-            # Labelled copies stay non-discoverable by default unless explicitly opted in (and always carry their labels).
             initial_disc = bool(body.agent_discoverable) if not carried_labels else False
 
             conn.execute("select set_config('conclave.actor', %s, true)", (body.actor,))
@@ -1011,14 +1102,16 @@ def build_calculator_library_router(db: Database) -> APIRouter:
                 except psycopg.errors.UniqueViolation:
                     if attempt == 4:
                         raise HTTPException(409, f"slug '{desired_slug}' is already taken") from None
-            return {**_serialize_library_detail(conn, dict(calc_row), viewer=body.actor), "warnings": warnings}
+            return {
+                **_serialize_library_detail(conn, dict(calc_row), viewer=body.actor),
+                "warnings": warnings,
+            }
 
     @router.get("/v1/calculators/approval-policies")
     def list_approval_policies(viewer: str, _=EdgeOrCoreCaller) -> list[dict[str, Any]]:
         with db.tx() as conn:
             require_active_human(conn, viewer)
             lib.require_calculators_enabled(conn, viewer)
-            # Low: Restrict approval policy listing to principals with calculator/policy governance permissions.
             scopes = (
                 permission_scopes(conn, viewer, "calculators.manage")
                 | permission_scopes(conn, viewer, "calculators.approve")
@@ -1031,11 +1124,7 @@ def build_calculator_library_router(db: Database) -> APIRouter:
             ).fetchall()
             if "*" in scopes:
                 return [dict(r) for r in rows]
-            return [
-                dict(r)
-                for r in rows
-                if r["division_id"] is None or r["division_id"] in scopes
-            ]
+            return [dict(r) for r in rows if r["division_id"] is None or r["division_id"] in scopes]
 
     @router.put("/v1/calculators/approval-policies/{target_scope}")
     def update_approval_policy(
@@ -1048,9 +1137,12 @@ def build_calculator_library_router(db: Database) -> APIRouter:
             lib.require_calculators_enabled(conn, body.actor)
             if body.division_id and target_scope != "division":
                 raise HTTPException(400, "division_id override is only valid for target_scope='division'")
-            if body.division_id and not conn.execute(
-                "select 1 from division where division_id = %s", (body.division_id,)
-            ).fetchone():
+            if (
+                body.division_id
+                and not conn.execute(
+                    "select 1 from division where division_id = %s", (body.division_id,)
+                ).fetchone()
+            ):
                 raise HTTPException(404, "unknown division_id")
             require_permission(
                 conn,
@@ -1137,7 +1229,9 @@ def build_calculator_library_router(db: Database) -> APIRouter:
         with db.tx() as conn:
             person = require_active_human(conn, body.actor)
             lib.require_calculators_enabled(conn, body.actor)
-            calc = conn.execute("select * from calculator_def where calc_id = %s for update", (calc_id,)).fetchone()
+            calc = conn.execute(
+                "select * from calculator_def where calc_id = %s for update", (calc_id,)
+            ).fetchone()
             if not calc or not lib.can_read_calculator(
                 conn,
                 dict(calc),
@@ -1153,24 +1247,28 @@ def build_calculator_library_router(db: Database) -> APIRouter:
 
             is_personal = calc["scope"] == "personal"
 
-            # Layer 2 & 3 security invariant:
-            # - On personal calculators, the owner can freely toggle `agent_discoverable` on/off.
-            # - On promoted/shared calculators, turning `agent_discoverable` OFF is instant (safety brake),
-            #   while turning it ON must go through the Temporal promotion approval flow!
             if not is_personal and body.agent_discoverable is True and not calc["agent_discoverable"]:
                 raise HTTPException(
                     409,
                     "Enabling agent discovery on a shared calculator requires approval. Submit a promotion request with request_kind='enable_discovery'.",
                 )
 
-            # M1: Freeze agent-facing metadata on discoverable shared calculators so approved prompt text
-            # (`title`, `description`, `when_to_use`, `category`, `tags`) cannot be silently altered post-approval!
             if not is_personal and bool(calc["agent_discoverable"]):
                 meta_fields_changed = (
                     (body.title is not None and lib.clean_single_line(body.title, 160) != calc["title"])
-                    or (body.description is not None and body.description.strip()[:1000] != (calc["description"] or ""))
-                    or (body.when_to_use is not None and lib.clean_single_line(body.when_to_use, 400) != (calc["when_to_use"] or ""))
-                    or (body.category is not None and (lib.clean_single_line(body.category, 60) or "Custom") != (calc["category"] or "Custom"))
+                    or (
+                        body.description is not None
+                        and body.description.strip()[:1000] != (calc["description"] or "")
+                    )
+                    or (
+                        body.when_to_use is not None
+                        and lib.clean_single_line(body.when_to_use, 400) != (calc["when_to_use"] or "")
+                    )
+                    or (
+                        body.category is not None
+                        and (lib.clean_single_line(body.category, 60) or "Custom")
+                        != (calc["category"] or "Custom")
+                    )
                     or (body.tags is not None and lib.clean_tags(body.tags) != list(calc["tags"] or []))
                 )
                 if meta_fields_changed:
@@ -1192,16 +1290,24 @@ def build_calculator_library_router(db: Database) -> APIRouter:
                     (body.actor, next_slug, calc_id),
                 ).fetchone()
                 if clash:
-                    raise HTTPException(409, f"you already have a personal calculator with slug '{next_slug}'")
+                    raise HTTPException(
+                        409, f"you already have a personal calculator with slug '{next_slug}'"
+                    )
 
             next_title = lib.clean_single_line(body.title, 160) if body.title is not None else calc["title"]
             if not next_title:
                 raise HTTPException(400, "title cannot be blank")
-            next_desc = body.description.strip()[:1000] if body.description is not None else calc["description"]
-            next_when = (
-                lib.clean_single_line(body.when_to_use, 400) if body.when_to_use is not None else calc["when_to_use"]
+            next_desc = (
+                body.description.strip()[:1000] if body.description is not None else calc["description"]
             )
-            next_cat = lib.clean_single_line(body.category, 60) if body.category is not None else calc["category"]
+            next_when = (
+                lib.clean_single_line(body.when_to_use, 400)
+                if body.when_to_use is not None
+                else calc["when_to_use"]
+            )
+            next_cat = (
+                lib.clean_single_line(body.category, 60) if body.category is not None else calc["category"]
+            )
             next_tags = lib.clean_tags(body.tags) if body.tags is not None else list(calc["tags"] or [])
             next_disc = (
                 bool(body.agent_discoverable)
@@ -1209,12 +1315,13 @@ def build_calculator_library_router(db: Database) -> APIRouter:
                 else bool(calc["agent_discoverable"])
             )
             next_status = body.status if body.status is not None else calc["status"]
-            # Like discovery: whoever manages it can take a figure out at once, but putting one in needs approval.
             next_required = list(calc["required_for"] or [])
             if body.required_for is not None:
                 wanted = house.clean_figures(body.required_for)
                 if wanted and is_personal:
-                    raise HTTPException(400, "a personal calculator can't be required; share it for approval first")
+                    raise HTTPException(
+                        400, "a personal calculator can't be required; share it for approval first"
+                    )
                 if {lib.figure_key(n) for n in wanted} - {lib.figure_key(n) for n in next_required}:
                     raise HTTPException(
                         409,
@@ -1222,12 +1329,22 @@ def build_calculator_library_router(db: Database) -> APIRouter:
                     )
                 next_required = wanted
             back = next_status == "active" and calc["status"] != "active" and next_disc
-            if back and next_required and (
-                conflict := lib.required_conflict(
-                    conn, scope=calc["scope"], space_id=calc["space_id"], group_id=calc["group_id"],
-                    division_id=calc["division_id"], slug=next_slug, figures=next_required, calc_id=calc_id,
+            if (
+                back
+                and next_required
+                and (
+                    conflict := lib.required_conflict(
+                        conn,
+                        scope=calc["scope"],
+                        space_id=calc["space_id"],
+                        group_id=calc["group_id"],
+                        division_id=calc["division_id"],
+                        slug=next_slug,
+                        figures=next_required,
+                        calc_id=calc_id,
+                    )
                 )
-            ):  # fmt: skip
+            ):
                 raise HTTPException(409, conflict)
 
             _scan_doc_dlp(conn, {}, next_title, next_desc, next_when, next_cat)
@@ -1247,7 +1364,9 @@ def build_calculator_library_router(db: Database) -> APIRouter:
                         raise HTTPException(403, "This content is restricted and cannot be saved here.")
                     patch_extra_lids = dlp_lids
             elif calc["scope"] == "space" and calc.get("space_id"):
-                sp_row = conn.execute("select * from space where space_id = %s", (calc["space_id"],)).fetchone()
+                sp_row = conn.execute(
+                    "select * from space where space_id = %s", (calc["space_id"],)
+                ).fetchone()
                 if sp_row:
                     patch_extra_lids = classify_and_check_room_content(
                         conn,
@@ -1267,7 +1386,9 @@ def build_calculator_library_router(db: Database) -> APIRouter:
                         raise HTTPException(403, "This content is restricted and cannot be saved here.")
                     matched = match_group_dlp_patterns(conn, patch_texts)
                     if not (matched <= {calc["group_id"]}):
-                        raise HTTPException(403, "This content is restricted and cannot be saved in this scope.")
+                        raise HTTPException(
+                            403, "This content is restricted and cannot be saved in this scope."
+                        )
                     patch_extra_lids = dlp_lids
             else:
                 check_text_dlp_global(conn, texts=patch_texts, actor=body.actor)
@@ -1301,7 +1422,9 @@ def build_calculator_library_router(db: Database) -> APIRouter:
                     ),
                 ).fetchone()
             except psycopg.errors.UniqueViolation as exc:
-                raise HTTPException(409, f"slug '{next_slug}' is already in use by another active calculator") from exc
+                raise HTTPException(
+                    409, f"slug '{next_slug}' is already in use by another active calculator"
+                ) from exc
             return _serialize_library_detail(conn, dict(updated), viewer=body.actor)
 
     @router.post("/v1/calculators/{calc_id}/versions", status_code=201)
@@ -1313,8 +1436,9 @@ def build_calculator_library_router(db: Database) -> APIRouter:
             person = require_active_human(conn, body.actor)
             lib.require_calculators_enabled(conn, body.actor)
             lib.require_user_authoring_enabled(conn, body.actor)
-            calc = conn.execute("select * from calculator_def where calc_id = %s for update", (calc_id,)).fetchone()
-            # Low (existence oracle): always check readability first so unreadable shared calc IDs return 404, not 409.
+            calc = conn.execute(
+                "select * from calculator_def where calc_id = %s for update", (calc_id,)
+            ).fetchone()
             if not calc or not lib.can_read_calculator(
                 conn,
                 dict(calc),
@@ -1339,7 +1463,6 @@ def build_calculator_library_router(db: Database) -> APIRouter:
             if body.test_cases is not None:
                 norm_tests, _res = lib.validate_and_run_test_cases(model, body.test_cases)
             else:
-                # M5: Never silently drop existing golden test cases when they no longer validate against the new model!
                 prev_ver = conn.execute(
                     "select test_cases from calculator_def_version where calc_id = %s and version = %s",
                     (calc_id, calc["active_version"]),
@@ -1359,10 +1482,20 @@ def build_calculator_library_router(db: Database) -> APIRouter:
                         (body.actor, next_slug, calc_id),
                     ).fetchone()
                     if clash:
-                        raise HTTPException(409, f"you already have a personal calculator with slug '{next_slug}'")
+                        raise HTTPException(
+                            409, f"you already have a personal calculator with slug '{next_slug}'"
+                        )
 
-            next_when = lib.clean_single_line(body.when_to_use, 400) if body.when_to_use is not None else calc["when_to_use"]
-            next_cat = (lib.clean_single_line(body.category, 60) or "Custom") if body.category is not None else calc["category"]
+            next_when = (
+                lib.clean_single_line(body.when_to_use, 400)
+                if body.when_to_use is not None
+                else calc["when_to_use"]
+            )
+            next_cat = (
+                (lib.clean_single_line(body.category, 60) or "Custom")
+                if body.category is not None
+                else calc["category"]
+            )
             next_tags = lib.clean_tags(body.tags) if body.tags is not None else list(calc["tags"] or [])
             next_disc = (
                 bool(body.agent_discoverable)
@@ -1447,7 +1580,9 @@ def build_calculator_library_router(db: Database) -> APIRouter:
         with db.tx() as conn:
             person = require_active_human(conn, actor)
             lib.require_calculators_enabled(conn, actor)
-            calc = conn.execute("select * from calculator_def where calc_id = %s for update", (calc_id,)).fetchone()
+            calc = conn.execute(
+                "select * from calculator_def where calc_id = %s for update", (calc_id,)
+            ).fetchone()
             if not calc or not lib.can_read_calculator(
                 conn,
                 dict(calc),
@@ -1497,7 +1632,6 @@ def build_calculator_library_router(db: Database) -> APIRouter:
                 v_space_memberships=lib.viewer_space_memberships(conn, body.actor),
             ):
                 raise HTTPException(404, "calculator not found")
-            # M2: When user authoring is OFF, only approved shared/built-in calculators may be instantiated.
             if calc["scope"] == "personal":
                 lib.require_user_authoring_enabled(conn, body.actor, space_id=body.space_id)
             space, mem, mine = _require_viewer_space(conn, body.space_id, body.actor)
@@ -1511,11 +1645,12 @@ def build_calculator_library_router(db: Database) -> APIRouter:
             doc, warnings = sm.normalise(raw_doc, saved=True)
             model = sm.load(doc)
             _scan_doc_dlp(conn, doc)
-            # M3: Propagate any carried IFC label_ids from copied calculators and enforce room epoch eligibility!
             calc_labels = list(calc.get("label_ids") or [])
             lids = sorted(set(_division_upload_labels(conn, space)) | set(calc_labels))
             if not label_set_readable(lids, mine):
-                raise HTTPException(403, "you can't create a calculator in this space with your current access")
+                raise HTTPException(
+                    403, "you can't create a calculator in this space with your current access"
+                )
             if calc_labels:
                 from .helpers import epoch_info
 
@@ -1546,19 +1681,17 @@ def build_calculator_library_router(db: Database) -> APIRouter:
                 post_message=body.post_message,
             )
             versions = _visible_versions(conn, space, mem, art["series_id"], mine)
-            return {**_serialize_scenario(conn, space, art, versions, viewer=body.actor), "warnings": warnings}
-
-    # -------------------------------------------------------------- promotion workflow (Layer 3)
+            return {
+                **_serialize_scenario(conn, space, art, versions, viewer=body.actor),
+                "warnings": warnings,
+            }
 
     @router.post("/v1/calculators/{calc_id}/promotions", status_code=201)
-    def create_promotion_request(
-        calc_id: str, body: PromotionCreateIn, _=EdgeOrCoreCaller
-    ) -> dict[str, Any]:
+    def create_promotion_request(calc_id: str, body: PromotionCreateIn, _=EdgeOrCoreCaller) -> dict[str, Any]:
         """Submit a frozen calculator snapshot for Temporal multi-stage approval to a broader scope."""
         with db.tx() as conn:
             person = require_active_human(conn, body.actor)
             lib.require_calculators_enabled(conn, body.actor, space_id=body.target_space_id)
-            # M2: Gate ALL promotion requests (including enable_discovery) behind calculators.user_authoring.
             lib.require_user_authoring_enabled(conn, body.actor, space_id=body.target_space_id)
             lib.ensure_builtin_library_calculators(conn)
 
@@ -1577,7 +1710,6 @@ def build_calculator_library_router(db: Database) -> APIRouter:
                 conn, dict(src), body.actor, v_divs=v_divs, v_space_memberships=v_space_mems
             ):
                 raise HTTPException(404, "calculator not found")
-            # M3: Never allow promoting a calculator definition that carries restricted IFC labels.
             if list(src.get("label_ids") or []):
                 raise HTTPException(
                     422,
@@ -1586,7 +1718,9 @@ def build_calculator_library_router(db: Database) -> APIRouter:
 
             if body.request_kind == "enable_discovery":
                 if src["scope"] == "personal":
-                    raise HTTPException(400, "personal calculators can toggle agent_discoverable directly via PATCH")
+                    raise HTTPException(
+                        400, "personal calculators can toggle agent_discoverable directly via PATCH"
+                    )
                 target_scope = src["scope"]
                 target_space_id = src.get("space_id")
                 target_group_id = src.get("group_id")
@@ -1596,7 +1730,9 @@ def build_calculator_library_router(db: Database) -> APIRouter:
                 desired_disc = True
             else:
                 if src["scope"] != "personal" or src["owner_id"] != body.actor:
-                    raise HTTPException(403, "only the owner of a personal calculator can submit it for promotion")
+                    raise HTTPException(
+                        403, "only the owner of a personal calculator can submit it for promotion"
+                    )
                 target_scope = body.target_scope
                 target_space_id = body.target_space_id if target_scope == "space" else None
                 target_group_id = body.target_group_id if target_scope == "group" else None
@@ -1605,7 +1741,6 @@ def build_calculator_library_router(db: Database) -> APIRouter:
                 target_calc_id = body.target_calc_id
                 desired_disc = bool(body.desired_agent_discoverable)
 
-            # Validate target scope existence and requester's eligibility to propose there.
             target_space_row: dict[str, Any] | None = None
             if target_scope == "space":
                 if not target_space_id:
@@ -1617,19 +1752,26 @@ def build_calculator_library_router(db: Database) -> APIRouter:
             elif target_scope == "group":
                 if not target_group_id:
                     raise HTTPException(400, "target_group_id is required when target_scope='group'")
-                if not conn.execute("select 1 from acg_group where group_id = %s", (target_group_id,)).fetchone():
+                if not conn.execute(
+                    "select 1 from acg_group where group_id = %s", (target_group_id,)
+                ).fetchone():
                     raise HTTPException(404, "unknown group")
-                if target_group_id not in groups_of(conn, body.actor) and not can(conn, body.actor, "calculators.manage"):
-                    raise HTTPException(403, "you must belong to the target group to promote a calculator to it")
+                if target_group_id not in groups_of(conn, body.actor) and not can(
+                    conn, body.actor, "calculators.manage"
+                ):
+                    raise HTTPException(
+                        403, "you must belong to the target group to promote a calculator to it"
+                    )
             elif target_scope == "division":
                 if not target_division_id:
                     raise HTTPException(400, "target_division_id is required when target_scope='division'")
-                if not conn.execute("select 1 from division where division_id = %s", (target_division_id,)).fetchone():
+                if not conn.execute(
+                    "select 1 from division where division_id = %s", (target_division_id,)
+                ).fetchone():
                     raise HTTPException(404, "unknown division")
                 if target_division_id not in v_divs:
                     raise HTTPException(403, "you do not have access to the target division")
 
-            # Resolve target_calc_id if an active calculator already exists at (target_scope, target_slug).
             existing_target = conn.execute(
                 """
                 select * from calculator_def
@@ -1645,7 +1787,6 @@ def build_calculator_library_router(db: Database) -> APIRouter:
                     "select * from calculator_def where calc_id = %s and status <> 'archived'",
                     (target_calc_id,),
                 ).fetchone()
-                # H1: Enforce exact match on scope AND target_space_id / target_group_id / target_division_id!
                 if (
                     not explicit
                     or explicit["scope"] != target_scope
@@ -1663,7 +1804,6 @@ def build_calculator_library_router(db: Database) -> APIRouter:
             if request_kind == "publish" and existing_target is not None:
                 request_kind = "update"
 
-            # Prevent duplicate pending promotions for the exact same target scope + slug (also backed by partial unique index).
             dup = conn.execute(
                 """
                 select request_id from calculator_promotion_request
@@ -1681,7 +1821,6 @@ def build_calculator_library_router(db: Database) -> APIRouter:
                     f"a pending promotion request ({dup['request_id']}) already exists for '{target_slug}' in this scope",
                 )
 
-            # Freeze immutable snapshot, strip room provenance, normalize, run DLP & golden test cases.
             raw_doc = lib.strip_room_provenance(
                 src["document"] if isinstance(src["document"], dict) else json.loads(src["document"])
             )
@@ -1690,8 +1829,9 @@ def build_calculator_library_router(db: Database) -> APIRouter:
             except sm.ScenarioProblems as exc:
                 raise HTTPException(422, {"message": str(exc), "problems": exc.problems}) from exc
             model = sm.load(doc)
-            # M5: Require at least 1 golden test case for group, division, or global promotions.
-            require_tests = target_scope in ("group", "division", "global") and request_kind != "enable_discovery"
+            require_tests = (
+                target_scope in ("group", "division", "global") and request_kind != "enable_discovery"
+            )
             norm_tests, test_results = lib.validate_and_run_test_cases(
                 model, list(src.get("test_cases") or []), require_non_empty=require_tests
             )
@@ -1704,7 +1844,6 @@ def build_calculator_library_router(db: Database) -> APIRouter:
                     },
                 )
 
-            # M5: On update promotions, also evaluate the target's existing published golden tests against the new document!
             if existing_target is not None and request_kind == "update":
                 live_ver = conn.execute(
                     "select test_cases from calculator_def_version where calc_id = %s and version = %s",
@@ -1735,25 +1874,41 @@ def build_calculator_library_router(db: Database) -> APIRouter:
             when_to_use = lib.clean_single_line(
                 body.when_to_use if body.when_to_use is not None else src.get("when_to_use") or "", 400
             )
-            category = lib.clean_single_line(
-                body.category if body.category is not None else src.get("category") or "Custom", 60
-            ) or "Custom"
+            category = (
+                lib.clean_single_line(
+                    body.category if body.category is not None else src.get("category") or "Custom", 60
+                )
+                or "Custom"
+            )
             tags = lib.clean_tags(body.tags if body.tags is not None else list(src.get("tags") or []))
             rationale = lib.clean_single_line(body.rationale, 1000)
             if body.desired_required_for is not None:
                 required_for = house.clean_figures(body.desired_required_for)
                 if required_for and not desired_disc:
-                    raise HTTPException(422, "agents must be able to find a calculator that is required; turn on agent discovery as well")
+                    raise HTTPException(
+                        422,
+                        "agents must be able to find a calculator that is required; turn on agent discovery as well",
+                    )
             else:
                 required_for = list((existing_target or {}).get("required_for") or []) if desired_disc else []
             if required_for and all(o["format"] in ("yes_no", "date") for o in doc["outputs"]):
-                raise HTTPException(422, "a calculator can only be required for a figure when one of its results is a number")
+                raise HTTPException(
+                    422, "a calculator can only be required for a figure when one of its results is a number"
+                )
             if conflict := lib.required_conflict(
-                conn, scope=target_scope, space_id=target_space_id, group_id=target_group_id, division_id=target_division_id,
-                slug=target_slug, figures=required_for, calc_id=target_calc_id,
-            ):  # fmt: skip
+                conn,
+                scope=target_scope,
+                space_id=target_space_id,
+                group_id=target_group_id,
+                division_id=target_division_id,
+                slug=target_slug,
+                figures=required_for,
+                calc_id=target_calc_id,
+            ):
                 raise HTTPException(409, conflict)
-            _scan_doc_dlp(conn, doc, src["title"], src.get("description") or "", when_to_use, rationale, *required_for)
+            _scan_doc_dlp(
+                conn, doc, src["title"], src.get("description") or "", when_to_use, rationale, *required_for
+            )
             from .content_guard import (
                 check_text_dlp_global,
                 classify_and_check_room_content,
@@ -1791,14 +1946,15 @@ def build_calculator_library_router(db: Database) -> APIRouter:
                         raise HTTPException(403, "This content is restricted and cannot be promoted here.")
                     matched = match_group_dlp_patterns(conn, promo_texts)
                     if not (matched <= {target_group_id}):
-                        raise HTTPException(403, "This content is restricted and cannot be promoted to this group.")
+                        raise HTTPException(
+                            403, "This content is restricted and cannot be promoted to this group."
+                        )
             else:
                 check_text_dlp_global(conn, texts=promo_texts, actor=body.actor)
 
             _raw, sha = lib.document_digest(doc)
             policy = lib.resolve_approval_policy(conn, target_scope, target_division_id)
             raw_stages = list(policy.get("stages") or [])
-            # M12: Private rooms default to `room_peer` approval rather than firm-wide admins outside the room.
             if (
                 target_scope == "space"
                 and target_space_row is not None
@@ -1822,7 +1978,6 @@ def build_calculator_library_router(db: Database) -> APIRouter:
                 for i, st in enumerate(raw_stages)
             ]
 
-            # M6: Snapshot allow_self_approve on the request; never let a policy editor benefit on their own submission.
             policy_allow_self = bool(policy.get("allow_self_approve", False))
             if policy.get("updated_by") == body.actor:
                 policy_allow_self = False
@@ -1835,7 +1990,11 @@ def build_calculator_library_router(db: Database) -> APIRouter:
                     conn,
                     body.actor,
                     snapped_stages[0],
-                    {"target_scope": target_scope, "target_space_id": target_space_id, "target_division_id": target_division_id},
+                    {
+                        "target_scope": target_scope,
+                        "target_space_id": target_space_id,
+                        "target_division_id": target_division_id,
+                    },
                 )
             ):
                 auto_apply = True
@@ -1923,7 +2082,6 @@ def build_calculator_library_router(db: Database) -> APIRouter:
             require_active_human(conn, viewer)
             if not is_feature_enabled(conn, "calculators", viewer):
                 return {"count": 0}
-            # M10: Load only lightweight metadata columns (no document_snapshot).
             rows = conn.execute(
                 """
                 select request_id, target_scope, target_space_id, target_group_id, target_division_id,
@@ -1951,7 +2109,6 @@ def build_calculator_library_router(db: Database) -> APIRouter:
             if status and status != "all":
                 where = "where r.status = %s"
                 params.append(status)
-            # M10: Select metadata columns only (never load full snapshots on list).
             rows = conn.execute(
                 f"""
                 select {_PROMO_META_COLUMNS}, p.display_name as requested_by_name
@@ -1998,9 +2155,7 @@ def build_calculator_library_router(db: Database) -> APIRouter:
             return _enrich_promotion(conn, rd, viewer=viewer, include_preview=can_snap)
 
     @router.post("/v1/calculator-promotions/{request_id}/decide")
-    def decide_promotion(
-        request_id: str, body: PromotionDecisionIn, _=EdgeOrCoreCaller
-    ) -> dict[str, Any]:
+    def decide_promotion(request_id: str, body: PromotionDecisionIn, _=EdgeOrCoreCaller) -> dict[str, Any]:
         with db.tx() as conn:
             require_active_human(conn, body.principal_id)
             lib.require_calculators_enabled(conn, body.principal_id)
@@ -2010,7 +2165,7 @@ def build_calculator_library_router(db: Database) -> APIRouter:
             expired = bool(late) and window_over(late, late["ttl_hours"])
             if expired:
                 _expire(conn, late)
-        if expired:  # outside the transaction, so that it stays expired
+        if expired:
             raise HTTPException(409, WINDOW_OVER)
         with db.tx() as conn:
             row = conn.execute(
@@ -2023,8 +2178,11 @@ def build_calculator_library_router(db: Database) -> APIRouter:
             if not ok:
                 raise HTTPException(403, why or "not authorized to decide this stage")
 
-            # H5: Verify reviewed_sha256 matches the immutable snapshot when provided on approval.
-            if body.allow and body.reviewed_sha256 is not None and body.reviewed_sha256.strip() != row["document_sha256"]:
+            if (
+                body.allow
+                and body.reviewed_sha256 is not None
+                and body.reviewed_sha256.strip() != row["document_sha256"]
+            ):
                 raise HTTPException(
                     409,
                     "reviewed_sha256 does not match the promotion snapshot; reload and review the current snapshot before approving.",
@@ -2063,7 +2221,6 @@ def build_calculator_library_router(db: Database) -> APIRouter:
             decider = principal_name(conn, body.principal_id)
 
             if outcome == "declined":
-                # H2: Redact personal calculator snapshot on decline while keeping SHA & audit metadata.
                 updated = conn.execute(
                     """
                     update calculator_promotion_request
@@ -2095,7 +2252,9 @@ def build_calculator_library_router(db: Database) -> APIRouter:
                     )
                 return {
                     "applied": False,
-                    "request": _enrich_promotion(conn, dict(updated), viewer=body.principal_id, include_preview=False),
+                    "request": _enrich_promotion(
+                        conn, dict(updated), viewer=body.principal_id, include_preview=False
+                    ),
                 }
 
             if outcome == "next_stage":
@@ -2119,10 +2278,11 @@ def build_calculator_library_router(db: Database) -> APIRouter:
                 lib.notify_promotion_stage_in_tx(conn, dict(updated), reminder=False)
                 return {
                     "applied": False,
-                    "request": _enrich_promotion(conn, dict(updated), viewer=body.principal_id, include_preview=False),
+                    "request": _enrich_promotion(
+                        conn, dict(updated), viewer=body.principal_id, include_preview=False
+                    ),
                 }
 
-            # Final stage approved: mark approved and apply immediately in-tx (Temporal apply activity is idempotent).
             updated = conn.execute(
                 """
                 update calculator_promotion_request
@@ -2161,9 +2321,7 @@ def build_calculator_library_router(db: Database) -> APIRouter:
             }
 
     @router.post("/v1/calculator-promotions/{request_id}/cancel")
-    def cancel_promotion(
-        request_id: str, body: PromotionCancelIn, _=EdgeOrCoreCaller
-    ) -> dict[str, Any]:
+    def cancel_promotion(request_id: str, body: PromotionCancelIn, _=EdgeOrCoreCaller) -> dict[str, Any]:
         with db.tx() as conn:
             require_active_human(conn, body.actor)
             lib.require_calculators_enabled(conn, body.actor)
@@ -2178,7 +2336,6 @@ def build_calculator_library_router(db: Database) -> APIRouter:
             if row["status"] != "pending":
                 raise HTTPException(409, f"cannot cancel promotion in status {row['status']!r}")
             conn.execute("select set_config('conclave.actor', %s, true)", (body.actor,))
-            # H2: Redact personal calculator snapshot on withdrawal while keeping SHA & audit metadata.
             updated = conn.execute(
                 """
                 update calculator_promotion_request
@@ -2193,9 +2350,9 @@ def build_calculator_library_router(db: Database) -> APIRouter:
                 (lib.clean_single_line(body.reason, 500) or "Withdrawn by requester", request_id),
             ).fetchone()
             settle_calculator_promotion(conn, request_id, "No longer needed", notify_users=(body.actor,))
-            return {"request": _enrich_promotion(conn, dict(updated), viewer=body.actor, include_preview=False)}
-
-    # -------------------------------------------------------------- internal Temporal callbacks (C1: AgentsOrCoreCaller only!)
+            return {
+                "request": _enrich_promotion(conn, dict(updated), viewer=body.actor, include_preview=False)
+            }
 
     @router.get("/v1/internal/calculator-promotions/{request_id}")
     def internal_get_promotion(request_id: str, _=AgentsOrCoreCaller) -> dict[str, Any]:
@@ -2239,7 +2396,6 @@ def build_calculator_library_router(db: Database) -> APIRouter:
             except ValueError as exc:
                 if row["status"] != "approved":
                     raise HTTPException(409, str(exc)) from exc
-                # It can never be published any more, so it ends here and the person who asked hears why.
                 applied = conn.execute(
                     """update calculator_promotion_request
                        set status = 'cancelled', document_snapshot = null, test_cases_snapshot = null,
@@ -2282,15 +2438,15 @@ def build_calculator_library_router(db: Database) -> APIRouter:
             out.pop("test_cases_snapshot", None)
             return out
 
-    # -------------------------------------------------------------- agent discovery & execution
-
     @router.get("/v1/tasks/{task_id}/calculators")
     def list_task_calculators(task_id: str, _=AgentsOrCoreCaller) -> list[dict[str, Any]]:
         """Compact catalog of agent-discoverable calculators for prompt context (<available_calculators>)."""
         with db.tx() as conn:
             task, space, min_ep, permitted = active_task(conn, task_id)
-            # A run that may only run calculators still has to know which ones it must run.
-            if all(check_tool_policy_allowed(conn, task, space, f"scenarios.{x}") is not None for x in ("list", "run")):
+            if all(
+                check_tool_policy_allowed(conn, task, space, f"scenarios.{x}") is not None
+                for x in ("list", "run")
+            ):
                 return []
             if not is_feature_enabled(conn, "calculators", task["requested_by"], space_id=space["space_id"]):
                 return []
@@ -2300,10 +2456,8 @@ def build_calculator_library_router(db: Database) -> APIRouter:
             )
             room_rows = _visible_room_scenarios_for_task(conn, task, space, min_ep, permitted)
 
-            # M9: Reserve dedicated slots for room calculators so >20 library entries never crowd out room calculators.
             room_cap = min(len(room_rows), lib.MAX_ROOM_IN_CONTEXT)
             lib_cap = min(len(lib_rows), lib.MAX_CALCULATORS_IN_CONTEXT - room_cap)
-            # The required ones first: they are the ones that must not fall off the end.
             must: dict[str, list[str]] = {}
             for name, r in house.in_rank(lib_rows):
                 must.setdefault(r["calc_id"], []).append(name)
@@ -2360,19 +2514,20 @@ def build_calculator_library_router(db: Database) -> APIRouter:
             rules = house.rules_for_task(conn, task, space, min_ep=min_ep, permitted=permitted)
             if not rules:
                 return {"missing": []}
-            found = house.check_answer(conn, task, space, body.text, rules, min_ep=min_ep, permitted=permitted)
+            found = house.check_answer(
+                conn, task, space, body.text, rules, min_ep=min_ep, permitted=permitted
+            )
             return {"missing": found.missing}
 
     @router.post("/v1/tasks/{task_id}/scenarios/list")
-    def agent_list_scenarios(
-        task_id: str, body: AgentScenarioListIn, _=AgentsOrCoreCaller
-    ) -> dict[str, Any]:
+    def agent_list_scenarios(task_id: str, body: AgentScenarioListIn, _=AgentsOrCoreCaller) -> dict[str, Any]:
         """Agent tool `scenarios.list`: list opt-in library calculators and room calculators with input/output schemas."""
         with db.tx() as conn:
             task, space, min_ep, permitted = _require_active_task(conn, task_id, "scenarios.list")
             wanted = _query_words(body.query)
-            # (how well it fits, what the agent gets, its labels, the read to log)
-            found: list[tuple[float, dict[str, Any], list[int], tuple[str, list[int], dict[str, Any]] | None]] = []
+            found: list[
+                tuple[float, dict[str, Any], list[int], tuple[str, list[int], dict[str, Any]] | None]
+            ] = []
             looked_at = 0
 
             if body.scope != "room":
@@ -2391,7 +2546,13 @@ def build_calculator_library_router(db: Database) -> APIRouter:
                     fit = _fit(
                         wanted,
                         [r["title"], r["slug"], *must.get(r["calc_id"], [])],
-                        [r["description"], r["when_to_use"], r["category"], *(r["tags"] or []), *_field_words(doc)],
+                        [
+                            r["description"],
+                            r["when_to_use"],
+                            r["category"],
+                            *(r["tags"] or []),
+                            *_field_words(doc),
+                        ],
                     )
                     if fit is None:
                         continue
@@ -2401,28 +2562,30 @@ def build_calculator_library_router(db: Database) -> APIRouter:
                         r_labels,
                         {"kind": "library_list", "slug": r["slug"], "title": r["title"]},
                     )
-                    found.append((
-                        fit,
-                        {
-                            "source": "library",
-                            "calc_id": r["calc_id"],
-                            "slug": r["slug"],
-                            "scope": r["scope"],
-                            "scope_label": _scope_label(conn, r, label_maps),
-                            "version": int(r["active_version"]),
-                            "title": r["title"],
-                            "description": r.get("description") or "",
-                            "when_to_use": r.get("when_to_use") or "",
-                            "category": r.get("category") or "Custom",
-                            "tags": list(r.get("tags") or []),
-                            **({"required_for": must[r["calc_id"]]} if r["calc_id"] in must else {}),
-                            "has_periods": bool(doc.get("periods")),
-                            "inputs": _compact_input_schema(doc),
-                            "outputs": _compact_output_schema(doc),
-                        },
-                        r_labels,
-                        read if r_labels else None,
-                    ))
+                    found.append(
+                        (
+                            fit,
+                            {
+                                "source": "library",
+                                "calc_id": r["calc_id"],
+                                "slug": r["slug"],
+                                "scope": r["scope"],
+                                "scope_label": _scope_label(conn, r, label_maps),
+                                "version": int(r["active_version"]),
+                                "title": r["title"],
+                                "description": r.get("description") or "",
+                                "when_to_use": r.get("when_to_use") or "",
+                                "category": r.get("category") or "Custom",
+                                "tags": list(r.get("tags") or []),
+                                **({"required_for": must[r["calc_id"]]} if r["calc_id"] in must else {}),
+                                "has_periods": bool(doc.get("periods")),
+                                "inputs": _compact_input_schema(doc),
+                                "outputs": _compact_output_schema(doc),
+                            },
+                            r_labels,
+                            read if r_labels else None,
+                        )
+                    )
 
             if body.include_room and body.scope in ("all", "room"):
                 for art in _visible_room_scenarios_for_task(conn, task, space, min_ep, permitted):
@@ -2432,29 +2595,34 @@ def build_calculator_library_router(db: Database) -> APIRouter:
                     if fit is None:
                         continue
                     art_labels = list(art.get("label_ids") or [])
-                    found.append((
-                        fit,
-                        {
-                            "source": "room",
-                            "scenario_id": art["artifact_id"],
-                            "series_id": art["series_id"],
-                            "scope": "room",
-                            "scope_label": f"Room: {space['name']}",
-                            "version": int(art["version"]),
-                            "title": doc["title"],
-                            "description": doc.get("description", ""),
-                            "has_periods": bool(doc.get("periods")),
-                            "inputs": _compact_input_schema(doc),
-                            "outputs": _compact_output_schema(doc),
-                        },
-                        art_labels,
-                        # H3: Record authoritative read_log entry for EVERY room calculator whose figures are returned!
+                    found.append(
                         (
-                            art["artifact_id"],
+                            fit,
+                            {
+                                "source": "room",
+                                "scenario_id": art["artifact_id"],
+                                "series_id": art["series_id"],
+                                "scope": "room",
+                                "scope_label": f"Room: {space['name']}",
+                                "version": int(art["version"]),
+                                "title": doc["title"],
+                                "description": doc.get("description", ""),
+                                "has_periods": bool(doc.get("periods")),
+                                "inputs": _compact_input_schema(doc),
+                                "outputs": _compact_output_schema(doc),
+                            },
                             art_labels,
-                            {"kind": "scenario_list", "artifact_id": art["artifact_id"], "title": doc["title"]},
-                        ),
-                    ))
+                            (
+                                art["artifact_id"],
+                                art_labels,
+                                {
+                                    "kind": "scenario_list",
+                                    "artifact_id": art["artifact_id"],
+                                    "title": doc["title"],
+                                },
+                            ),
+                        )
+                    )
 
             found.sort(key=lambda f: -f[0])
             top = found[:MAX_LISTED]
@@ -2477,9 +2645,7 @@ def build_calculator_library_router(db: Database) -> APIRouter:
             }
 
     @router.post("/v1/tasks/{task_id}/scenarios/run")
-    def agent_run_scenario(
-        task_id: str, body: AgentScenarioRunIn, _=AgentsOrCoreCaller
-    ) -> dict[str, Any]:
+    def agent_run_scenario(task_id: str, body: AgentScenarioRunIn, _=AgentsOrCoreCaller) -> dict[str, Any]:
         """Agent tool `scenarios.run`: pure, deterministic single or batch evaluation of a discoverable calculator."""
         if not any((body.slug, body.calc_id, body.scenario_id)):
             raise HTTPException(400, "provide one of slug, calc_id, or scenario_id")
@@ -2504,10 +2670,13 @@ def build_calculator_library_router(db: Database) -> APIRouter:
                     (body.scenario_id, space["space_id"], SCENARIO_KIND),
                 ).fetchone()
                 if art:
-                    if art["epoch"] < min_ep or art["epoch"] > int(task["epoch"]) or not label_set_readable(art["label_ids"], permitted):
+                    if (
+                        art["epoch"] < min_ep
+                        or art["epoch"] > int(task["epoch"])
+                        or not label_set_readable(art["label_ids"], permitted)
+                    ):
                         art = None
                 else:
-                    # Low: Series fallback picks latest READABLE version (matching epoch + permitted labels).
                     candidates = conn.execute(
                         """
                         select * from artifact
@@ -2547,13 +2716,16 @@ def build_calculator_library_router(db: Database) -> APIRouter:
                 version = int(match["active_version"])
                 slug = match["slug"]
                 scope_str = match["scope"]
-                doc = match["document"] if isinstance(match["document"], dict) else json.loads(match["document"])
+                doc = (
+                    match["document"]
+                    if isinstance(match["document"], dict)
+                    else json.loads(match["document"])
+                )
                 sha = match["document_sha256"]
                 inherited_labels = list(match.get("label_ids") or [])
 
             model = sm.load(doc)
 
-            # Verify any cited input sources against read_log / room files (for base inputs AND any batch overrides!).
             extra_labels: set[int] = set(inherited_labels)
             if body.sources:
                 input_sets_to_verify: list[dict[str, Any]] = [body.inputs]
@@ -2565,15 +2737,24 @@ def build_calculator_library_router(db: Database) -> APIRouter:
                         if inp_name not in model.inputs:
                             raise HTTPException(
                                 422,
-                                {"message": f"unknown input `{inp_name}` in sources", "problems": [f"sources.{inp_name}: unknown input"]},
+                                {
+                                    "message": f"unknown input `{inp_name}` in sources",
+                                    "problems": [f"sources.{inp_name}: unknown input"],
+                                },
                             )
                         inp_copy = deepcopy(model.inputs[inp_name])
                         if inp_name in inp_set:
                             try:
-                                inp_copy["default"] = model.read_values_freely({inp_name: inp_set[inp_name]})[0][inp_name]
+                                inp_copy["default"] = model.read_values_freely({inp_name: inp_set[inp_name]})[
+                                    0
+                                ][inp_name]
                             except sm.ScenarioProblems as exc:
                                 raise HTTPException(
-                                    422, {"message": str(exc), "problems": [f"inputs.{inp_name}: {p}" for p in exc.problems]}
+                                    422,
+                                    {
+                                        "message": str(exc),
+                                        "problems": [f"inputs.{inp_name}: {p}" for p in exc.problems],
+                                    },
                                 ) from exc
                         inp_copy["source"] = deepcopy(raw_src)
                         check_inputs.append(inp_copy)
@@ -2581,26 +2762,51 @@ def build_calculator_library_router(db: Database) -> APIRouter:
                         conn, task, space, permitted, {"inputs": check_inputs, "tables": []}
                     )
                     if src_problems:
-                        raise HTTPException(422, {"message": "; ".join(src_problems), "problems": src_problems})
+                        raise HTTPException(
+                            422, {"message": "; ".join(src_problems), "problems": src_problems}
+                        )
                     extra_labels |= src_labels
 
-            def keep(checked: dict[str, Any], run: Any, warnings: list[str], case: str = "") -> dict[str, Any]:
+            def keep(
+                checked: dict[str, Any], run: Any, warnings: list[str], case: str = ""
+            ) -> dict[str, Any]:
                 """Records the run, and returns what the agent has to know about it besides the results."""
                 run_id = house.record_run(
-                    conn, task, model, run, given=checked, source=source_kind, ref_id=ref_id,
-                    calc_id=match["calc_id"] if match else None, slug=slug, version=version, title=title, sha=sha,
-                    label_ids=extra_labels, case_label=case, warnings=warnings,
-                )  # fmt: skip
+                    conn,
+                    task,
+                    model,
+                    run,
+                    given=checked,
+                    source=source_kind,
+                    ref_id=ref_id,
+                    calc_id=match["calc_id"] if match else None,
+                    slug=slug,
+                    version=version,
+                    title=title,
+                    sha=sha,
+                    label_ids=extra_labels,
+                    case_label=case,
+                    warnings=warnings,
+                )
                 notice = house.example_notice(model, checked)
                 return {
                     "run_id": run_id,
-                    **({"example_inputs": [n for n in model.inputs if n not in checked], "example_inputs_notice": notice} if notice else {}),
+                    **(
+                        {
+                            "example_inputs": [n for n in model.inputs if n not in checked],
+                            "example_inputs_notice": notice,
+                        }
+                        if notice
+                        else {}
+                    ),
                     **({"warnings": warnings} if warnings else {}),
                 }
 
             if body.batch:
                 if len(body.batch) > lib.MAX_BATCH_RUNS:
-                    raise HTTPException(400, f"batch supports at most {lib.MAX_BATCH_RUNS} evaluations per call")
+                    raise HTTPException(
+                        400, f"batch supports at most {lib.MAX_BATCH_RUNS} evaluations per call"
+                    )
                 batch_results: list[dict[str, Any]] = []
                 for item in body.batch:
                     merged_in = {**body.inputs, **item.inputs}
@@ -2609,7 +2815,10 @@ def build_calculator_library_router(db: Database) -> APIRouter:
                     except sm.ScenarioProblems as exc:
                         raise HTTPException(
                             422,
-                            {"message": f"{item.label}: {exc}", "problems": [f"{item.label}: {p}" for p in exc.problems]},
+                            {
+                                "message": f"{item.label}: {exc}",
+                                "problems": [f"{item.label}: {p}" for p in exc.problems],
+                            },
                         ) from exc
                     run = model.run(checked)
                     entry: dict[str, Any] = {
@@ -2624,7 +2833,9 @@ def build_calculator_library_router(db: Database) -> APIRouter:
                                 "name": f["name"],
                                 "label": f["label"],
                                 "plain": words.plain(words.in_words(model.trees[f["name"]]), model),
-                                "value": run.values[f["name"]] if not isinstance(run.values[f["name"]], sm.Failure) else None,
+                                "value": run.values[f["name"]]
+                                if not isinstance(run.values[f["name"]], sm.Failure)
+                                else None,
                             }
                             for f in doc["formulas"]
                         ]
@@ -2664,7 +2875,6 @@ def build_calculator_library_router(db: Database) -> APIRouter:
                     "label_ids": sorted(extra_labels),
                 }
 
-            # Single evaluation
             try:
                 checked, warnings = model.read_values_freely(body.inputs)
             except sm.ScenarioProblems as exc:
@@ -2731,7 +2941,9 @@ def build_calculator_library_router(db: Database) -> APIRouter:
                         "formula": f["formula"],
                         "plain": words.plain(words.in_words(model.trees[f["name"]]), model),
                         "text": (
-                            sm.format_value(run.values[f["name"]], f["format"], f.get("unit", ""), f.get("decimals"))
+                            sm.format_value(
+                                run.values[f["name"]], f["format"], f.get("unit", ""), f.get("decimals")
+                            )
                             if not f.get("per_period")
                             else ""
                         ),

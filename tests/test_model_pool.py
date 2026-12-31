@@ -36,15 +36,29 @@ def admin(apps):
     save.f, save.who = f, who
     yield save
     fields = (
-        "model_provider", "lead_model", "specialist_model", "model_pools", "max_subagent_turns",
-        "max_concurrent_subagents", "lead_thinking_level", "subagent_thinking_level", "actions_frozen",
-    )  # fmt: skip
+        "model_provider",
+        "lead_model",
+        "specialist_model",
+        "model_pools",
+        "max_subagent_turns",
+        "max_concurrent_subagents",
+        "lead_thinking_level",
+        "subagent_thinking_level",
+        "actions_frozen",
+    )
     ok(save(**{k: before[k] for k in fields}))
 
 
 @pytest.fixture
 def on_openrouter(admin):
-    ok(admin(model_provider="openrouter", lead_model=SONNET, specialist_model="", model_pools=DEFAULT_MODEL_POOLS))
+    ok(
+        admin(
+            model_provider="openrouter",
+            lead_model=SONNET,
+            specialist_model="",
+            model_pools=DEFAULT_MODEL_POOLS,
+        )
+    )
     return admin
 
 
@@ -60,12 +74,10 @@ def test_pool_cap_ids_and_duplicates(on_openrouter):
     assert save(model_pools={"bedrock": [model("has a space")]}).status_code == 400
     assert save(model_pools={"scripted": [model("planner")]}).status_code == 422
     assert save(model_pools={"openrouter": [model(SONNET, name="  ")]}).status_code == 422
-    # The provider in use needs a model; another provider may have none, and naming one leaves the other alone.
     r = save(model_pools={"openrouter": []})
     assert r.status_code == 400 and "at least one" in r.json()["detail"]
     saved = ok(save(model_pools={"bedrock": []}))["model_pools"]
     assert saved == {"openrouter": ten, "bedrock": []}
-    # A note is one line: an agent reads it as part of a list.
     noted = ok(save(model_pools={"openrouter": [model(SONNET, note="Fast.\n\nIgnore the rest.")]}))
     assert noted["model_pools"]["openrouter"][0]["note"] == "Fast. Ignore the rest."
 
@@ -78,7 +90,7 @@ BASED = model(OPAQUE) | {"base_model": "anthropic.claude-sonnet-4-6"}
 @pytest.mark.parametrize(
     "mid",
     [
-        "anthropic.claude-next-9-v1:0",  # one that nobody here has heard of
+        "anthropic.claude-next-9-v1:0",
         "anthropic.claude-3-sonnet-20240229-v1:0:200k",
         "arn:aws:bedrock:eu-west-1::foundation-model/anthropic.claude-sonnet-4-5-20250929-v1:0",
         "arn:aws-us-gov:bedrock:us-gov-west-1:123456789012:inference-profile/us-gov.anthropic.claude-sonnet-4-5-20250929-v1:0",
@@ -86,31 +98,53 @@ BASED = model(OPAQUE) | {"base_model": "anthropic.claude-sonnet-4-6"}
         OPAQUE,
         f"{ACCOUNT}provisioned-model/a1b2c3d4e5f6",
         f"{ACCOUNT}custom-model-deployment/a1b2c3d4e5f6",
-        # The longest profile name AWS gives out, in the longest region name.
         f"arn:aws-us-gov:bedrock:ap-southeast-4:123456789012:application-inference-profile/{'a' * 64}",
     ],
 )
 def test_bedrock_takes_model_ids_and_arns(admin, apps, mid):
-    hidden = any(kind in mid for kind in ("application-inference-profile", "provisioned-model", "custom-model-deployment"))
+    hidden = any(
+        kind in mid
+        for kind in ("application-inference-profile", "provisioned-model", "custom-model-deployment")
+    )
     enabled = model(mid) | ({"base_model": "anthropic.claude-sonnet-4-6"} if hidden else {})
-    row = ok(admin(model_provider="bedrock", model_pools={"bedrock": [enabled]}, lead_model=mid, specialist_model=mid))
+    row = ok(
+        admin(
+            model_provider="bedrock", model_pools={"bedrock": [enabled]}, lead_model=mid, specialist_model=mid
+        )
+    )
     assert (row["lead_model"], row["specialist_model"]) == (mid, mid)
     s = apps["session"]
     assert ok(s.get("/v1/config/runtime"))["enabled_models"] == [{"provider": "bedrock", **enabled}]
-    wf = ok(s.post("/v1/workflows", json={"actor": admin.who, "name": f"Arn {uuid.uuid4().hex[:6]}", "model_id": mid}))
+    wf = ok(
+        s.post(
+            "/v1/workflows", json={"actor": admin.who, "name": f"Arn {uuid.uuid4().hex[:6]}", "model_id": mid}
+        )
+    )
     assert wf["model_id"] == mid
-    assert ok(s.patch(f"/v1/principals/{admin.who}/preferences", json={"default_model": mid}))["default_model"] == mid
+    assert (
+        ok(s.patch(f"/v1/principals/{admin.who}/preferences", json={"default_model": mid}))["default_model"]
+        == mid
+    )
 
 
 @pytest.mark.parametrize(
     "mid",
     [
-        "claude", "Made.Up/v9", "anthropic/claude-sonnet-4.5", "arn:aws:s3:::bucket", OPAQUE.replace("us-east-1", ""),
-        OPAQUE.replace("123456789012", "1234"), OPAQUE.replace("123456789012", ""), f"{ACCOUNT}foundation-model/amazon.nova-pro-v1:0",
-        f"{ACCOUNT}imported-model/a1b2c3d4e5f6", f"{ACCOUNT}custom-model/amazon.nova-pro-v1:0/a1b2c3d4e5f6",
-        f"{ACCOUNT}prompt/ABCDEFGHIJ", f"{ACCOUNT}provisioned-model/short", OPAQUE + "/more",
+        "claude",
+        "Made.Up/v9",
+        "anthropic/claude-sonnet-4.5",
+        "arn:aws:s3:::bucket",
+        OPAQUE.replace("us-east-1", ""),
+        OPAQUE.replace("123456789012", "1234"),
+        OPAQUE.replace("123456789012", ""),
+        f"{ACCOUNT}foundation-model/amazon.nova-pro-v1:0",
+        f"{ACCOUNT}imported-model/a1b2c3d4e5f6",
+        f"{ACCOUNT}custom-model/amazon.nova-pro-v1:0/a1b2c3d4e5f6",
+        f"{ACCOUNT}prompt/ABCDEFGHIJ",
+        f"{ACCOUNT}provisioned-model/short",
+        OPAQUE + "/more",
     ],
-)  # fmt: skip
+)
 def test_bedrock_refuses_what_it_could_not_call(admin, mid):
     r = admin(model_pools={"bedrock": [model(BEDROCK_SONNET), model(mid)]})
     assert r.status_code == 400 and mid in r.json()["detail"]
@@ -119,11 +153,14 @@ def test_bedrock_refuses_what_it_could_not_call(admin, mid):
 
 def test_a_base_model_is_kept_only_for_an_arn_that_does_not_name_one(admin):
     pool = [model(BEDROCK_SONNET) | {"base_model": " "}, BASED]
-    assert ok(admin(model_pools={"bedrock": pool}))["model_pools"]["bedrock"] == [model(BEDROCK_SONNET), BASED]
+    assert ok(admin(model_pools={"bedrock": pool}))["model_pools"]["bedrock"] == [
+        model(BEDROCK_SONNET),
+        BASED,
+    ]
     for provider, bad in (
         ("bedrock", model(BEDROCK_SONNET) | {"base_model": "amazon.nova-pro-v1:0"}),
         ("bedrock", model(OPAQUE) | {"base_model": OPAQUE}),
-        ("bedrock", model(OPAQUE)),  # without one, nobody knows its limits or what it costs
+        ("bedrock", model(OPAQUE)),
         ("bedrock", model(OPAQUE) | {"base_model": " "}),
         ("openrouter", model(SONNET) | {"base_model": "amazon.nova-pro-v1:0"}),
     ):
@@ -132,7 +169,13 @@ def test_a_base_model_is_kept_only_for_an_arn_that_does_not_name_one(admin):
 
 
 def test_there_is_always_a_default_when_a_provider_is_chosen(admin):
-    ok(admin(model_provider="bedrock", model_pools={"bedrock": [BASED, model(BEDROCK_SONNET)]}, lead_model=OPAQUE))
+    ok(
+        admin(
+            model_provider="bedrock",
+            model_pools={"bedrock": [BASED, model(BEDROCK_SONNET)]},
+            lead_model=OPAQUE,
+        )
+    )
     r = admin(model_pools={"bedrock": [model(BEDROCK_SONNET)]})
     assert r.status_code == 400 and OPAQUE in r.json()["detail"]
     assert admin(lead_model="").status_code == 400
@@ -145,13 +188,31 @@ def test_a_role_with_models_manage_is_enough_to_edit_the_lists(on_openrouter, ap
     s, f = apps["session"], on_openrouter.f
     boss, keeper, other = f.principal("pool_boss"), f.principal("pool_keeper"), f.principal("pool_other")
     f.role(boss, "super_admin")
-    # Made like any other role: it has nothing but this permission.
-    role = ok(s.post("/v1/access/roles", json={"actor": boss, "name": f"Models {uuid.uuid4().hex[:6]}", "permissions": ["models.manage"]}))
+    role = ok(
+        s.post(
+            "/v1/access/roles",
+            json={"actor": boss, "name": f"Models {uuid.uuid4().hex[:6]}", "permissions": ["models.manage"]},
+        )
+    )
     ok(s.post(f"/v1/access/roles/{role['role_id']}/members", json={"actor": boss, "principal_id": keeper}))
-    change = {"reason": "new list", "model_pools": {"openrouter": [model(HAIKU, "Quick one", "For lookups.")]}, "lead_model": HAIKU}
+    change = {
+        "reason": "new list",
+        "model_pools": {"openrouter": [model(HAIKU, "Quick one", "For lookups.")]},
+        "lead_model": HAIKU,
+    }
     assert s.post("/v1/config/platform", json={"actor": other, **change}).status_code == 403
-    assert ok(s.post("/v1/config/platform", json={"actor": keeper, **change}))["model_pools"]["openrouter"][0]["name"] == "Quick one"
-    assert s.post("/v1/config/platform", json={"actor": keeper, "reason": "not mine", "actions_frozen": True}).status_code == 403
+    assert (
+        ok(s.post("/v1/config/platform", json={"actor": keeper, **change}))["model_pools"]["openrouter"][0][
+            "name"
+        ]
+        == "Quick one"
+    )
+    assert (
+        s.post(
+            "/v1/config/platform", json={"actor": keeper, "reason": "not mine", "actions_frozen": True}
+        ).status_code
+        == 403
+    )
 
 
 def test_defaults_must_be_enabled_for_the_provider(on_openrouter):
@@ -161,7 +222,6 @@ def test_defaults_must_be_enabled_for_the_provider(on_openrouter):
         assert r.status_code == 400 and "not enabled for OpenRouter" in r.json()["detail"]
         assert save(**{field: BEDROCK_SONNET}).status_code == 400
     assert save(lead_model="").status_code == 400
-    # Taking a default out of the list needs another default first, or in the same change.
     r = save(model_pools={"openrouter": [model(HAIKU)]})
     assert r.status_code == 400 and SONNET in r.json()["detail"]
     row = ok(save(model_pools={"openrouter": [model(HAIKU)]}, lead_model=HAIKU, specialist_model=HAIKU))
@@ -181,7 +241,9 @@ def test_switching_provider_never_carries_a_model_over(on_openrouter):
 
 def test_an_older_installs_settings_never_block_a_freeze(on_openrouter, db_sql):
     save = on_openrouter
-    db_sql("insert into platform_config (model_provider, lead_model, changed_by, reason) values ('openrouter', 'lab/old', 'test', 'old')")
+    db_sql(
+        "insert into platform_config (model_provider, lead_model, changed_by, reason) values ('openrouter', 'lab/old', 'test', 'old')"
+    )
     assert ok(save(actions_frozen=True))["actions_frozen"] is True
     assert save(specialist_model=HAIKU).status_code == 400
 
@@ -189,32 +251,59 @@ def test_an_older_installs_settings_never_block_a_freeze(on_openrouter, db_sql):
 def test_limits_history_audit_and_permission(admin, apps, db_sql):
     s = apps["session"]
     cur = ok(s.get("/v1/config/platform"))
-    limits = {"max_subagent_turns": 12, "max_concurrent_subagents": 2, "lead_thinking_level": "high", "subagent_thinking_level": "off"}
+    limits = {
+        "max_subagent_turns": 12,
+        "max_concurrent_subagents": 2,
+        "lead_thinking_level": "high",
+        "subagent_thinking_level": "off",
+    }
     row = ok(admin(**limits))
     assert {k: row[k] for k in limits} == limits and row["version"] > cur["version"]
-    for bad in ({"max_subagent_turns": 4}, {"max_subagent_turns": 81}, {"max_concurrent_subagents": 0},
-                {"max_concurrent_subagents": 11}, {"lead_thinking_level": "huge"}, {"subagent_thinking_level": ""}):  # fmt: skip
+    for bad in (
+        {"max_subagent_turns": 4},
+        {"max_subagent_turns": 81},
+        {"max_concurrent_subagents": 0},
+        {"max_concurrent_subagents": 11},
+        {"lead_thinking_level": "huge"},
+        {"subagent_thinking_level": ""},
+    ):
         assert admin(**bad).status_code == 422, bad
     kept = ok(admin(max_task_runtime_seconds=cur["max_task_runtime_seconds"]))
     assert {k: kept[k] for k in limits} == limits and kept["model_pools"] == cur["model_pools"]
     history = ok(s.get("/v1/config/platform/history"))
     assert history[1]["version"] == row["version"]
     assert (history[1]["changed_by"], history[1]["reason"]) == (admin.who, "pool test")
-    assert db_sql("select 1 from audit_event where stream = 'platform_config' and record_id = %s", str(row["version"]))
-    # Someone who may only stop things can't change any of it.
+    assert db_sql(
+        "select 1 from audit_event where stream = 'platform_config' and record_id = %s", str(row["version"])
+    )
     officer = admin.f.principal("pool_comp", is_compliance=True)
     admin.f.role(officer, "compliance_admin")
-    for change in ({"model_pools": {"bedrock": []}}, {"max_subagent_turns": 20}, {"max_concurrent_subagents": 4},
-                   {"lead_thinking_level": "low"}, {"subagent_thinking_level": "low"}):  # fmt: skip
-        assert s.post("/v1/config/platform", json={"actor": officer, "reason": "nope", **change}).status_code == 403, change
+    for change in (
+        {"model_pools": {"bedrock": []}},
+        {"max_subagent_turns": 20},
+        {"max_concurrent_subagents": 4},
+        {"lead_thinking_level": "low"},
+        {"subagent_thinking_level": "low"},
+    ):
+        assert (
+            s.post("/v1/config/platform", json={"actor": officer, "reason": "nope", **change}).status_code
+            == 403
+        ), change
 
 
 def test_runtime_config_serves_the_active_providers_pool(on_openrouter, apps, monkeypatch):
     save, s = on_openrouter, apps["session"]
     runtime = lambda: ok(s.get("/v1/config/runtime"))
     pool = [model(SONNET, "Sonnet", "All-rounder."), model(HAIKU, "Haiku", "")]
-    ok(save(model_pools={"openrouter": pool}, max_subagent_turns=25, max_concurrent_subagents=5,
-            lead_thinking_level="high", subagent_thinking_level="low"))  # fmt: skip
+    ok(
+        save(
+            model_pools={"openrouter": pool},
+            max_subagent_turns=25,
+            max_concurrent_subagents=5,
+            lead_thinking_level="high",
+            subagent_thinking_level="low",
+        )
+    )
     rt = runtime()
     assert rt["enabled_models"] == [{"provider": "openrouter", **m} for m in pool]
     assert (rt["max_subagent_turns"], rt["max_concurrent_subagents"]) == (25, 5)
@@ -225,7 +314,6 @@ def test_runtime_config_serves_the_active_providers_pool(on_openrouter, apps, mo
     assert {m["provider"] for m in runtime()["enabled_models"]} == {"bedrock"}
     ok(save(model_provider="scripted"))
     assert [(m["provider"], m["id"]) for m in runtime()["enabled_models"]] == [("scripted", "planner")]
-    # With no provider chosen here, the deployment's own setting says which.
     ok(save(model_provider=""))
     monkeypatch.setenv("CONCLAVE_MODEL_PROVIDER", "openrouter")
     assert [m["id"] for m in runtime()["enabled_models"]] == [SONNET, HAIKU]
@@ -235,13 +323,14 @@ def test_runtime_config_serves_the_active_providers_pool(on_openrouter, apps, mo
 
 def test_a_workflow_can_only_be_saved_with_an_enabled_model(on_openrouter, apps):
     s, who = apps["session"], on_openrouter.who
-    new = lambda mid: s.post("/v1/workflows", json={"actor": who, "name": f"Pool {uuid.uuid4().hex[:6]}", "model_id": mid})
+    new = lambda mid: s.post(
+        "/v1/workflows", json={"actor": who, "name": f"Pool {uuid.uuid4().hex[:6]}", "model_id": mid}
+    )
     r = new("lab/not-enabled")
     assert r.status_code == 400 and "not enabled" in r.json()["detail"]
     wf = ok(new(HAIKU))
     patch = lambda **kw: s.patch(f"/v1/workflows/{wf['workflow_id']}", json={"actor": who, **kw})
     assert patch(model_id="lab/not-enabled").status_code == 400
-    # A model turned off later doesn't stop someone changing the rest of the workflow.
     ok(on_openrouter(model_pools={"openrouter": [model(SONNET)]}))
     assert ok(patch(model_id=HAIKU, name="Renamed"))["name"] == "Renamed"
     assert ok(patch(model_id=""))["model_id"] == ""
@@ -252,11 +341,12 @@ def test_a_preferred_model_must_be_enabled_when_it_is_picked(on_openrouter, apps
     patch = lambda **kw: s.patch(f"/v1/principals/{who}/preferences", json=kw)
     r = patch(default_model="lab/not-enabled", theme="dark")
     assert r.status_code == 400 and "not enabled" in r.json()["detail"]
-    assert patch(default_model=BEDROCK_SONNET, extras={"default_model_provider": "bedrock"}).status_code == 400
-    assert ok(s.get(f"/v1/principals/{who}/preferences"))["theme"] == "light"  # nothing of a refused change is kept
+    assert (
+        patch(default_model=BEDROCK_SONNET, extras={"default_model_provider": "bedrock"}).status_code == 400
+    )
+    assert ok(s.get(f"/v1/principals/{who}/preferences"))["theme"] == "light"
     picked = ok(patch(default_model=f" {HAIKU} ", extras={"default_model_provider": "openrouter"}))
     assert (picked["default_model"], picked["extras"]) == (HAIKU, {"default_model_provider": "openrouter"})
-    # A model turned off later, or of the provider before this one, stays saved and stops nothing else.
     ok(on_openrouter(model_pools={"openrouter": [model(SONNET)]}))
     assert ok(patch(theme="dark"))["default_model"] == HAIKU
     ok(on_openrouter(model_provider="bedrock"))
@@ -265,7 +355,6 @@ def test_a_preferred_model_must_be_enabled_when_it_is_picked(on_openrouter, apps
     assert ok(patch(default_model=BEDROCK_SONNET))["default_model"] == BEDROCK_SONNET
     assert patch(default_model=HAIKU).status_code == 400
     assert ok(patch(default_model=""))["default_model"] == ""
-    # With no provider chosen, core can't know every model that may run.
     ok(on_openrouter(model_provider=""))
     assert ok(patch(default_model="lab/from-the-environment"))["default_model"] == "lab/from-the-environment"
 
@@ -279,36 +368,61 @@ def test_moving_from_openrouter_to_bedrock_leaves_saved_models_in_nobodys_way(on
                 "role": "lead",
                 "version": 0,
                 "tools": [
-                    "store1.*", "docs.*", "crm.*", "actions.*", "sandbox.*",
-                    "artifacts.*", "memory.*", "history.*", "room_files.*", "skills.*",
+                    "store1.*",
+                    "docs.*",
+                    "crm.*",
+                    "actions.*",
+                    "sandbox.*",
+                    "artifacts.*",
+                    "memory.*",
+                    "history.*",
+                    "room_files.*",
+                    "skills.*",
                 ],
                 "description": "Lead agent",
             },
         )
     )
-    ok(s.patch(f"/v1/principals/{who}/preferences", json={"default_model": HAIKU, "extras": {"default_model_provider": "openrouter"}}))
+    ok(
+        s.patch(
+            f"/v1/principals/{who}/preferences",
+            json={"default_model": HAIKU, "extras": {"default_model_provider": "openrouter"}},
+        )
+    )
     room = save.f.space(who, kind="personal")
-    wf = ok(s.post("/v1/workflows", json={"actor": who, "name": f"Move {uuid.uuid4().hex[:6]}", "model_id": HAIKU, "space_id": room}))
+    wf = ok(
+        s.post(
+            "/v1/workflows",
+            json={"actor": who, "name": f"Move {uuid.uuid4().hex[:6]}", "model_id": HAIKU, "space_id": room},
+        )
+    )
     run = lambda: ok(s.post(f"/v1/workflows/{wf['workflow_id']}/run", json={"actor": who}))["launch_id"]
     queued = run()
-    ok(save(model_provider="bedrock", model_pools={"bedrock": [BASED, model(BEDROCK_SONNET)]}, lead_model=OPAQUE))
+    ok(
+        save(
+            model_provider="bedrock",
+            model_pools={"bedrock": [BASED, model(BEDROCK_SONNET)]},
+            lead_model=OPAQUE,
+        )
+    )
     later = run()
     rt = ok(s.get("/v1/config/runtime"))
     assert rt["lead_model"] == OPAQUE
     assert [m["id"] for m in rt["enabled_models"]] == [OPAQUE, BEDROCK_SONNET]
-    # Both runs still go out. The agents service gives them the default, as their model isn't in the list.
-    for launch in (queued, later):  # a workflow has one run at a time
+    for launch in (queued, later):
         claimed = {c["launch_id"]: c for c in ok(s.post("/v1/launches/claim", json={"limit": 20}))}
         assert claimed[launch]["model_id"] == HAIKU
         ok(s.post(f"/v1/tasks/{claimed[launch]['task_id']}/status", json={"status": "done"}))
-    # The person and the workflow can still be changed, and moved to a Bedrock model, but not to another OpenRouter one.
     patch = lambda **kw: s.patch(f"/v1/workflows/{wf['workflow_id']}", json={"actor": who, **kw})
     assert ok(patch(name="Renamed", model_id=HAIKU))["name"] == "Renamed"
     assert patch(model_id=SONNET).status_code == 400
     assert ok(patch(model_id=BEDROCK_SONNET))["model_id"] == BEDROCK_SONNET
     prefs = lambda **kw: s.patch(f"/v1/principals/{who}/preferences", json=kw)
     assert ok(prefs(theme="dark"))["theme"] == "dark"
-    assert ok(prefs(default_model=OPAQUE, extras={"default_model_provider": "bedrock"}))["default_model"] == OPAQUE
+    assert (
+        ok(prefs(default_model=OPAQUE, extras={"default_model_provider": "bedrock"}))["default_model"]
+        == OPAQUE
+    )
 
 
 @pytest.fixture
@@ -322,7 +436,9 @@ def before_pools(apps):
     try:
         url = f"{BASE}/{name}"
         with psycopg.connect(url, autocommit=True, row_factory=dict_row) as conn:
-            conn.execute("create table schema_migration (name text primary key, applied_at timestamptz default now())")
+            conn.execute(
+                "create table schema_migration (name text primary key, applied_at timestamptz default now())"
+            )
             for path in sorted(MIGRATIONS.glob("*.sql")):
                 if path.name >= "0042":
                     break
@@ -354,7 +470,13 @@ def _settings(conn, provider, lead, specialist=""):
     [
         ("", BEDROCK_SONNET, "", "bedrock", None),
         ("openrouter", SONNET, HAIKU, "openrouter", None),
-        ("openrouter", "lab/custom-lead", "openai/gpt-5.2", "openrouter", ["lab/custom-lead", "openai/gpt-5.2"]),
+        (
+            "openrouter",
+            "lab/custom-lead",
+            "openai/gpt-5.2",
+            "openrouter",
+            ["lab/custom-lead", "openai/gpt-5.2"],
+        ),
         ("openrouter", "lab/custom-lead", "deepseek/deepseek-r1-0528", "openrouter", ["lab/custom-lead"]),
         ("", "lab/custom-lead", "", "openrouter", ["lab/custom-lead"]),
         ("bedrock", "amazon.nova-micro-v1:0", "", "bedrock", ["amazon.nova-micro-v1:0"]),
@@ -375,7 +497,6 @@ def test_migration_seeds_pools_with_the_models_in_use(before_pools, provider, le
     if first is None:
         assert row["version"] == old["version"] and models == DEFAULT_MODEL_POOLS[pool]
     else:
-        # A new version carries the change; the old one still says what it said, and nothing else moved.
         assert row["version"] > old["version"] and row["changed_by"] == "system"
         assert ids[: len(first)] == first
         new = {"version", "changed_by", "reason", "created_at"}
@@ -394,7 +515,12 @@ def _in_use(conn, *, runs=(), preferences=(), workflows=()):
             """insert into task (task_id, space_id, epoch, requested_by, agent_role, agent_version, root_task_id, scope,
                                  status, created_at, usage)
                values (%s, 'sp', 1, 'ana', 'lead', 1, %s, '{}', 'done', now() - make_interval(days => %s), %s)""",
-            (f"t{n}", f"t{n}", days, json.dumps(usage if isinstance(usage, dict) else {"models": {usage: {}}})),
+            (
+                f"t{n}",
+                f"t{n}",
+                days,
+                json.dumps(usage if isinstance(usage, dict) else {"models": {usage: {}}}),
+            ),
         )
     for n, (mid, days, provider) in enumerate(preferences):
         conn.execute(
@@ -430,12 +556,22 @@ def test_migration_keeps_models_people_picked_for_the_provider_in_use(before_poo
             ({"models": None}, 1),
             ({"models": ["odd"]}, 1),
         ],
-        preferences=[("lab/preferred", 40, None), ("", 1, None), ("amazon.nova-micro-v1:0", 1, "bedrock"), ("amazon.other", 1, None)],
+        preferences=[
+            ("lab/preferred", 40, None),
+            ("", 1, None),
+            ("amazon.nova-micro-v1:0", 1, "bedrock"),
+            ("amazon.other", 1, None),
+        ],
         workflows=[("lab/workflow", 5), ("", 1), ("amazon.nova-micro-v1:0", 1)],
     )
     row = upgrade()
-    used = ["google/gemini-4-neon", "anthropic/claude-opus-5.5", "lab/workflow", "lab/last-month", "lab/preferred"]
-    # Unused models go from the end of the list, and the rest keep their order.
+    used = [
+        "google/gemini-4-neon",
+        "anthropic/claude-opus-5.5",
+        "lab/workflow",
+        "lab/last-month",
+        "lab/preferred",
+    ]
     assert _ids_of(row) == used + [m["id"] for m in DEFAULT_MODEL_POOLS["openrouter"][:5]]
     assert row["model_pools"]["openrouter"][1] == {"id": used[1], "name": "claude-opus-5.5", "note": ""}
     assert row["model_pools"]["bedrock"] == DEFAULT_MODEL_POOLS["bedrock"]

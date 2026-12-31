@@ -68,7 +68,8 @@ def _held_for_the_firm(conn, actor: str) -> set[str]:
     return {
         r["permission"]
         for r in conn.execute(
-            "select distinct permission from principal_permission where principal_id = %s and scope_id = '*'", (actor,)
+            "select distinct permission from principal_permission where principal_id = %s and scope_id = '*'",
+            (actor,),
         ).fetchall()
     }
 
@@ -101,7 +102,9 @@ def _need_every(conn, actor: str, permissions: set[str]) -> None:
         raise HTTPException(403, "you need the 'manage roles' permission")
     missing = sorted(BY_ID[p].name if p in BY_ID else p for p in permissions - held)
     if missing:
-        raise HTTPException(403, f"you can only hand out permissions you have. You don't have: {', '.join(missing)}")
+        raise HTTPException(
+            403, f"you can only hand out permissions you have. You don't have: {', '.join(missing)}"
+        )
 
 
 def _checked_permissions(asked: list[str]) -> list[str]:
@@ -127,19 +130,21 @@ def _checked_scope(conn, role: dict, scope_id: str) -> str:
         raise HTTPException(404, f"unknown division {scope!r}")
     whole = _firm_only(role["permissions"])
     if whole:
-        raise HTTPException(400, f"this role can only be given for the whole firm, because of: {', '.join(whole)}")
+        raise HTTPException(
+            400, f"this role can only be given for the whole firm, because of: {', '.join(whole)}"
+        )
     return scope
 
 
 def _lock_person(conn, principal_id: str) -> dict:
-    # Lock order everywhere: spaces by id, then the person.
     conn.execute(
         """select s.space_id from space s join space_member m using (space_id)
            where m.principal_id = %s order by s.space_id for update of s""",
         (principal_id,),
     ).fetchall()
     person = conn.execute(
-        "select principal_id, is_service, active from principal where principal_id = %s for no key update", (principal_id,)
+        "select principal_id, is_service, active from principal where principal_id = %s for no key update",
+        (principal_id,),
     ).fetchone()
     if not person:
         raise HTTPException(404, "unknown principal")
@@ -152,7 +157,9 @@ def _give(conn, role: dict, principal_id: str, scope_id: str, actor: str, *, int
         if principal_id == actor:
             raise HTTPException(403, "cannot grant admin roles to yourself")
         if not _may_hand_out(conn, actor, role):
-            raise HTTPException(403, f"you can't give the {role['name']} role: it includes permissions you don't have")
+            raise HTTPException(
+                403, f"you can't give the {role['name']} role: it includes permissions you don't have"
+            )
     scope = _checked_scope(conn, role, scope_id)
     person = _lock_person(conn, principal_id)
     if person.get("is_service"):
@@ -169,10 +176,11 @@ def _take(conn, role: dict, principal_id: str, scope_id: str, actor: str, *, int
     if not internal:
         _require_active(conn, actor)
         if not _may_hand_out(conn, actor, role):
-            raise HTTPException(403, f"you can't remove the {role['name']} role: it includes permissions you don't have")
+            raise HTTPException(
+                403, f"you can't remove the {role['name']} role: it includes permissions you don't have"
+            )
     _lock_person(conn, principal_id)
     if role["role_id"] == "super_admin" and not internal:
-        # One at a time, so two super admins can't remove each other in the same moment.
         conn.execute("select pg_advisory_xact_lock(hashtext('conclave.super_admin'))")
         if not conn.execute(
             """select 1 from principal_permission
@@ -184,8 +192,9 @@ def _take(conn, role: dict, principal_id: str, scope_id: str, actor: str, *, int
         "delete from principal_role where principal_id = %s and role = %s and scope_id = %s",
         (principal_id, role["role_id"], scope_id),
     )
-    # So an older Entra sign-in can't bring the role back.
-    conn.execute("update principal set entitlements_updated_at = now() where principal_id = %s", (principal_id,))
+    conn.execute(
+        "update principal set entitlements_updated_at = now() where principal_id = %s", (principal_id,)
+    )
     from .helpers import evict_entra_group_cache
 
     evict_entra_group_cache(conn, principal_id=principal_id)
@@ -209,7 +218,7 @@ def give_first_super_admin(conn) -> str | None:
         {"n": name},
     ).fetchone()
     if not person:
-        return None  # until they sign in for the first time
+        return None
     conn.execute(
         """insert into principal_role (principal_id, role, scope_id, granted_by) values (%s, 'super_admin', '*', 'system')
            on conflict do nothing""",
@@ -222,19 +231,32 @@ def give_first_super_admin(conn) -> str | None:
 def build_access_roles_router(db: Database) -> APIRouter:
     router = APIRouter()
 
-    # ------------------------------------------------------------- built-in roles, by name (seed, Entra, scripts)
     @router.post("/v1/roles")
     def grant_role(body: RoleGrantIn, caller: ServiceIdentity = EdgeOrCoreCaller) -> dict:
         with db.tx() as conn:
             internal = _is_internal_system_caller(caller, body.granted_by)
-            _give(conn, _role(conn, body.role), body.principal_id, body.scope_id, body.granted_by, internal=internal)
+            _give(
+                conn,
+                _role(conn, body.role),
+                body.principal_id,
+                body.scope_id,
+                body.granted_by,
+                internal=internal,
+            )
         return {"ok": True}
 
     @router.delete("/v1/roles")
     def revoke_role(body: RoleRevokeIn, caller: ServiceIdentity = EdgeOrCoreCaller) -> dict:
         with db.tx() as conn:
             internal = _is_internal_system_caller(caller, body.revoked_by)
-            _take(conn, _role(conn, body.role), body.principal_id, body.scope_id, body.revoked_by, internal=internal)
+            _take(
+                conn,
+                _role(conn, body.role),
+                body.principal_id,
+                body.scope_id,
+                body.revoked_by,
+                internal=internal,
+            )
         return {"ok": True}
 
     @router.get("/v1/roles/{principal_id}")
@@ -242,7 +264,6 @@ def build_access_roles_router(db: Database) -> APIRouter:
         with db.tx() as conn:
             return principal_roles(conn, principal_id)
 
-    # ------------------------------------------------------------- every role, for the admin page
     @router.get("/v1/access/roles")
     def list_access_roles(viewer: str, _=EdgeOrCoreCaller) -> dict:
         with db.tx() as conn:
@@ -295,11 +316,15 @@ def build_access_roles_router(db: Database) -> APIRouter:
                 raise HTTPException(403, "built-in roles can't be changed. Make a copy instead")
             _need_every(conn, body.actor, set(perms) | set(role["permissions"]))
             whole = _firm_only(perms)
-            if whole and conn.execute(
-                "select 1 from principal_role where role = %s and scope_id <> '*' limit 1", (role_id,)
-            ).fetchone():
+            if (
+                whole
+                and conn.execute(
+                    "select 1 from principal_role where role = %s and scope_id <> '*' limit 1", (role_id,)
+                ).fetchone()
+            ):
                 raise HTTPException(
-                    409, f"some people have this role for one division only, so it can't include: {', '.join(whole)}"
+                    409,
+                    f"some people have this role for one division only, so it can't include: {', '.join(whole)}",
                 )
             name = _free_name(conn, body.name, role_id)
             return conn.execute(
@@ -320,7 +345,9 @@ def build_access_roles_router(db: Database) -> APIRouter:
                 "select name from approval_policy where stages @> %s::jsonb order by name limit 1", (named,)
             ).fetchone()
             if rule:
-                raise HTTPException(409, f"the approval rule {rule['name']!r} needs this role. Change that rule first")
+                raise HTTPException(
+                    409, f"the approval rule {rule['name']!r} needs this role. Change that rule first"
+                )
             if conn.execute(
                 "select 1 from approval where status = 'pending' and stages @> %s::jsonb limit 1", (named,)
             ).fetchone():
@@ -348,7 +375,8 @@ def _free_name(conn, name: str, own_id: str | None) -> str:
     if len(clean) < 2:
         raise HTTPException(400, "give the role a name")
     if conn.execute(
-        "select 1 from access_role where lower(name) = lower(%s) and role_id is distinct from %s", (clean, own_id)
+        "select 1 from access_role where lower(name) = lower(%s) and role_id is distinct from %s",
+        (clean, own_id),
     ).fetchone():
         raise HTTPException(409, f"there is already a role called {clean!r}")
     return clean

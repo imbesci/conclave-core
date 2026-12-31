@@ -43,7 +43,8 @@ def may_close(conn, space: dict, actor: str) -> bool:
     if space["created_by"] == actor:
         return True
     return not conn.execute(
-        "select 1 from space_member where space_id = %s and principal_id = %s", (space["space_id"], space["created_by"])
+        "select 1 from space_member where space_id = %s and principal_id = %s",
+        (space["space_id"], space["created_by"]),
     ).fetchone()
 
 
@@ -54,7 +55,8 @@ def closing_state(conn, space: dict, viewer: str | None) -> dict:
     until = None
     if closed and keep and keep["keep_days"]:
         until = conn.execute(
-            "select %s::timestamptz + make_interval(days => %s) as t", (space["archived_at"], keep["keep_days"])
+            "select %s::timestamptz + make_interval(days => %s) as t",
+            (space["archived_at"], keep["keep_days"]),
         ).fetchone()["t"]
     return {
         "closed_at": space["archived_at"] if closed else None,
@@ -74,7 +76,7 @@ def _stop_work(conn, space_id: str) -> None:
     if not conn.execute(
         "select 1 from space where space_id = %s and closed_by is not null for key share", (space_id,)
     ).fetchone():
-        return  # reopened in the meantime
+        return
     launches = conn.execute(
         """update agent_launch set status = 'cancelled' where space_id = %s and status in ('queued', 'claimed', 'started')
            returning purpose, purpose_ref""",
@@ -98,7 +100,8 @@ def _stop_work(conn, space_id: str) -> None:
     for root, epoch in {(t["root_task_id"], t["epoch"]) for t in tasks}:
         hub.clear_task(space_id, root, epoch, terminal=True, conn=conn)
     conn.execute(
-        "update playbook set schedule_enabled = false, updated_at = now() where space_id = %s and schedule_enabled", (space_id,)
+        "update playbook set schedule_enabled = false, updated_at = now() where space_id = %s and schedule_enabled",
+        (space_id,),
     )
 
 
@@ -107,7 +110,6 @@ def build_room_closing_router(db: Database) -> APIRouter:
 
     def _mine(conn, space_id: str, actor: str) -> dict:
         """The locked room, if ``actor`` is in it (or runs the division it belongs to) and may close it."""
-        # The full lock waits for writes under way, and later ones wait for it: see conclave_refuse_closed_room().
         conn.execute("select 1 from space where space_id = %s for update", (space_id,))
         space = _space(conn, space_id)
         if space["kind"] == "personal":
@@ -131,9 +133,12 @@ def build_room_closing_router(db: Database) -> APIRouter:
             space = _mine(conn, space_id, body.actor)
             if space.get("closed_by") is None:
                 name = _principal(conn, body.actor)["display_name"]
-                _event(conn, space_id, space["current_epoch"], f"{name} closed this room. It can still be read.")
+                _event(
+                    conn, space_id, space["current_epoch"], f"{name} closed this room. It can still be read."
+                )
                 conn.execute(
-                    "update space set archived_at = now(), closed_by = %s where space_id = %s", (body.actor, space_id)
+                    "update space set archived_at = now(), closed_by = %s where space_id = %s",
+                    (body.actor, space_id),
                 )
                 hub.publish_space_event(space_id, "epoch", epoch=int(space["current_epoch"]), conn=conn)
             state = closing_state(conn, _space(conn, space_id, for_update=False), body.actor)
@@ -146,9 +151,10 @@ def build_room_closing_router(db: Database) -> APIRouter:
         with db.tx() as conn:
             space = _mine(conn, space_id, body.actor)
             if space.get("held_at") is not None:
-                raise HTTPException(409, "this room is on legal hold, so it can't be reopened. Ask Compliance")
+                raise HTTPException(
+                    409, "this room is on legal hold, so it can't be reopened. Ask Compliance"
+                )
             if space.get("closed_by") is not None:
-                # R3-L-a: Enforce the same strict multi-alternative private room check on reopen as on creation (M3).
                 if space["kind"] == "private" and len(space.get("admission") or []) > 1:
                     from conclave_labels import Mode
                     from conclave_policy import effective_label_mode
@@ -158,7 +164,9 @@ def build_room_closing_router(db: Database) -> APIRouter:
                             409,
                             "cannot reopen a strict-mode private room with multiple admission alternatives",
                         )
-                conn.execute("update space set archived_at = null, closed_by = null where space_id = %s", (space_id,))
+                conn.execute(
+                    "update space set archived_at = null, closed_by = null where space_id = %s", (space_id,)
+                )
                 name = _principal(conn, body.actor)["display_name"]
                 _event(conn, space_id, space["current_epoch"], f"{name} reopened this room.")
                 hub.publish_space_event(space_id, "epoch", epoch=int(space["current_epoch"]), conn=conn)
@@ -197,7 +205,6 @@ def build_room_closing_router(db: Database) -> APIRouter:
     def set_keeping(body: KeepingIn, _=EdgeOrCoreCaller) -> dict:
         with db.tx() as conn:
             require_permission(conn, body.actor, "rooms.hold")
-            # How long closed rooms are kept is one of the platform's settings: this writes their next version.
             lock_platform_config(conn)
             if latest_platform_config(conn)["room_keep_days"] != body.keep_days:
                 append_platform_config(

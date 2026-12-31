@@ -73,9 +73,9 @@ class SpaceUploadIn(BaseModel):
     page_count: int | None = Field(default=None, ge=0, le=MAX_PAGES)
     meta: dict[str, Any] = Field(default_factory=dict)
     chunks: list[SectionIn] = Field(default_factory=list, max_length=MAX_INLINE_SECTIONS)
-    text_pending: bool = False  # the text comes later, from the background reader
+    text_pending: bool = False
     notice: str = Field(default="", max_length=600)
-    skip_known: bool = False  # if the room already has this exact file, return that one instead of adding a copy
+    skip_known: bool = False
     post_message: bool = True
     caption: str | None = Field(default=None, max_length=2000)
     label_groups: list[str] = Field(default_factory=list, max_length=50)
@@ -117,7 +117,8 @@ def build_uploads_router(db, _space_fn) -> APIRouter:
 
     def _member(conn, space_id: str, principal_id: str) -> dict | None:
         return conn.execute(
-            "select joined_epoch from space_member where space_id = %s and principal_id = %s", (space_id, principal_id)
+            "select joined_epoch from space_member where space_id = %s and principal_id = %s",
+            (space_id, principal_id),
         ).fetchone()
 
     @router.post("/v1/spaces/{space_id}/uploads", status_code=201)
@@ -131,11 +132,13 @@ def build_uploads_router(db, _space_fn) -> APIRouter:
             )
             from .artifacts_api import infer_mime_type, infer_render_mode
 
-            # Pass 3 #12: Durable Postgres idempotency key for file_sources.import (survives restarts, multi-replica, labelled files, and concurrent calls).
             idem_key = (body.idempotency_key or str(body.meta.get("import_idempotency_key") or "")).strip()
             if idem_key:
                 body.meta["import_idempotency_key"] = idem_key
-                conn.execute("select pg_advisory_xact_lock(hashtextextended(%s, 0))", (f"upload_idem:{space_id}:{idem_key}",))
+                conn.execute(
+                    "select pg_advisory_xact_lock(hashtextextended(%s, 0))",
+                    (f"upload_idem:{space_id}:{idem_key}",),
+                )
                 existing_idem = conn.execute(
                     """select artifact_id, name from artifact
                        where space_id = %s and deleted_at is null
@@ -152,14 +155,11 @@ def build_uploads_router(db, _space_fn) -> APIRouter:
                     }
 
             sha = str(body.meta.get("raw_sha256") or "")
-            # R3-3: Use canonical interleaved chunk text helper matching file_text & stored_files.
             interleaved_chunks = chunk_texts_for_hash(body.chunks)
             text_hash = normalized_text_sha256(interleaved_chunks)
             prior_labels: set[int] = set()
             prior_chunk_texts: list[str] = []
             if sha:
-                # Two copies of one file arriving together must not race, and prior copies ANYWHERE in the firm
-                # (regardless of the uploader's current clearance, P2-N12) cannot have their labels stripped.
                 conn.execute("select pg_advisory_xact_lock(hashtextextended(%s, 0))", (f"{space_id}:{sha}",))
                 prior_rows = conn.execute(
                     """select artifact_id, space_id, label_ids, meta from artifact
@@ -172,7 +172,9 @@ def build_uploads_router(db, _space_fn) -> APIRouter:
                     if pm.get("no_reshare") or pm.get("released"):
                         msg = (
                             "Compliance-released items cannot be re-uploaded into this room."
-                            if (pr["space_id"] == space_id or label_set_readable(pr["label_ids"] or [], _mine))
+                            if (
+                                pr["space_id"] == space_id or label_set_readable(pr["label_ids"] or [], _mine)
+                            )
                             else "This content is restricted and cannot be shared in this room."
                         )
                         raise HTTPException(403, msg)
@@ -199,7 +201,9 @@ def build_uploads_router(db, _space_fn) -> APIRouter:
                     if pm.get("no_reshare") or pm.get("released"):
                         msg = (
                             "Compliance-released items cannot be re-uploaded into this room."
-                            if (pr["space_id"] == space_id or label_set_readable(pr["label_ids"] or [], _mine))
+                            if (
+                                pr["space_id"] == space_id or label_set_readable(pr["label_ids"] or [], _mine)
+                            )
                             else "This content is restricted and cannot be shared in this room."
                         )
                         raise HTTPException(403, msg)
@@ -210,7 +214,9 @@ def build_uploads_router(db, _space_fn) -> APIRouter:
                 *(meta_mips if isinstance(meta_mips, list) else []),
             ]
             raw_sheets = body.meta.get("sheets")
-            sheet_names = [str(x) for x in raw_sheets if isinstance(x, str)] if isinstance(raw_sheets, list) else []
+            sheet_names = (
+                [str(x) for x in raw_sheets if isinstance(x, str)] if isinstance(raw_sheets, list) else []
+            )
             scan_texts = [
                 filename,
                 body.caption or "",
@@ -232,7 +238,6 @@ def build_uploads_router(db, _space_fn) -> APIRouter:
             if body.skip_known and sha:
                 known = known_files(conn, space, body.uploaded_by, [sha]).get(sha)
                 if known:
-                    # P2-M7: Never discard newly supplied explicit/folder/MIP/DLP labels on a skip_known hit!
                     if label_ids:
                         conn.execute(
                             """update artifact
@@ -245,12 +250,12 @@ def build_uploads_router(db, _space_fn) -> APIRouter:
             epoch = int(space["current_epoch"])
             rmode = infer_render_mode(body.kind, filename)
             mime = infer_mime_type(rmode, filename)
-            # P2-H5 / P2-N6: Deferred uploads stay hidden until background DLP finishes; inline uploads whose text
-            # extraction yielded no_text, truncation, or unreadable pages are quarantined ('failed') as uploader-only.
             incomplete_read = bool(
                 body.meta.get("no_text") or body.meta.get("truncated") or body.meta.get("unreadable_pages")
             )
-            classification_state = "pending" if body.text_pending else ("failed" if incomplete_read else "ready")
+            classification_state = (
+                "pending" if body.text_pending else ("failed" if incomplete_read else "ready")
+            )
             conn.execute("select set_config('conclave.actor', %s, true)", (body.uploaded_by,))
             conn.execute(
                 """
@@ -262,16 +267,35 @@ def build_uploads_router(db, _space_fn) -> APIRouter:
                 values (%s, %s, %s, null, %s, %s, %s, %s, %s, %s, %s, %s, %s, 1, %s, %s, %s, %s, %s, %s)
                 """,
                 (
-                    artifact_id, space_id, epoch, label_ids, body.uri, body.kind, filename, body.size_bytes,
-                    body.uploaded_by, body.page_count, json.dumps(body.meta), artifact_id, filename, mime, sha,
-                    rmode, classification_state, text_hash,
+                    artifact_id,
+                    space_id,
+                    epoch,
+                    label_ids,
+                    body.uri,
+                    body.kind,
+                    filename,
+                    body.size_bytes,
+                    body.uploaded_by,
+                    body.page_count,
+                    json.dumps(body.meta),
+                    artifact_id,
+                    filename,
+                    mime,
+                    sha,
+                    rmode,
+                    classification_state,
+                    text_hash,
                 ),
             )
             state = store_text(
                 conn,
                 {
-                    "artifact_id": artifact_id, "space_id": space_id, "epoch": epoch, "label_ids": label_ids,
-                    "kind": body.kind, "uploaded_by": body.uploaded_by,
+                    "artifact_id": artifact_id,
+                    "space_id": space_id,
+                    "epoch": epoch,
+                    "label_ids": label_ids,
+                    "kind": body.kind,
+                    "uploaded_by": body.uploaded_by,
                 },
                 [c.model_dump() for c in body.chunks],
                 pending=body.text_pending,
@@ -371,9 +395,15 @@ def build_uploads_router(db, _space_fn) -> APIRouter:
                   and a.epoch >= %(floor)s and a.label_ids <@ %(readable)s::int[]
             """
             args = {
-                "space": space_id, "viewer": viewer, "floor": floor, "readable": readable, "state": state, "limit": limit, "offset": offset,
+                "space": space_id,
+                "viewer": viewer,
+                "floor": floor,
+                "readable": readable,
+                "state": state,
+                "limit": limit,
+                "offset": offset,
                 "q": f"%{_escape_ilike(q.strip()[:200].replace(chr(0), ''))}%",
-            }  # fmt: skip
+            }
             counts = {
                 r["state"]: r["n"]
                 for r in conn.execute(

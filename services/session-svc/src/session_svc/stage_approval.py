@@ -29,7 +29,9 @@ WINDOW_OVER = "the time to decide on this request is over"
 
 def window_over(row: dict[str, Any], ttl_hours: Any) -> bool:
     """A request nobody decided in time. Temporal expires it, but a decision that comes first must not count either."""
-    return row["status"] == "pending" and row["created_at"] + timedelta(hours=int(ttl_hours or 168)) <= datetime.now(UTC)
+    return row["status"] == "pending" and row["created_at"] + timedelta(
+        hours=int(ttl_hours or 168)
+    ) <= datetime.now(UTC)
 
 
 class CancelRequestIn(BaseModel):
@@ -63,9 +65,12 @@ def validate_target_spec(
         raise ValueError(f"unknown {pfx}role {tid!r}")
     if kind == "group" and not conn.execute("select 1 from acg_group where group_id = %s", (tid,)).fetchone():
         raise ValueError(f"unknown {pfx}group {tid!r}")
-    if kind == "user" and not conn.execute(
-        "select 1 from principal where principal_id = %s and not is_service", (tid,)
-    ).fetchone():
+    if (
+        kind == "user"
+        and not conn.execute(
+            "select 1 from principal where principal_id = %s and not is_service", (tid,)
+        ).fetchone()
+    ):
         raise ValueError(f"unknown {pfx}user {tid!r}")
     out: dict[str, str] = {"kind": kind}
     if tid:
@@ -125,7 +130,13 @@ def principal_matches_target(
     if kind == "owner":
         return any(
             principal_matches_target(
-                conn, principal_id, o, owners=owners, division_id=division_id, space_id=space_id, scoped_roles=scoped_roles
+                conn,
+                principal_id,
+                o,
+                owners=owners,
+                division_id=division_id,
+                space_id=space_id,
+                scoped_roles=scoped_roles,
             )
             for o in owners
         )
@@ -191,7 +202,12 @@ def resolve_target_principals(
         for o in owners:
             found.update(
                 resolve_target_principals(
-                    conn, o, owners=owners, division_id=division_id, space_id=space_id, scoped_roles=scoped_roles
+                    conn,
+                    o,
+                    owners=owners,
+                    division_id=division_id,
+                    space_id=space_id,
+                    scoped_roles=scoped_roles,
                 )
             )
         return sorted(found)
@@ -286,8 +302,11 @@ def can_decide_staged_request(
     if principal_id in prior_deciders:
         return False, "separation of duties: you already decided an earlier stage"
 
-    can_self = allow_self_approve and idx == 0 and len(stages) == 1 and (
-        (not self_approve_owner_only) or stage.get("kind") == "owner"
+    can_self = (
+        allow_self_approve
+        and idx == 0
+        and len(stages) == 1
+        and ((not self_approve_owner_only) or stage.get("kind") == "owner")
     )
     if principal_id == req_row.get("requested_by") and not can_self:
         return False, self_deny_msg

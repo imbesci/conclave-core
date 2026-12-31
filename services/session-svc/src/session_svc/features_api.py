@@ -181,7 +181,9 @@ def _needs_approval(
             "stage": i + 1,
             "kind": st["kind"],
             **({"id": st["id"]} if st.get("id") else {}),
-            "label": st.get("label") or st.get("id") or ("Feature owner" if st["kind"] == "owner" else st["kind"]),
+            "label": st.get("label")
+            or st.get("id")
+            or ("Feature owner" if st["kind"] == "owner" else st["kind"]),
             "status": "pending",
             "decided_by": None,
             "decided_at": None,
@@ -233,7 +235,9 @@ def _may_request_change(
         return True
     if can_any(conn, actor, "features.govern", "safety.pause", "policies.compliance"):
         return True
-    return bool(scope_kind == "division" and scope_id and can(conn, actor, "divisions.settings", division_id=scope_id))
+    return bool(
+        scope_kind == "division" and scope_id and can(conn, actor, "divisions.settings", division_id=scope_id)
+    )
 
 
 def build_features_router(db: Database) -> APIRouter:
@@ -249,8 +253,6 @@ def build_features_router(db: Database) -> APIRouter:
             if space_id is None:
                 off_keys = [k for k, v in features.items() if not v]
                 if off_keys:
-                    # Find candidate (feature_key, space_id) pairs where an active space/division allow rule exists
-                    # for a room this user belongs to, then verify exact evaluation (so user/group denies still win!).
                     cand_rows = conn.execute(
                         """
                         select distinct r.feature_key, sm.space_id
@@ -276,7 +278,6 @@ def build_features_router(db: Database) -> APIRouter:
                             continue
                         if is_feature_enabled(conn, fk, principal_id, space_id=cr["space_id"]):
                             pilot_set.add(fk)
-                    # Compliance officers need to inspect/decide redacted releases created under room/user pilots.
                     if (
                         "redacted_releases" in off_keys
                         and "redacted_releases" not in pilot_set
@@ -307,7 +308,7 @@ def build_features_router(db: Database) -> APIRouter:
     def get_feature_catalog(viewer: str, _=EdgeOrCoreCaller) -> dict:
         with db.tx() as conn:
             _require_active(conn, viewer)
-            ensure_feature_catalog(conn)  # so a feature added since the last write is listed
+            ensure_feature_catalog(conn)
             settings = get_feature_settings(conn, who=True)
             flags = conn.execute("select * from feature_flag order by feature_key").fetchall()
             flags_by_key = {f["feature_key"]: f for f in flags}
@@ -317,13 +318,14 @@ def build_features_router(db: Database) -> APIRouter:
             can_comp = can(conn, viewer, "policies.compliance")
             owned_keys = {f["feature_key"] for f in flags if is_feature_owner(conn, viewer, f)}
 
-            # H6: Never expose feature governance metadata, scoped user/room rules, or ACG groups to arbitrary users.
             if not (can_govern or can_pause or can_comp or owned_keys):
                 raise HTTPException(403, "you do not have permission to view feature flag governance")
 
-            visible_flags = flags if (can_govern or can_pause or can_comp) else [
-                f for f in flags if f["feature_key"] in owned_keys
-            ]
+            visible_flags = (
+                flags
+                if (can_govern or can_pause or can_comp)
+                else [f for f in flags if f["feature_key"] in owned_keys]
+            )
             visible_keys = {f["feature_key"] for f in visible_flags}
 
             rules = conn.execute(
@@ -373,9 +375,10 @@ def build_features_router(db: Database) -> APIRouter:
                     if r["requested_by"] == viewer or r["can_decide"] or r["feature_key"] in owned_keys
                 ]
 
-            # Only send firm role and ACG group catalogs to governors (H6).
             roles = (
-                conn.execute("select role_id, name, built_in from access_role order by built_in desc, name").fetchall()
+                conn.execute(
+                    "select role_id, name, built_in from access_role order by built_in desc, name"
+                ).fetchall()
                 if can_govern
                 else []
             )
@@ -481,7 +484,9 @@ def build_features_router(db: Database) -> APIRouter:
                 conn, body.actor, "features.govern", "safety.pause"
             )
             if not allowed:
-                raise HTTPException(403, "only the feature owner or an admin with pause/feature permissions can do this")
+                raise HTTPException(
+                    403, "only the feature owner or an admin with pause/feature permissions can do this"
+                )
 
             reason = body.reason.strip()
             if body.killed:
@@ -503,7 +508,6 @@ def build_features_router(db: Database) -> APIRouter:
                 publish_features_changed(conn)
                 return {"applied": True, "feature": row}
 
-            # M8: Lift kill switch uses explicit `lift_kill` action identically on direct & approval paths.
             needs_wf, stages = _needs_approval(
                 conn,
                 flag,
@@ -554,8 +558,6 @@ def build_features_router(db: Database) -> APIRouter:
             notify_feature_stage_in_tx(conn, req_row, flag)
             return {"applied": False, "request": req_row}
 
-    # ------------------------------------------------------------ change requests & Temporal lifecycle
-
     @router.get("/v1/feature-requests/count")
     def pending_feature_request_count(viewer: str, _=EdgeOrCoreCaller) -> dict:
         """Fast count of pending feature change requests actionable by ``viewer`` (0.1ms when none are pending)."""
@@ -566,7 +568,9 @@ def build_features_router(db: Database) -> APIRouter:
             ).fetchall()
             if not pending:
                 return {"count": 0}
-            flags_by_key = {f["feature_key"]: f for f in conn.execute("select * from feature_flag").fetchall()}
+            flags_by_key = {
+                f["feature_key"]: f for f in conn.execute("select * from feature_flag").fetchall()
+            }
             count = sum(
                 1
                 for r in pending
@@ -597,7 +601,9 @@ def build_features_router(db: Database) -> APIRouter:
             rows = conn.execute(sql, params).fetchall()
             if not rows:
                 return []
-            flags_by_key = {f["feature_key"]: f for f in conn.execute("select * from feature_flag").fetchall()}
+            flags_by_key = {
+                f["feature_key"]: f for f in conn.execute("select * from feature_flag").fetchall()
+            }
             can_gov = can_any(conn, viewer, "features.govern", "policies.compliance")
             out = []
             for r in rows:
@@ -623,7 +629,9 @@ def build_features_router(db: Database) -> APIRouter:
             ).fetchone()
             if not row:
                 raise HTTPException(404, "unknown feature request")
-            flag = conn.execute("select * from feature_flag where feature_key = %s", (row["feature_key"],)).fetchone()
+            flag = conn.execute(
+                "select * from feature_flag where feature_key = %s", (row["feature_key"],)
+            ).fetchone()
             policy = (flag.get("approval_policy") if flag else None) or DEFAULT_APPROVAL_POLICY
             return {
                 **row,
@@ -640,7 +648,9 @@ def build_features_router(db: Database) -> APIRouter:
         if scheduled_for and scheduled_for <= now:
             scheduled_for = None
         if scheduled_for and scheduled_for > max_future:
-            raise HTTPException(400, f"scheduled_for cannot be more than {MAX_FUTURE_DAYS} days in the future")
+            raise HTTPException(
+                400, f"scheduled_for cannot be more than {MAX_FUTURE_DAYS} days in the future"
+            )
         if expires_at and expires_at <= (scheduled_for or now):
             raise HTTPException(400, "expires_at must be in the future (and after scheduled_for)")
         if expires_at and expires_at > max_future:
@@ -673,22 +683,28 @@ def build_features_router(db: Database) -> APIRouter:
             if not flag:
                 raise HTTPException(404, f"unknown feature {body.feature_key!r}")
 
-            # M3: Authorize requester BEFORE validating target scope ids (no private-room existence oracle!).
             if not _may_request_change(conn, body.actor, flag, scope_kind=scope_kind, scope_id=scope_id):
-                raise HTTPException(403, "only feature owners, governors, or authorized admins can request feature changes")
+                raise HTTPException(
+                    403, "only feature owners, governors, or authorized admins can request feature changes"
+                )
 
             if body.action == "set_rule":
                 if scope_kind == "division":
-                    if not conn.execute("select 1 from division where division_id = %s", (scope_id,)).fetchone():
+                    if not conn.execute(
+                        "select 1 from division where division_id = %s", (scope_id,)
+                    ).fetchone():
                         raise HTTPException(400, "invalid target scope")
                 elif scope_kind == "group":
-                    if not conn.execute("select 1 from acg_group where group_id = %s", (scope_id,)).fetchone():
+                    if not conn.execute(
+                        "select 1 from acg_group where group_id = %s", (scope_id,)
+                    ).fetchone():
                         raise HTTPException(400, "invalid target scope")
                 elif scope_kind == "space":
-                    sp = conn.execute("select space_id, kind from space where space_id = %s", (scope_id,)).fetchone()
+                    sp = conn.execute(
+                        "select space_id, kind from space where space_id = %s", (scope_id,)
+                    ).fetchone()
                     if not sp:
                         raise HTTPException(400, "invalid target scope")
-                    # Never let non-members target private/personal rooms they don't belong to (anti-oracle).
                     if sp["kind"] != "division":
                         mem = conn.execute(
                             "select 1 from space_member where space_id = %s and principal_id = %s",
@@ -696,9 +712,12 @@ def build_features_router(db: Database) -> APIRouter:
                         ).fetchone()
                         if not mem:
                             raise HTTPException(400, "invalid target scope")
-                elif scope_kind == "user" and not conn.execute(
-                    "select 1 from principal where principal_id = %s and not is_service", (scope_id,)
-                ).fetchone():
+                elif (
+                    scope_kind == "user"
+                    and not conn.execute(
+                        "select 1 from principal where principal_id = %s and not is_service", (scope_id,)
+                    ).fetchone()
+                ):
                     raise HTTPException(400, "invalid target scope")
 
             needs_approval, stages = _needs_approval(
@@ -768,7 +787,7 @@ def build_features_router(db: Database) -> APIRouter:
             expired = bool(late) and window_over(late, (late["approval_policy"] or {}).get("ttl_hours"))
             if expired:
                 _expire(conn, late)
-        if expired:  # outside the transaction, so that it stays expired
+        if expired:
             raise HTTPException(409, WINDOW_OVER)
         with db.tx() as conn:
             row = conn.execute(
@@ -851,9 +870,6 @@ def build_features_router(db: Database) -> APIRouter:
                     "request": _enrich_request(conn, updated, {flag["feature_key"]: flag}, body.principal_id),
                 }
 
-            # Final stage approved!
-            # M7: Apply immediately inside the decide transaction whenever nothing is scheduled for the future
-            # so a dropped Temporal signal can never delay an approved change.
             scheduled_for = row.get("scheduled_for")
             is_future_sched = bool(scheduled_for and scheduled_for > datetime.now(UTC))
             next_status = "scheduled" if is_future_sched else "approved"
@@ -908,14 +924,15 @@ def build_features_router(db: Database) -> APIRouter:
                 return row
             if row["status"] not in ("approved", "scheduled"):
                 raise HTTPException(409, f"cannot apply feature request in status {row['status']!r}")
-            flag = conn.execute("select * from feature_flag where feature_key = %s", (row["feature_key"],)).fetchone()
+            flag = conn.execute(
+                "select * from feature_flag where feature_key = %s", (row["feature_key"],)
+            ).fetchone()
             stages = row.get("stages") or []
             last_decider = (stages[-1].get("decided_by") if stages else None) or row["requested_by"]
             try:
                 with conn.transaction():
                     updated = apply_feature_change_in_tx(conn, row, actor=last_decider)
             except ValueError as exc:
-                # It can never be applied any more, so it ends here and the person who asked hears why.
                 updated = conn.execute(
                     """update feature_change_request set status = 'cancelled', decision_reason = %s, updated_at = now()
                        where request_id = %s returning *""",
@@ -959,7 +976,9 @@ def build_features_router(db: Database) -> APIRouter:
                 raise HTTPException(404, "unknown feature request")
             if row.get("reverted_at") is not None or row["status"] != "applied":
                 return row
-            flag = conn.execute("select * from feature_flag where feature_key = %s", (row["feature_key"],)).fetchone()
+            flag = conn.execute(
+                "select * from feature_flag where feature_key = %s", (row["feature_key"],)
+            ).fetchone()
             updated = revert_feature_change_in_tx(conn, row)
             if flag:
                 notify(
@@ -984,7 +1003,9 @@ def build_features_router(db: Database) -> APIRouter:
             ).fetchone()
             if not row:
                 raise HTTPException(404, "unknown feature request")
-            flag = conn.execute("select * from feature_flag where feature_key = %s", (row["feature_key"],)).fetchone()
+            flag = conn.execute(
+                "select * from feature_flag where feature_key = %s", (row["feature_key"],)
+            ).fetchone()
             if not flag:
                 return {"notified": []}
             told = notify_feature_stage_in_tx(conn, row, flag, reminder=body.reminder)
@@ -1014,14 +1035,18 @@ def build_features_router(db: Database) -> APIRouter:
                 raise HTTPException(404, "unknown feature request")
             if row["status"] not in ("pending", "scheduled"):
                 raise HTTPException(409, f"cannot cancel request in status {row['status']!r}")
-            flag = conn.execute("select * from feature_flag where feature_key = %s", (row["feature_key"],)).fetchone()
+            flag = conn.execute(
+                "select * from feature_flag where feature_key = %s", (row["feature_key"],)
+            ).fetchone()
             allowed = (
                 row["requested_by"] == body.actor
                 or can(conn, body.actor, "features.govern")
                 or (flag is not None and is_feature_owner(conn, body.actor, flag))
             )
             if not allowed:
-                raise HTTPException(403, "only the requester, feature owner, or feature governance admin can cancel this")
+                raise HTTPException(
+                    403, "only the requester, feature owner, or feature governance admin can cancel this"
+                )
             updated = conn.execute(
                 """
                 update feature_change_request

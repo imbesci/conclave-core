@@ -19,7 +19,6 @@ def test_background_run_does_not_receive_unscoped_room_memories_or_history(apps)
     s, p = apps["session"], apps["policy"]
     t = _tag()
 
-    # Register a test-unique chat role and ensure extractor exists without clobbering shared roles
     chat_role = f"bg_chat_{t}"
     s.post(
         "/v1/agent-definitions",
@@ -46,7 +45,9 @@ def test_background_run_does_not_receive_unscoped_room_memories_or_history(apps)
         ).raise_for_status()
 
     g_sec = f"bg_sec_{t}"
-    s.post("/v1/groups", json={"group_id": g_sec, "display_name": g_sec, "allow_release": True}).raise_for_status()
+    s.post(
+        "/v1/groups", json={"group_id": g_sec, "display_name": g_sec, "allow_release": True}
+    ).raise_for_status()
     lbl_sec = p.post("/v1/labels:intern", json={"all_of": [g_sec], "any_of": []}).json()["label_id"]
 
     owner = f"bg_owner_{t}"
@@ -60,11 +61,16 @@ def test_background_run_does_not_receive_unscoped_room_memories_or_history(apps)
         json={"kind": "private", "name": f"BgRoom {t}", "created_by": owner, "members": [owner]},
     ).json()["space_id"]
 
-    # Seed a confidential pinned room memory and a chat message
     pin_secret = f"PINNED_CONFIDENTIAL_DEAL_NOTE_{t}"
     mem_id = s.post(
         f"/v1/spaces/{room}/memories",
-        json={"created_by": owner, "title": "Deal Note", "body": pin_secret, "label_ids": [lbl_sec], "pinned": True},
+        json={
+            "created_by": owner,
+            "title": "Deal Note",
+            "body": pin_secret,
+            "label_ids": [lbl_sec],
+            "pinned": True,
+        },
     ).json()["memory_id"]
     chat_secret = f"CHAT_CONFIDENTIAL_LINE_{t}"
     s.post(
@@ -101,13 +107,15 @@ def test_background_run_does_not_receive_unscoped_room_memories_or_history(apps)
         r_claim.raise_for_status()
         claimed = r_claim.json()
         bg_task = next(
-            (c["task_id"] for c in claimed if s.get(f"/v1/tasks/{c['task_id']}").json().get("space_id") == room),
+            (
+                c["task_id"]
+                for c in claimed
+                if s.get(f"/v1/tasks/{c['task_id']}").json().get("space_id") == room
+            ),
             None,
         )
         assert bg_task is not None
 
-        # Background grid.row extractor (scope=['room_files.search', 'room_files.read']) must NOT receive
-        # room memories, single-memory reads, skills, or chat history, and must NOT taint read_log.
         r_mem = s.get(f"/v1/tasks/{bg_task}/memories")
         assert r_mem.status_code == 200
         assert r_mem.json() == {"memories": [], "total_count": 0, "truncated": False}
@@ -126,11 +134,12 @@ def test_background_run_does_not_receive_unscoped_room_memories_or_history(apps)
         assert r_sk.json() == []
 
         with _tx() as conn:
-            tainted = conn.execute("select server, label_id from read_log where task_id = %s", (bg_task,)).fetchall()
+            tainted = conn.execute(
+                "select server, label_id from read_log where task_id = %s", (bg_task,)
+            ).fetchall()
         assert lbl_sec not in {r["label_id"] for r in tainted}
         assert not any(r["server"] in ("memory", "history", "skills") for r in tainted)
 
-        # Meanwhile, a normal chat task in the same room STILL receives pinned memories & history
         chat_task = s.post(
             "/v1/tasks",
             json={"space_id": room, "requested_by": owner, "agent_role": chat_role},
@@ -144,5 +153,4 @@ def test_background_run_does_not_receive_unscoped_room_memories_or_history(apps)
         assert r_chat_hist.status_code == 200
         assert chat_secret in r_chat_hist.text
     finally:
-        # Stop the grid so no queued launches leak into other tests sharing the database
         s.post(f"/v1/grids/{grid_id}/stop", json={"actor": owner})

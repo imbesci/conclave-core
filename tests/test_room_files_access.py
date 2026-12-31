@@ -27,12 +27,18 @@ def test_room_files_search_does_not_leak_unreadable_artifact_text_status(apps):
 
     g_base, g_sec = f"rf_base_{t}", f"rf_sec_{t}"
     for gid in (g_base, g_sec):
-        s.post("/v1/groups", json={"group_id": gid, "display_name": gid, "allow_release": True}).raise_for_status()
+        s.post(
+            "/v1/groups", json={"group_id": gid, "display_name": gid, "allow_release": True}
+        ).raise_for_status()
     lbl_sec = p.post("/v1/labels:intern", json={"all_of": [g_base, g_sec], "any_of": []}).json()["label_id"]
 
     u1, u2 = f"rf_u1_{t}", f"rf_u2_{t}"
-    s.post("/v1/principals", json={"principal_id": u1, "display_name": "RF One", "groups": [g_base, g_sec]}).raise_for_status()
-    s.post("/v1/principals", json={"principal_id": u2, "display_name": "RF Two", "groups": [g_base]}).raise_for_status()
+    s.post(
+        "/v1/principals", json={"principal_id": u1, "display_name": "RF One", "groups": [g_base, g_sec]}
+    ).raise_for_status()
+    s.post(
+        "/v1/principals", json={"principal_id": u2, "display_name": "RF Two", "groups": [g_base]}
+    ).raise_for_status()
 
     room_a = s.post(
         "/v1/spaces",
@@ -43,7 +49,6 @@ def test_room_files_search_does_not_leak_unreadable_artifact_text_status(apps):
         json={"kind": "private", "name": f"RFB {t}", "created_by": u2, "members": [u2]},
     ).json()["space_id"]
 
-    # 1. Pre-join waiting file in room_a (epoch 1, before u2 joins)
     art_prejoin = s.post(
         f"/v1/spaces/{room_a}/uploads",
         json={
@@ -58,10 +63,8 @@ def test_room_files_search_does_not_leak_unreadable_artifact_text_status(apps):
         },
     ).json()["artifact_id"]
 
-    # u2 joins room_a at epoch 2
     s.post(f"/v1/spaces/{room_a}/members", json={"principal_id": u2, "added_by": u1}).raise_for_status()
 
-    # 2. Foreign-space waiting file in room_b
     art_foreign = s.post(
         f"/v1/spaces/{room_b}/uploads",
         json={
@@ -76,7 +79,6 @@ def test_room_files_search_does_not_leak_unreadable_artifact_text_status(apps):
         },
     ).json()["artifact_id"]
 
-    # 3. Same-room, current-epoch waiting file with restricted label u2 lacks
     art_restricted = s.post(
         f"/v1/spaces/{room_a}/uploads",
         json={
@@ -93,7 +95,6 @@ def test_room_files_search_does_not_leak_unreadable_artifact_text_status(apps):
     with _tx() as conn:
         conn.execute("update artifact set label_ids = %s where artifact_id = %s", ([lbl_sec], art_restricted))
 
-    # 4. Same-room, current-epoch readable waiting file
     art_readable = s.post(
         f"/v1/spaces/{room_a}/uploads",
         json={
@@ -108,8 +109,9 @@ def test_room_files_search_does_not_leak_unreadable_artifact_text_status(apps):
         },
     ).json()["artifact_id"]
 
-    # Start task in room_a at epoch 2 (u2 is member, so epoch 2 permitted labels lack lbl_sec and min_epoch = 2)
-    tid = s.post("/v1/tasks", json={"space_id": room_a, "requested_by": u1, "agent_role": role}).json()["task_id"]
+    tid = s.post("/v1/tasks", json={"space_id": room_a, "requested_by": u1, "agent_role": role}).json()[
+        "task_id"
+    ]
 
     for hidden_id, hidden_notice in (
         (art_foreign, f"FOREIGN_NOTICE_{t}"),
@@ -122,7 +124,6 @@ def test_room_files_search_does_not_leak_unreadable_artifact_text_status(apps):
         assert data == {"items": []}, f"Leaked status/notice for unreadable artifact {hidden_id}: {data}"
         assert hidden_notice not in r.text
 
-    # Readable same-room waiting artifact STILL reports its waiting state and notice
     r_ok = s.post(f"/v1/tasks/{tid}/room-files/search", json={"query": "", "artifact_id": art_readable})
     assert r_ok.status_code == 200
     assert r_ok.json()["items"] == []

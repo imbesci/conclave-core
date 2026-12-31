@@ -25,7 +25,12 @@ log = logging.getLogger("conclave.notifications")
 
 MAX_DECIDERS = 200
 KINDS = {
-    "message.posted", "comment.created", "approval.requested", "approval.advanced", "approval.decided", "task.finished",
+    "message.posted",
+    "comment.created",
+    "approval.requested",
+    "approval.advanced",
+    "approval.decided",
+    "task.finished",
 }
 _ACTIONS = {
     "actions.email_send": "send an email",
@@ -48,7 +53,9 @@ def action_words(tool: str) -> str:
 
 
 def principal_name(conn, principal_id: str) -> str:
-    row = conn.execute("select display_name from principal where principal_id = %s", (principal_id,)).fetchone()
+    row = conn.execute(
+        "select display_name from principal where principal_id = %s", (principal_id,)
+    ).fetchone()
     return row["display_name"] if row else "Someone"
 
 
@@ -70,7 +77,9 @@ def mentioned(text: str, people: list[dict]) -> list[str]:
         for target in {p["principal_id"], (p["display_name"] or "").strip()}:
             if not target or f"@{target.lower()}" not in low:
                 continue
-            for m in re.finditer(rf"(?<![\w.+@-])@{re.escape(target)}(?![\w@]|[.+@-]\w)", text, re.IGNORECASE):
+            for m in re.finditer(
+                rf"(?<![\w.+@-])@{re.escape(target)}(?![\w@]|[.+@-]\w)", text, re.IGNORECASE
+            ):
                 size, who = hits.get(m.start(), (0, set()))
                 if len(target) > size:
                     hits[m.start()] = (len(target), {p["principal_id"]})
@@ -97,9 +106,17 @@ def _on_message(conn, e: dict) -> None:
         label_ids=m["label_ids"] or [],
         source_message=m,
     )
-    author, room, link = _name(conn, m["author"]), m["space_name"], f"/spaces/{m['space_id']}/messages/{m['message_id']}"
+    author, room, link = (
+        _name(conn, m["author"]),
+        m["space_name"],
+        f"/spaces/{m['space_id']}/messages/{m['message_id']}",
+    )
     common: dict[str, Any] = {
-        "body": text[:400], "link": link, "space_id": m["space_id"], "epoch": eff_epoch, "label_ids": eff_labels,
+        "body": text[:400],
+        "link": link,
+        "space_id": m["space_id"],
+        "epoch": eff_epoch,
+        "label_ids": eff_labels,
     }
     source = {"message_id": m["message_id"], "thread_root_id": m["thread_root_id"], "actor": m["author"]}
     people: list[dict] = []
@@ -145,9 +162,14 @@ def _on_message(conn, e: dict) -> None:
             ),
         )
     notify(
-        conn, named, kind="mention", title=f"{author} mentioned you in {room}",
-        safe_title=f"{author} mentioned you in {room}", source=source,
-        dedupe_key=f"mention:{m['message_id']}", **common,
+        conn,
+        named,
+        kind="mention",
+        title=f"{author} mentioned you in {room}",
+        safe_title=f"{author} mentioned you in {room}",
+        source=source,
+        dedupe_key=f"mention:{m['message_id']}",
+        **common,
     )
     for pid, seen_at in already_read.items():
         conn.execute(
@@ -165,11 +187,16 @@ def _on_message(conn, e: dict) -> None:
             ).fetchall()
         ]
         notify(
-            conn, _can_read(conn, [p for p in in_thread if p not in (m["author"], *named)], eff_labels),
-            kind="reply", title=f"{author} replied to you in {room}",
-            safe_title=f"{author} replied to you in {room}", source=source,
-            dedupe_key=f"reply:{m['message_id']}", group_key=f"reply:{m['thread_root_id']}",
-            group_title=f"{{n}} new replies to you in {room}", **common,
+            conn,
+            _can_read(conn, [p for p in in_thread if p not in (m["author"], *named)], eff_labels),
+            kind="reply",
+            title=f"{author} replied to you in {room}",
+            safe_title=f"{author} replied to you in {room}",
+            source=source,
+            dedupe_key=f"reply:{m['message_id']}",
+            group_key=f"reply:{m['thread_root_id']}",
+            group_title=f"{{n}} new replies to you in {room}",
+            **common,
         )
 
 
@@ -196,7 +223,6 @@ def _on_comment(conn, e: dict) -> None:
             (c["series_id"], c["comment_id"]),
         ).fetchall()
     ]
-    # The review feature tells people it names itself; don't tell them twice about one comment.
     told = {
         r["principal_id"]
         for r in conn.execute(
@@ -206,19 +232,35 @@ def _on_comment(conn, e: dict) -> None:
             (c["space_id"], c["comment_id"], c["comment_id"]),
         ).fetchall()
     }
-    eff_epoch = min(int(c["epoch"]), int(c["file_epoch"]), int(c["root_epoch"]) if c["root_epoch"] is not None else int(c["epoch"]))
+    eff_epoch = min(
+        int(c["epoch"]),
+        int(c["file_epoch"]),
+        int(c["root_epoch"]) if c["root_epoch"] is not None else int(c["epoch"]),
+    )
     labels = sorted(set(c["label_ids"] or []) | set(c["file_labels"] or []) | set(c["root_labels"] or []))
     author = _name(conn, c["author"])
     where = "" if c["space_kind"] == "personal" else f" in {c['space_name']}"
     to = [p for p in ([owner] if owner else []) + earlier if p != c["author"] and p not in told]
     notify(
-        conn, _can_read(conn, to, labels), kind="comment", title=f"{author} commented on {c['file_name']}",
-        safe_title=f"{author} commented on a file{where}", body=c["body"][:400],
+        conn,
+        _can_read(conn, to, labels),
+        kind="comment",
+        title=f"{author} commented on {c['file_name']}",
+        safe_title=f"{author} commented on a file{where}",
+        body=c["body"][:400],
         link=f"/spaces/{c['space_id']}/artifacts/{c['artifact_id']}?comment={c['parent_comment_id'] or c['comment_id']}",
-        space_id=c["space_id"], epoch=eff_epoch,
-        label_ids=labels, dedupe_key=f"comment:{c['comment_id']}", group_key=f"comment:{c['series_id']}",
+        space_id=c["space_id"],
+        epoch=eff_epoch,
+        label_ids=labels,
+        dedupe_key=f"comment:{c['comment_id']}",
+        group_key=f"comment:{c['series_id']}",
         group_title=f"{{n}} new comments on {c['file_name']}",
-        source={"comment_id": c["comment_id"], "artifact_id": c["artifact_id"], "series_id": c["series_id"], "actor": c["author"]},
+        source={
+            "comment_id": c["comment_id"],
+            "artifact_id": c["artifact_id"],
+            "series_id": c["series_id"],
+            "actor": c["author"],
+        },
     )
 
 
@@ -235,12 +277,16 @@ def deciders(conn, a: dict) -> list[str]:
     """Everyone who may decide the approval's current stage."""
     stages, i = a["stages"] or [], int(a["current_stage"] or 0)
     stage = stages[i] if i < len(stages) else {}
-    ids = [a["approver"]] if stage.get("role", "requester") == "requester" else people_for(conn, stage, a["space_id"])
+    ids = (
+        [a["approver"]]
+        if stage.get("role", "requester") == "requester"
+        else people_for(conn, stage, a["space_id"])
+    )
     return [p for p in ids if can_decide_approval_stage(conn, a, p)[0]][:MAX_DECIDERS]
 
 
 def _last_decider(a: dict) -> str | None:
-    if not a["stages"]:  # one step, and only the person who asked may decide it
+    if not a["stages"]:
         return a["approver"] if a["status"] in ("approved", "declined") else None
     done = [s.get("decided_by") for s in a["stages"] if s.get("decided_by")]
     return done[-1] if done else None
@@ -362,49 +408,83 @@ def _on_approval(conn, e: dict) -> None:
     root = conn.execute("select * from task where task_id = %s", (a["task_id"],)).fetchone()
     space_meta = {"space_id": a["space_id"], "kind": a["space_kind"]}
     eff_epoch, labels, _rid = effective_thread_visibility(
-        conn, space_meta, epoch=int(a["epoch"]), label_ids=_context_label_set(conn, root) if root else [], task=root
+        conn,
+        space_meta,
+        epoch=int(a["epoch"]),
+        label_ids=_context_label_set(conn, root) if root else [],
+        task=root,
     )
     who = _last_decider(a)
     if a["status"] == "pending" and a["task_status"] == "running":
         stage = int(a["current_stage"] or 0)
         if stage:
-            settle_approval(conn, a, f"{_name(conn, who)} approved this step" if who else "Already decided", before_stage=stage)
+            settle_approval(
+                conn,
+                a,
+                f"{_name(conn, who)} approved this step" if who else "Already decided",
+                before_stage=stage,
+            )
         todo = action_words(a["tool"])
         members = {
             r["principal_id"]
-            for r in conn.execute("select principal_id from space_member where space_id = %s", (a["space_id"],)).fetchall()
+            for r in conn.execute(
+                "select principal_id from space_member where space_id = %s", (a["space_id"],)
+            ).fetchall()
         }
         summary = a["summary"] or {}
         to = ", ".join(str(x) for x in summary.get("to") or [])[:200]
-        about = " · ".join(x for x in (f"To: {to}" if to else "", str(summary.get("subject") or "")[:200]) if x)
+        about = " · ".join(
+            x for x in (f"To: {to}" if to else "", str(summary.get("subject") or "")[:200]) if x
+        )
         for pid in deciders(conn, a):
             inside = pid in members
             personal = a["space_kind"] == "personal"
             where = "" if personal or not inside else f" in {a['space_name']}"
             notify(
-                conn, [pid], kind="approval.waiting", severity="action",
-                title=f"The agent needs your approval to {todo}{where}" if inside else f"An approval is waiting for you: {todo}",
-                # Someone outside the room (Compliance, a division admin) reads the details in the approvals inbox,
-                # which decides what they may see. Here they get the title only.
-                body=about if inside else "", link=f"/inbox/{a['approval_id']}",
-                space_id=a["space_id"] if inside else None, epoch=eff_epoch if inside else None,
-                label_ids=labels if inside else [], dedupe_key=f"approval:{a['approval_id']}:{stage}",
+                conn,
+                [pid],
+                kind="approval.waiting",
+                severity="action",
+                title=f"The agent needs your approval to {todo}{where}"
+                if inside
+                else f"An approval is waiting for you: {todo}",
+                body=about if inside else "",
+                link=f"/inbox/{a['approval_id']}",
+                space_id=a["space_id"] if inside else None,
+                epoch=eff_epoch if inside else None,
+                label_ids=labels if inside else [],
+                dedupe_key=f"approval:{a['approval_id']}:{stage}",
                 source={"approval_id": a["approval_id"], "stage": stage},
             )
         return
-    words = {"approved": "Approved", "declined": "Declined", "expired": "Ran out of time"}.get(a["status"], "No longer needed")
-    settle_approval(conn, a, f"{words} by {_name(conn, who)}" if who and a["status"] in ("approved", "declined") else words)
+    words = {"approved": "Approved", "declined": "Declined", "expired": "Ran out of time"}.get(
+        a["status"], "No longer needed"
+    )
+    settle_approval(
+        conn,
+        a,
+        f"{words} by {_name(conn, who)}" if who and a["status"] in ("approved", "declined") else words,
+    )
     if a["status"] not in ("approved", "declined", "expired") or who == a["approver"]:
         return
     todo, room = action_words(a["tool"]), "" if a["space_kind"] == "personal" else f" in {a['space_name']}"
     title = (
-        f"Nobody approved the request to {todo}{room} in time" if a["status"] == "expired"
+        f"Nobody approved the request to {todo}{room} in time"
+        if a["status"] == "expired"
         else f"{_name(conn, who) if who else 'Someone'} {a['status']} the request to {todo}{room}"
     )
     notify(
-        conn, [a["approver"]], kind="approval.decided", title=title, body=str(a.get("decision_reason") or "")[:400],
-        link=f"/spaces/{a['space_id']}", space_id=a["space_id"], epoch=eff_epoch, label_ids=labels,
-        dedupe_key=f"approval:{a['approval_id']}:{a['status']}", source={"approval_id": a["approval_id"], "actor": who},
+        conn,
+        [a["approver"]],
+        kind="approval.decided",
+        title=title,
+        body=str(a.get("decision_reason") or "")[:400],
+        link=f"/spaces/{a['space_id']}",
+        space_id=a["space_id"],
+        epoch=eff_epoch,
+        label_ids=labels,
+        dedupe_key=f"approval:{a['approval_id']}:{a['status']}",
+        source={"approval_id": a["approval_id"], "actor": who},
     )
 
 
@@ -419,15 +499,17 @@ def _on_task(conn, e: dict) -> None:
     ).fetchone()
     if not t:
         return
-    # Where it was asked, when that was Teams.
     chat = (
-        {"provider": t["chat_provider"], "conversation_id": t["chat_conversation_id"],
-         "thread_ref": t["chat_thread_ref"], "binding_id": t["chat_binding_id"]}
+        {
+            "provider": t["chat_provider"],
+            "conversation_id": t["chat_conversation_id"],
+            "thread_ref": t["chat_thread_ref"],
+            "binding_id": t["chat_binding_id"],
+        }
         if t["chat_provider"]
         else None
     )
     direct_chat_bridge = bool(chat and not chat["binding_id"])
-    # If the room changed meanwhile, the answer went to the person's own workspace instead.
     m = conn.execute(
         """select m.message_id, m.space_id, m.epoch, m.label_ids, m.thread_root_id, s.name, s.kind
            from message m join space s using (space_id)
@@ -438,9 +520,6 @@ def _on_task(conn, e: dict) -> None:
         return
     redirected = bool(m and m["space_id"] != t["space_id"])
     in_thread = bool(m and m["thread_root_id"])
-    # Routine top-level same-room chat completions rely on per-chat unread dots rather than filling the inbox.
-    # Still notify for Teams DM replies, redirected answers (room changed mid-run -> personal workspace),
-    # thread answers (top-level room_counts ignores thread replies), and unwatched failures.
     if status == "done" and not direct_chat_bridge and not redirected and not in_thread:
         return
     watch_space = m["space_id"] if m else t["space_id"]
@@ -458,31 +537,49 @@ def _on_task(conn, e: dict) -> None:
     raw_labels = list(m["label_ids"]) if m else []
     if space_id == t["space_id"]:
         epoch, raw_labels, _rid = effective_thread_visibility(
-            conn, {"space_id": space_id, "kind": kind}, epoch=int(epoch), label_ids=raw_labels, task=t, source_message=m
+            conn,
+            {"space_id": space_id, "kind": kind},
+            epoch=int(epoch),
+            label_ids=raw_labels,
+            task=t,
+            source_message=m,
         )
     done = status == "done"
     plain = "Your answer is ready" if done else "Work you asked for didn’t finish"
     source: dict[str, Any] = {
-        "task_id": t["task_id"], "message_id": m["message_id"] if m else None,
+        "task_id": t["task_id"],
+        "message_id": m["message_id"] if m else None,
         "thread_root_id": m["thread_root_id"] if m else t.get("thread_root_id"),
     }
     if chat and not chat["binding_id"]:
-        source["chat"] = {"provider": chat["provider"], "conversation_id": chat["conversation_id"], "thread_ref": chat["thread_ref"]}
+        source["chat"] = {
+            "provider": chat["provider"],
+            "conversation_id": chat["conversation_id"],
+            "thread_ref": chat["thread_ref"],
+        }
     notify(
-        conn, [t["requested_by"]], kind="task.finished" if done else "task.failed",
-        # A personal session is named after the first thing asked in it, so its name is content.
+        conn,
+        [t["requested_by"]],
+        kind="task.finished" if done else "task.failed",
         title=f"{plain}: {name}" if kind == "personal" else f"{plain} in {name}",
         safe_title=plain if kind == "personal" else f"{plain} in {name}",
         body=f"You asked: {asked['prompt'][:300]}" if asked and asked["prompt"] else "",
         link=f"/spaces/{space_id}/messages/{m['message_id']}" if m else f"/spaces/{space_id}",
-        space_id=space_id, epoch=epoch, label_ids=raw_labels, dedupe_key=f"task:{t['task_id']}",
+        space_id=space_id,
+        epoch=epoch,
+        label_ids=raw_labels,
+        dedupe_key=f"task:{t['task_id']}",
         source=source,
     )
 
 
 _HANDLERS = {
-    "message.posted": _on_message, "comment.created": _on_comment, "approval.requested": _on_approval,
-    "approval.advanced": _on_approval, "approval.decided": _on_approval, "task.finished": _on_task,
+    "message.posted": _on_message,
+    "comment.created": _on_comment,
+    "approval.requested": _on_approval,
+    "approval.advanced": _on_approval,
+    "approval.decided": _on_approval,
+    "task.finished": _on_task,
 }
 
 

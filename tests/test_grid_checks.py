@@ -22,7 +22,10 @@ PAGES = {
     42: "consent of the Administrative Agent, which may not be unreasonably withheld.",
 }
 SHEET = [
-    {"heading": "Sheet: Debt · rows 1-3", "text": "Tranche | Amount | Leverage\nTerm Loan B | 250 | 4.5\n | 1,204 | "},
+    {
+        "heading": "Sheet: Debt · rows 1-3",
+        "text": "Tranche | Amount | Leverage\nTerm Loan B | 250 | 4.5\n | 1,204 | ",
+    },
     {"heading": "Sheet: Cash · rows 11-12", "text": "Opening | 57.4\nTerm Loan B | 12"},
 ]
 
@@ -33,7 +36,8 @@ class Pages(FileText):
     def __init__(self, chunks):
         super().__init__(None, "art_1")
         self.chunks = [
-            {"chunk_id": f"art_1#{i}", "page": None, "heading": "", **c, "ord": i} for i, c in enumerate(chunks)
+            {"chunk_id": f"art_1#{i}", "page": None, "heading": "", **c, "ord": i}
+            for i, c in enumerate(chunks)
         ]
 
     def page(self, page):
@@ -52,7 +56,13 @@ def col(answer_type="number", unit="", options=()):
 
 
 def ans(value, quote, page=None, sheet=None, confidence="high", **kw):
-    return {"stated": True, "value": value, "sources": [{"quote": quote, "page": page, "sheet": sheet}], "confidence": confidence, **kw}
+    return {
+        "stated": True,
+        "value": value,
+        "sources": [{"quote": quote, "page": page, "sheet": sheet}],
+        "confidence": confidence,
+        **kw,
+    }
 
 
 @pytest.mark.parametrize(
@@ -76,9 +86,18 @@ def test_answers_become_typed_values(raw, kind, unit, value, shown):
 
 @pytest.mark.parametrize(
     ("raw", "kind", "unit"),
-    [("about", "number", ""), ("1 or 2", "number", ""), ("30 days", "number", "months"), ("4.5x", "number", "%"),
-     ("03/04/2024", "date", ""), ("soon", "date", ""), ("maybe", "yes_no", ""), ("Other", "choice", ""), ("", "text", "")],
-)  # fmt: skip
+    [
+        ("about", "number", ""),
+        ("1 or 2", "number", ""),
+        ("30 days", "number", "months"),
+        ("4.5x", "number", "%"),
+        ("03/04/2024", "date", ""),
+        ("soon", "date", ""),
+        ("maybe", "yes_no", ""),
+        ("Other", "choice", ""),
+        ("", "text", ""),
+    ],
+)
 def test_an_unclear_answer_is_refused_with_a_reason(raw, kind, unit):
     with pytest.raises(ValueError, match=r"^(write|answer|pick)"):
         parse_answer(raw, kind, unit, ["Yes", "No"])
@@ -95,7 +114,9 @@ def test_a_right_answer_is_confirmed_and_a_wrong_page_put_right():
     out = check_answer(DOC, col(unit="x"), ans("4.50x", "exceed 4.50 to 1.00", page=11), task_id="t")
     assert (out.value, out.confidence, out.check_flag) == (4.5, "high", "")
     assert out.evidence[0]["page"] == 12 and any("page number was corrected" in r for r in out.reasons)
-    out = check_answer(DOC, col(unit="$m"), ans("250", "aggregate Commitments are $250,000,000", page=40), task_id="t")
+    out = check_answer(
+        DOC, col(unit="$m"), ans("250", "aggregate Commitments are $250,000,000", page=40), task_id="t"
+    )
     assert (out.confidence, out.check_flag) == ("high", "")
     out = check_answer(DOC, col("date"), ans("2024-03-04", "4th day of March, 2024", page=1), task_id="t")
     assert out.confidence == "high"
@@ -104,23 +125,37 @@ def test_a_right_answer_is_confirmed_and_a_wrong_page_put_right():
 
 
 def test_what_the_file_does_not_say_is_flagged_however_sure_the_agent_is():
-    out = check_answer(DOC, col(unit="x"), ans("4.50x", "Leverage shall never exceed 5.25 to 1.00", page=12), task_id="t")
+    out = check_answer(
+        DOC, col(unit="x"), ans("4.50x", "Leverage shall never exceed 5.25 to 1.00", page=12), task_id="t"
+    )
     assert (out.confidence, out.check_flag) == ("low", "Couldn't find this in the document")
     assert out.evidence[0]["missing"] is True
     out = check_answer(DOC, col(unit="x"), ans("5.25x", "exceed 4.50 to 1.00", page=12), task_id="t")
     assert (out.confidence, out.check_flag) == ("low", "The number isn't in the quoted words")
-    out = check_answer(DOC, col("yes_no"), {"stated": True, "value": "yes", "sources": [], "confidence": "high"}, task_id="t")
+    out = check_answer(
+        DOC, col("yes_no"), {"stated": True, "value": "yes", "sources": [], "confidence": "high"}, task_id="t"
+    )
     assert (out.confidence, out.check_flag) == ("low", "No supporting quote was given")
-    out = check_answer(DOC, col("text"), ans("Meridian, with $900 million", "Meridian Holdings LLC", page=1), task_id="t")
+    out = check_answer(
+        DOC, col("text"), ans("Meridian, with $900 million", "Meridian Holdings LLC", page=1), task_id="t"
+    )
     assert out.check_flag == "The figure isn't in the quoted words"
 
 
 def test_the_agents_doubt_lowers_confidence_and_never_raises_it():
-    out = check_answer(DOC, col(unit="x"), ans("4.5", "exceed 4.50 to 1.00", page=12, confidence="low"), task_id="t")
+    out = check_answer(
+        DOC, col(unit="x"), ans("4.5", "exceed 4.50 to 1.00", page=12, confidence="low"), task_id="t"
+    )
     assert out.confidence == "low" and out.check_flag == ""
     none = check_answer(DOC, col(), {"stated": False, "confidence": "high"}, task_id="t")
     assert (none.display, none.confidence) == ("Not stated", "medium")
-    cut = check_answer(DOC, col(), {"stated": False, "confidence": "high"}, task_id="t", notice="Pages 2,001 on were not read.")
+    cut = check_answer(
+        DOC,
+        col(),
+        {"stated": False, "confidence": "high"},
+        task_id="t",
+        notice="Pages 2,001 on were not read.",
+    )
     assert cut.confidence == "low" and "Pages 2,001 on" in cut.reasons[-1]
 
 
@@ -133,8 +168,11 @@ def test_the_cell_is_worked_out_from_the_sheet():
     out = check_answer(BOOK, col(unit="x"), ans("4.5", "Term Loan B | 250 | 4.5", sheet="Debt"), task_id="t")
     assert (out.evidence[0]["sheet"], out.evidence[0]["cell"]) == ("Debt", "C2")
     place = find_quote(BOOK, "1,204", sheet="Debt")
-    assert cell_of(place, "1,204") == ("Debt", "B3")  # an empty first cell keeps its place
-    assert cell_of(find_quote(BOOK, "Term Loan B | 12", sheet="Cash"), "Term Loan B | 12") == ("Cash", "A12:B12")
+    assert cell_of(place, "1,204") == ("Debt", "B3")
+    assert cell_of(find_quote(BOOK, "Term Loan B | 12", sheet="Cash"), "Term Loan B | 12") == (
+        "Cash",
+        "A12:B12",
+    )
 
 
 def test_flag_rules_compare_values():
@@ -144,7 +182,9 @@ def test_flag_rules_compare_values():
     assert rule_flag({"when": "above", "value": "6"}, False, None, num) == ""
     assert rule_flag({"when": "not_stated"}, False, None, num) == "Not stated in the document"
     date = col("date")
-    assert rule_flag({"when": "before", "value": "2027-06-30"}, True, "2026-01", date).startswith("Before 30 Jun 2027")
+    assert rule_flag({"when": "before", "value": "2027-06-30"}, True, "2026-01", date).startswith(
+        "Before 30 Jun 2027"
+    )
     assert rule_flag({"when": "after", "value": "2027-06-30"}, True, "2027", date) == ""
     assert rule_flag({"when": "contains", "value": "affiliate"}, True, ["Lenders", "Affiliates"], col("list"))
 
@@ -169,36 +209,49 @@ def test_questions_must_make_sense():
     ):
         with pytest.raises(ValueError):
             Question(**bad)
-    # Normal whitespace (tab, newline, carriage return) stays allowed in question text / guidance.
-    ok = Question(title="Margin", question="Line 1\nLine 2\t(bps)", answer_type="number", unit="bps", guidance="A\r\nB")
+    ok = Question(
+        title="Margin", question="Line 1\nLine 2\t(bps)", answer_type="number", unit="bps", guidance="A\r\nB"
+    )
     assert ok.unit == "bps" and "\n" in ok.question
-    assert len(STARTER_SETS) == 4 and all(len({q["title"] for q in s["questions"]}) == len(s["questions"]) for s in STARTER_SETS)
+    assert len(STARTER_SETS) == 4 and all(
+        len({q["title"] for q in s["questions"]}) == len(s["questions"]) for s in STARTER_SETS
+    )
 
 
 def test_bps_table_quotes_and_fractional_year_month_conversions_confirm_while_wrong_answers_flag():
     from session_svc import evidence, grid_questions
 
-    # Direct number_claims checks (without source)
     bps_claims = grid_questions.number_claims(350, "bps")
-    assert any(evidence.matching_figures(c, evidence.figures_in("Term Loan B | 350 | SOFR + 350")) for c in bps_claims)
+    assert any(
+        evidence.matching_figures(c, evidence.figures_in("Term Loan B | 350 | SOFR + 350"))
+        for c in bps_claims
+    )
     yr_claims = grid_questions.number_claims(1.5, "years")
-    assert any(evidence.matching_figures(c, evidence.figures_in("Initial maturity is 18 months from closing.")) for c in yr_claims)
+    assert any(
+        evidence.matching_figures(c, evidence.figures_in("Initial maturity is 18 months from closing."))
+        for c in yr_claims
+    )
 
-    doc = Pages([
-        {"page": 1, "text": "Term Loan B | 350 | SOFR + 350"},
-        {"page": 2, "text": "Applicable Margin is SOFR + 250 bps. Facility size is $350M. Closing fee is $350. Default rate is 350%."},
-        {"page": 3, "text": "Initial maturity is 18 months from closing."},
-        {"page": 4, "text": "Renewal term is 1.5 years."},
-        {"page": 5, "text": "Long-dated facility matures in 18 years."},
-        {"page": 6, "text": "Short extension is 1.5 months."},
-        {"page": 7, "text": "Facility size ($M) | 350"},
-    ])
+    doc = Pages(
+        [
+            {"page": 1, "text": "Term Loan B | 350 | SOFR + 350"},
+            {
+                "page": 2,
+                "text": "Applicable Margin is SOFR + 250 bps. Facility size is $350M. Closing fee is $350. Default rate is 350%.",
+            },
+            {"page": 3, "text": "Initial maturity is 18 months from closing."},
+            {"page": 4, "text": "Renewal term is 1.5 years."},
+            {"page": 5, "text": "Long-dated facility matures in 18 years."},
+            {"page": 6, "text": "Short extension is 1.5 months."},
+            {"page": 7, "text": "Facility size ($M) | 350"},
+        ]
+    )
 
-    # Valid bps quotes (table row without bps suffix) are NOT flagged
-    ok_bps = check_answer(doc, col(unit="bps"), ans("350", "Term Loan B | 350 | SOFR + 350", page=1), task_id="t")
+    ok_bps = check_answer(
+        doc, col(unit="bps"), ans("350", "Term Loan B | 350 | SOFR + 350", page=1), task_id="t"
+    )
     assert (ok_bps.confidence, ok_bps.check_flag) == ("high", "")
 
-    # Wrong bps answers MUST still be flagged (wrong bps, $350M facility, $350 fee, 350% rate, ($M) table header)
     for bad_quote, pg in (
         ("Applicable Margin is SOFR + 250 bps", 2),
         ("Facility size is $350M", 2),
@@ -207,57 +260,89 @@ def test_bps_table_quotes_and_fractional_year_month_conversions_confirm_while_wr
         ("Facility size ($M) | 350", 7),
     ):
         bad_bps = check_answer(doc, col(unit="bps"), ans("350", bad_quote, page=pg), task_id="t")
-        assert bad_bps.check_flag == "The number isn't in the quoted words", f"expected flag for {bad_quote!r}: {bad_bps}"
+        assert bad_bps.check_flag == "The number isn't in the quoted words", (
+            f"expected flag for {bad_quote!r}: {bad_bps}"
+        )
 
-    # Valid fractional year <-> month conversions (1.5 years <-> 18 months) are NOT flagged
-    ok_yr = check_answer(doc, col(unit="years"), ans("1.5", "Initial maturity is 18 months from closing", page=3), task_id="t")
+    ok_yr = check_answer(
+        doc, col(unit="years"), ans("1.5", "Initial maturity is 18 months from closing", page=3), task_id="t"
+    )
     assert (ok_yr.confidence, ok_yr.check_flag) == ("high", "")
     ok_mo = check_answer(doc, col(unit="months"), ans("18", "Renewal term is 1.5 years", page=4), task_id="t")
     assert (ok_mo.confidence, ok_mo.check_flag) == ("high", "")
 
-    # Wrong month / year answers MUST still be flagged (1.5 years vs 18 years; 18 months vs 1.5 months; 2 years vs 18 months; 24 months vs 1.5 years)
-    bad_yr_unit = check_answer(doc, col(unit="years"), ans("1.5", "Long-dated facility matures in 18 years", page=5), task_id="t")
+    bad_yr_unit = check_answer(
+        doc, col(unit="years"), ans("1.5", "Long-dated facility matures in 18 years", page=5), task_id="t"
+    )
     assert bad_yr_unit.check_flag == "The number isn't in the quoted words"
-    bad_mo_unit = check_answer(doc, col(unit="months"), ans("18", "Short extension is 1.5 months", page=6), task_id="t")
+    bad_mo_unit = check_answer(
+        doc, col(unit="months"), ans("18", "Short extension is 1.5 months", page=6), task_id="t"
+    )
     assert bad_mo_unit.check_flag == "The number isn't in the quoted words"
-    bad_yr_val = check_answer(doc, col(unit="years"), ans("2", "Initial maturity is 18 months from closing", page=3), task_id="t")
+    bad_yr_val = check_answer(
+        doc, col(unit="years"), ans("2", "Initial maturity is 18 months from closing", page=3), task_id="t"
+    )
     assert bad_yr_val.check_flag == "The number isn't in the quoted words"
-    bad_mo_val = check_answer(doc, col(unit="months"), ans("24", "Renewal term is 1.5 years", page=4), task_id="t")
+    bad_mo_val = check_answer(
+        doc, col(unit="months"), ans("24", "Renewal term is 1.5 years", page=4), task_id="t"
+    )
     assert bad_mo_val.check_flag == "The number isn't in the quoted words"
 
 
 def test_grid_checks_parenthetical_prose_and_large_sheet_headers():
     """W-1 / W-2: positive parenthetical prose confirms without flags, and sheet scale headers travel to cell_of
     and to rows in later chunks of large sheets."""
-    prose = Pages([
-        {
-            "page": 1,
-            "text": "The borrower maintains a Revolving Credit Facility ($150M) with a commitment fee (50 bps) and covenant headroom (12.4%).",
-        }
-    ])
-    ok_rcf = check_answer(prose, col(unit="$M"), ans("150", "Revolving Credit Facility ($150M)", page=1), task_id="t")
+    prose = Pages(
+        [
+            {
+                "page": 1,
+                "text": "The borrower maintains a Revolving Credit Facility ($150M) with a commitment fee (50 bps) and covenant headroom (12.4%).",
+            }
+        ]
+    )
+    ok_rcf = check_answer(
+        prose, col(unit="$M"), ans("150", "Revolving Credit Facility ($150M)", page=1), task_id="t"
+    )
     assert (ok_rcf.confidence, ok_rcf.check_flag) == ("high", "")
-    ok_hdrm = check_answer(prose, col(unit="%"), ans("12.4", "covenant headroom (12.4%)", page=1), task_id="t")
+    ok_hdrm = check_answer(
+        prose, col(unit="%"), ans("12.4", "covenant headroom (12.4%)", page=1), task_id="t"
+    )
     assert (ok_hdrm.confidence, ok_hdrm.check_flag) == ("high", "")
 
-    # Single-chunk tab-delimited sheet: pinpoints C3, not row label A3.
-    one_sheet = Pages([
-        {
-            "heading": "Sheet: Income Statement (rows 1–50)",
-            "text": "Income Statement ($ in millions)\nMetric\tFY2024\tFY2025\nRevenue\t310.0\t344.0",
-        }
-    ])
-    chk_one = check_answer(one_sheet, col(unit="$M"), ans("344", "Revenue\t310.0\t344.0", sheet="Income Statement"), task_id="t")
-    assert chk_one.check_flag == "" and chk_one.evidence[0]["sheet"] == "Income Statement" and chk_one.evidence[0]["cell"] == "C3"
+    one_sheet = Pages(
+        [
+            {
+                "heading": "Sheet: Income Statement (rows 1–50)",
+                "text": "Income Statement ($ in millions)\nMetric\tFY2024\tFY2025\nRevenue\t310.0\t344.0",
+            }
+        ]
+    )
+    chk_one = check_answer(
+        one_sheet, col(unit="$M"), ans("344", "Revenue\t310.0\t344.0", sheet="Income Statement"), task_id="t"
+    )
+    assert (
+        chk_one.check_flag == ""
+        and chk_one.evidence[0]["sheet"] == "Income Statement"
+        and chk_one.evidence[0]["cell"] == "C3"
+    )
 
-    # Multi-chunk sheet: header in chunk 0 (rows 1-50), quoted row in chunk 3 (rows 151-200).
-    big_sheet = Pages([
-        {"heading": "Sheet: Income Statement (rows 1–50)", "text": "Income Statement ($ in millions)\nMetric\tFY2024\tFY2025\nGross Profit\t180.0\t205.0"},
-        {"heading": "Sheet: Income Statement (rows 51–100)", "text": "OpEx\t50.0\t55.0"},
-        {"heading": "Sheet: Income Statement (rows 101–150)", "text": "D&A\t20.0\t22.0"},
-        {"heading": "Sheet: Income Statement (rows 151–200)", "text": "Revenue\t310.0\t344.0\nAdjusted EBITDA\t74.5\t84.0"},
-    ])
-    chk_big = check_answer(big_sheet, col(unit="$M"), ans("344", "Revenue\t310.0\t344.0", sheet="Income Statement"), task_id="t")
+    big_sheet = Pages(
+        [
+            {
+                "heading": "Sheet: Income Statement (rows 1–50)",
+                "text": "Income Statement ($ in millions)\nMetric\tFY2024\tFY2025\nGross Profit\t180.0\t205.0",
+            },
+            {"heading": "Sheet: Income Statement (rows 51–100)", "text": "OpEx\t50.0\t55.0"},
+            {"heading": "Sheet: Income Statement (rows 101–150)", "text": "D&A\t20.0\t22.0"},
+            {
+                "heading": "Sheet: Income Statement (rows 151–200)",
+                "text": "Revenue\t310.0\t344.0\nAdjusted EBITDA\t74.5\t84.0",
+            },
+        ]
+    )
+    chk_big = check_answer(
+        big_sheet, col(unit="$M"), ans("344", "Revenue\t310.0\t344.0", sheet="Income Statement"), task_id="t"
+    )
     assert chk_big.check_flag == "" and chk_big.evidence[0]["cell"] == "C151"
 
 
@@ -319,24 +404,39 @@ def test_a4_same_currency_or_no_currency_is_accepted(raw, unit, value, shown):
 
 
 def test_a4_check_answer_refuses_wrong_currency_and_flags_quoted_other_currency():
-    doc = Pages([
-        {"page": 1, "text": "The aggregate Commitments are €250,000,000 (EUR 250 million)."},
-        {"page": 2, "text": "The Canadian Tranche is C$250 million and the US Tranche is US$250 million."},
-        {"page": 3, "text": "European Holdings (€ in millions)\n| Metric | FY2025 |\n| --- | --- |\n| Revenue | 250 |"},
-        {"page": 4, "text": "Summary (in millions)\n| Metric | FY2025 |\n| --- | --- |\n| Revenue | 250 |"},
-    ])
-    # Refused when the answer itself carries another currency.
+    doc = Pages(
+        [
+            {"page": 1, "text": "The aggregate Commitments are €250,000,000 (EUR 250 million)."},
+            {
+                "page": 2,
+                "text": "The Canadian Tranche is C$250 million and the US Tranche is US$250 million.",
+            },
+            {
+                "page": 3,
+                "text": "European Holdings (€ in millions)\n| Metric | FY2025 |\n| --- | --- |\n| Revenue | 250 |",
+            },
+            {
+                "page": 4,
+                "text": "Summary (in millions)\n| Metric | FY2025 |\n| --- | --- |\n| Revenue | 250 |",
+            },
+        ]
+    )
     with pytest.raises(ValueError, match=r"EUR"):
         check_answer(doc, col(unit="$m"), ans("€250m", "Commitments are €250,000,000", page=1), task_id="t")
     with pytest.raises(ValueError, match=r"CAD"):
-        check_answer(doc, col(unit="$m"), ans("C$250m", "Canadian Tranche is C$250 million", page=2), task_id="t")
+        check_answer(
+            doc, col(unit="$m"), ans("C$250m", "Canadian Tranche is C$250 million", page=2), task_id="t"
+        )
 
-    # Stripping the currency symbol in value="250" cannot pass as high confidence when quote is in EUR or CAD.
-    eur_chk = check_answer(doc, col(unit="$m"), ans("250", "Commitments are €250,000,000", page=1), task_id="t")
+    eur_chk = check_answer(
+        doc, col(unit="$m"), ans("250", "Commitments are €250,000,000", page=1), task_id="t"
+    )
     assert eur_chk.confidence == "low"
     assert "in another currency" in eur_chk.check_flag.casefold()
 
-    cad_chk = check_answer(doc, col(unit="$m"), ans("250", "Canadian Tranche is C$250 million", page=2), task_id="t")
+    cad_chk = check_answer(
+        doc, col(unit="$m"), ans("250", "Canadian Tranche is C$250 million", page=2), task_id="t"
+    )
     assert cad_chk.confidence == "low"
     assert "in another currency" in cad_chk.check_flag.casefold()
 
@@ -344,12 +444,17 @@ def test_a4_check_answer_refuses_wrong_currency_and_flags_quoted_other_currency(
     assert tbl_chk.confidence == "low"
     assert "in another currency" in tbl_chk.check_flag.casefold()
 
-    # Matching currency or currency-less source still confirms cleanly.
-    usd_chk = check_answer(doc, col(unit="$m"), ans("250", "US Tranche is US$250 million", page=2), task_id="t")
+    usd_chk = check_answer(
+        doc, col(unit="$m"), ans("250", "US Tranche is US$250 million", page=2), task_id="t"
+    )
     assert (usd_chk.confidence, usd_chk.check_flag) == ("high", "")
-    cad_ok = check_answer(doc, col(unit="C$m"), ans("250", "Canadian Tranche is C$250 million", page=2), task_id="t")
+    cad_ok = check_answer(
+        doc, col(unit="C$m"), ans("250", "Canadian Tranche is C$250 million", page=2), task_id="t"
+    )
     assert (cad_ok.confidence, cad_ok.check_flag) == ("high", "")
-    cad_bad = check_answer(doc, col(unit="C$m"), ans("250", "US Tranche is US$250 million", page=2), task_id="t")
+    cad_bad = check_answer(
+        doc, col(unit="C$m"), ans("250", "US Tranche is US$250 million", page=2), task_id="t"
+    )
     assert cad_bad.confidence == "low" and "in another currency" in cad_bad.check_flag.casefold()
     bare_ok = check_answer(doc, col(unit="$m"), ans("250", "| Revenue | 250 |", page=4), task_id="t")
     assert (bare_ok.confidence, bare_ok.check_flag) == ("high", "")
@@ -364,10 +469,12 @@ def test_a9_grid_parses_and_checks_covenant_ratio_wording():
     for bad in ("10 to 12", "5:30 pm", "1:1 meeting", "2024 to 2025"):
         with pytest.raises(ValueError, match=r"^write "):
             parse_answer(bad, "number", "x")
-    doc = Pages([
-        {"page": 1, "text": "Leverage Ratio shall not exceed 6.50 to 1.00."},
-        {"page": 2, "text": "Maximum Net Leverage is 6.50:1.00 and Interest Coverage is 2.50 : 1.0."},
-    ])
+    doc = Pages(
+        [
+            {"page": 1, "text": "Leverage Ratio shall not exceed 6.50 to 1.00."},
+            {"page": 2, "text": "Maximum Net Leverage is 6.50:1.00 and Interest Coverage is 2.50 : 1.0."},
+        ]
+    )
     for val, quote, pg in (
         ("6.50x", "exceed 6.50 to 1.00", 1),
         ("6.50 to 1.00", "exceed 6.50 to 1.00", 1),

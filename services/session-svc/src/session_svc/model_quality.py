@@ -2,11 +2,11 @@
 
 from __future__ import annotations
 
-MIN_PEOPLE = 3  # a group with fewer people asking could show what one of them was doing
+MIN_PEOPLE = 3
 MIN_ANSWERS = 5
-FEW_ANSWERS = 20  # shown, but called out as a small sample
+FEW_ANSWERS = 20
 FEW_CLAIMS = 50
-PERIODS = (7, 30, 90, 365)  # fixed, so nobody can subtract two nearly equal periods to single out one answer
+PERIODS = (7, 30, 90, 365)
 
 
 def model_quality(conn, days: int) -> dict:

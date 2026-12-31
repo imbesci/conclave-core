@@ -25,11 +25,25 @@ def world(cf):
     ann = cf.principal("ann", groups=[credit, deal])
     bob = cf.principal("bob", groups=[credit])
     role = cf.uid("lead")
-    ok(cf.s.post("/v1/agent-definitions", json={
-        "role": role, "version": 1, "tools": ["store1.search", "docs.read", "sandbox.*", "actions.email_send"],
-    }))  # fmt: skip
+    ok(
+        cf.s.post(
+            "/v1/agent-definitions",
+            json={
+                "role": role,
+                "version": 1,
+                "tools": ["store1.search", "docs.read", "sandbox.*", "actions.email_send"],
+            },
+        )
+    )
     room = cf.space(ann, [bob])
-    return {"ann": ann, "bob": bob, "role": role, "room": room, "credit": cf.label([credit]), "deal": cf.label([deal])}
+    return {
+        "ann": ann,
+        "bob": bob,
+        "role": role,
+        "room": room,
+        "credit": cf.label([credit]),
+        "deal": cf.label([deal]),
+    }
 
 
 def lead(cf, w, room=None, who=None):
@@ -37,7 +51,9 @@ def lead(cf, w, room=None, who=None):
 
 
 def child(cf, w, parent, **extra):
-    return ok(cf.s.post("/v1/tasks", json={"agent_role": w["role"], "parent_task_id": parent, **extra}))["task_id"]
+    return ok(cf.s.post("/v1/tasks", json={"agent_role": w["role"], "parent_task_id": parent, **extra}))[
+        "task_id"
+    ]
 
 
 def status(cf, task):
@@ -46,10 +62,17 @@ def status(cf, task):
 
 def ask(cf, task):
     """An approval this task is waiting for."""
-    return ok(cf.s.post("/v1/approvals", json={
-        "task_id": task, "tool": "actions.email_send", "args_digest": f"sha256:{uuid.uuid4().hex}",
-        "summary": {"action": "Send email", "to": ["x@example.com"], "subject": "s"},
-    }))["approval_id"]  # fmt: skip
+    return ok(
+        cf.s.post(
+            "/v1/approvals",
+            json={
+                "task_id": task,
+                "tool": "actions.email_send",
+                "args_digest": f"sha256:{uuid.uuid4().hex}",
+                "summary": {"action": "Send email", "to": ["x@example.com"], "subject": "s"},
+            },
+        )
+    )["approval_id"]
 
 
 def background(cf, w, **extra):
@@ -59,7 +82,13 @@ def background(cf, w, **extra):
 
     with db.tx() as conn:
         return _create_task_in_tx(
-            conn, agent_role=w["role"], space_id=w["room"], requested_by=w["ann"], purpose="subagent_test", purpose_ref="1", **extra
+            conn,
+            agent_role=w["role"],
+            space_id=w["room"],
+            requested_by=w["ann"],
+            purpose="subagent_test",
+            purpose_ref="1",
+            **extra,
         )["task_id"]
 
 
@@ -73,7 +102,14 @@ def stream(cf, task, text, seq=1, kind="token", **extra):
 
 def step(cf, task, step_id, status="running", **extra):
     """One step of an agent, as the harness reports it."""
-    body = {"kind": "activity", "step_id": step_id, "tool": "docs.read", "label": f"Step {step_id}", "status": status, **extra}
+    body = {
+        "kind": "activity",
+        "step_id": step_id,
+        "tool": "docs.read",
+        "label": f"Step {step_id}",
+        "status": status,
+        **extra,
+    }
     return ok(cf.s.post(f"/v1/tasks/{task}/stream", json=body))
 
 
@@ -85,9 +121,6 @@ def draft(room, task):
 
 def mint(cf, task, tool):
     return cf.b.post("/v1/task-tokens", json={"task_id": task, "tool": tool})
-
-
-# --- 1. A subagent that ends leaves its lead alone -------------------------------------------------------------------
 
 
 @pytest.mark.parametrize("ended", ["done", "failed", "cancelled"])
@@ -106,7 +139,11 @@ def test_a_subagent_that_ends_leaves_the_leads_live_answer_running(cf, world, mo
     assert "status" not in heard, "the room must not be told that the run ended"
     got = cf.sql("select status, ended_at, usage from task where task_id = %s", one)[0]
     assert got["status"] == ended and got["ended_at"] and got["usage"] == {"input": 7}
-    assert (approval(cf, mine), approval(cf, theirs), approval(cf, roots)) == ("cancelled", "pending", "pending")
+    assert (approval(cf, mine), approval(cf, theirs), approval(cf, roots)) == (
+        "cancelled",
+        "pending",
+        "pending",
+    )
     assert status(cf, root)["status"] == status(cf, other)["status"] == "running"
 
     assert "ignored" not in stream(cf, root, "before and after", 2)
@@ -126,11 +163,19 @@ def test_the_words_of_a_subagent_start_no_live_answer():
     from session_svc.live import LiveHub
 
     hub = LiveHub()
-    said = {"type": "stream", "space_id": "s1", "task_id": "root", "agent_task_id": "kid", "parent_task_id": "root"}
+    said = {
+        "type": "stream",
+        "space_id": "s1",
+        "task_id": "root",
+        "agent_task_id": "kid",
+        "parent_task_id": "root",
+    }
     for kind in ("token", "thinking", "writing", "snapshot"):
         assert not hub._apply_to_draft_locked({**said, "kind": kind, "seq": 1, "delta": "mine"})
     assert "root" not in hub._drafts.get("s1", {})
-    assert hub._apply_to_draft_locked({**said, "kind": "activity", "step_id": "s1", "tool": "docs.read", "status": "running"})
+    assert hub._apply_to_draft_locked(
+        {**said, "kind": "activity", "step_id": "s1", "tool": "docs.read", "status": "running"}
+    )
     assert "root" in hub._drafts["s1"]
 
 
@@ -140,7 +185,9 @@ def test_a_snapshot_says_what_time_it_is_for_the_server():
     from session_svc.live import LiveHub
 
     hub = LiveHub()
-    hub._apply_to_draft_locked({"type": "stream", "space_id": "s1", "task_id": "root", "kind": "token", "seq": 1, "delta": "Hi"})
+    hub._apply_to_draft_locked(
+        {"type": "stream", "space_id": "s1", "task_id": "root", "kind": "token", "seq": 1, "delta": "Hi"}
+    )
     before = datetime.now(UTC)
     (snap,) = hub.active_snapshots("s1")
     assert before <= datetime.fromisoformat(snap["server_time"]) <= datetime.now(UTC)
@@ -170,19 +217,34 @@ def test_only_the_steps_of_a_subagent_reach_the_live_answer(cf, world, published
         assert got == {"ignored": True, "reason": "child_stream_activity_only"}
     assert published == [] and draft(room, root).snapshot() == before
 
-    ok(cf.s.post(f"/v1/tasks/{kid}/stream", json={
-        "kind": "activity", "seq": 90, "role": "analyst", "step_id": "s1", "tool": "docs.read", "label": "Read the filing",
-        "agent_task_id": "t_forged", "parent_task_id": "t_forged", "child_task_id": "t_forged",
-    }))  # fmt: skip
+    ok(
+        cf.s.post(
+            f"/v1/tasks/{kid}/stream",
+            json={
+                "kind": "activity",
+                "seq": 90,
+                "role": "analyst",
+                "step_id": "s1",
+                "tool": "docs.read",
+                "label": "Read the filing",
+                "agent_task_id": "t_forged",
+                "parent_task_id": "t_forged",
+                "child_task_id": "t_forged",
+            },
+        )
+    )
     after = draft(room, root).snapshot()
     kept = ("role", "phase", "writing", "seq", "text", "thinking")
     assert {k: after[k] for k in kept} == {k: before[k] for k in kept}
     assert before["writing"] and before["phase"] == "writing" and before["seq"] == 7
     (seen,) = after["activities"]
     assert (seen["agent_task_id"], seen["parent_task_id"]) == (kid, root) and "child_task_id" not in seen
-    assert (published[0]["task_id"], published[0]["agent_task_id"], published[0]["parent_task_id"]) == (root, kid, root)
+    assert (published[0]["task_id"], published[0]["agent_task_id"], published[0]["parent_task_id"]) == (
+        root,
+        kid,
+        root,
+    )
 
-    # The lead goes on where it was.
     assert "ignored" not in stream(cf, root, "The answer, longer", 8)
     assert draft(room, root).text == "The answer, longer"
 
@@ -205,21 +267,37 @@ def test_the_live_answer_says_how_each_subagent_stands(cf, world):
     brief = {"tool": "delegate.analyst", "args_preview": "Compare the margins"}
     step(cf, root, "d1", child_task_id=one, **brief)
     step(cf, root, "d2", "waiting", child_task_id=two, tool="delegate.researcher", detail="Queued")
-    assert subs()[one] | {"task_id": one, "parent_task_id": root, "role": "analyst", "status": "running", "step_count": 0,
-                          "brief": "Compare the margins"} == subs()[one]  # fmt: skip
+    assert (
+        subs()[one]
+        | {
+            "task_id": one,
+            "parent_task_id": root,
+            "role": "analyst",
+            "status": "running",
+            "step_count": 0,
+            "brief": "Compare the margins",
+        }
+        == subs()[one]
+    )
     assert (subs()[two]["status"], subs()[two]["detail"]) == ("waiting", "Queued")
 
     step(cf, one, "s1", role="analyst")
     step(cf, one, "s1", "done", role="analyst")
     step(cf, one, "s2", "waiting", role="analyst")
-    assert (subs()[one]["status"], subs()[one]["step_count"], subs()[one]["last_step_label"]) == ("waiting", 2, "Step s2")
+    assert (subs()[one]["status"], subs()[one]["step_count"], subs()[one]["last_step_label"]) == (
+        "waiting",
+        2,
+        "Step s2",
+    )
     step(cf, one, "s3", role="analyst")
     assert subs()[one]["status"] == "running", "one of its steps waits and another goes on"
 
     stream(cf, root, "so far", 3)
     ok(cf.s.post(f"/v1/tasks/{one}/status", json={"status": "failed"}))
     live = draft(room, root)
-    assert (live.text, live.phase, live.seq) == ("so far", "token", 3), "the end of a subagent leaves the answer alone"
+    assert (live.text, live.phase, live.seq) == ("so far", "token", 3), (
+        "the end of a subagent leaves the answer alone"
+    )
     assert subs()[one]["status"] == "failed" and subs()[two]["status"] == "waiting"
     step(cf, root, "d1", "running", child_task_id=one, **brief)
     assert subs()[one]["status"] == "failed", "a late frame doesn't bring it back"
@@ -254,7 +332,9 @@ def test_a_step_can_only_name_a_subagent_of_its_own_run(cf, world, published):
         assert "ignored" not in step(cf, root, "d1", tool="delegate.analyst", child_task_id=named)
         assert published[-1]["child_task_id"] is None
     live = draft(room, root)
-    assert not live.subagents and [a["step_id"] for a in live.activities] == ["d1"], "the step itself is shown"
+    assert not live.subagents and [a["step_id"] for a in live.activities] == ["d1"], (
+        "the step itself is shown"
+    )
     assert "child_task_id" not in live.activities[0]
     step(cf, root, "d1", tool="delegate.analyst", child_task_id=mine)
     assert published[-1]["child_task_id"] == mine and list(live.subagents) == [mine]
@@ -292,9 +372,11 @@ def heard(room, viewers, act, until):
 def test_who_may_not_see_a_subagents_steps_does_not_hear_that_it_ended(cf, world):
     room, root = world["room"], lead(cf, world)
     kid, marker = child(cf, world, root), cf.uid("marker")
-    # The subagent reads something of the deal team's. Bob is in the room but not on the team.
     cf.sql(
-        "insert into read_log (task_id, root_task_id, label_id, server) values (%s, %s, %s, 'store1')", kid, root, world["deal"]
+        "insert into read_log (task_id, root_task_id, label_id, server) values (%s, %s, %s, 'store1')",
+        kid,
+        root,
+        world["deal"],
     )
 
     def act():
@@ -303,7 +385,11 @@ def test_who_may_not_see_a_subagents_steps_does_not_hear_that_it_ended(cf, world
         stream(cf, lead(cf, world), marker)
 
     ann, bob = heard(room, [world["ann"], world["bob"]], act, marker)
-    of_run = [(e["kind"], e.get("agent_task_id") or e.get("child_task_id"), e["status"]) for e in ann if e.get("task_id") == root]
+    of_run = [
+        (e["kind"], e.get("agent_task_id") or e.get("child_task_id"), e["status"])
+        for e in ann
+        if e.get("task_id") == root
+    ]
     assert of_run == [("activity", kid, "running"), ("subagent", kid, "failed")]
     assert marker in json.dumps(bob)
     assert root not in json.dumps(bob) and kid not in json.dumps(bob)
@@ -323,12 +409,21 @@ def test_other_replicas_hear_of_a_subagents_steps_and_its_end(cf, world):
         other.start_pg_listener(lambda: psycopg.connect(url, autocommit=True, application_name=name))
         try:
             deadline = time.monotonic() + 10
-            while not cf.sql("select 1 from pg_stat_activity where application_name = %s and query like 'listen%%'", name):
+            while not cf.sql(
+                "select 1 from pg_stat_activity where application_name = %s and query like 'listen%%'", name
+            ):
                 assert time.monotonic() < deadline, "it never listened"
                 await asyncio.sleep(0.02)
 
             def act():
-                step(cf, root, "d1", tool="delegate.analyst", child_task_id=kid, args_preview="Compare the margins")
+                step(
+                    cf,
+                    root,
+                    "d1",
+                    tool="delegate.analyst",
+                    child_task_id=kid,
+                    args_preview="Compare the margins",
+                )
                 step(cf, kid, "s1", role="analyst")
                 step(cf, kid, "s1", "failed", role="analyst", detail=long, error=long)
                 ok(cf.s.post(f"/v1/tasks/{kid}/status", json={"status": "failed"}))
@@ -344,18 +439,27 @@ def test_other_replicas_hear_of_a_subagents_steps_and_its_end(cf, world):
 
     frames = asyncio.run(run())
     assert [(e["kind"], e.get("agent_task_id"), e.get("child_task_id"), e["status"]) for e in frames] == [
-        ("activity", root, kid, "running"), ("activity", kid, None, "running"),
-        ("activity", kid, None, "failed"), ("subagent", None, kid, "failed"),
-    ]  # fmt: skip
+        ("activity", root, kid, "running"),
+        ("activity", kid, None, "running"),
+        ("activity", kid, None, "failed"),
+        ("subagent", None, kid, "failed"),
+    ]
     assert (frames[2]["detail"], frames[2]["error"]) == (long, long)
     assert [e.get("step_count") for e in frames] == [None, 1, 1, None], "the same step isn't counted twice"
     spilled = cf.sql("select payload from live_frame_spillover where space_id = %s", room)
-    assert [r["payload"]["agent_task_id"] for r in spilled] == [kid], "the large one didn't fit in a notification"
+    assert [r["payload"]["agent_task_id"] for r in spilled] == [kid], (
+        "the large one didn't fit in a notification"
+    )
 
     live = other._drafts[room][root]
-    assert [(a["agent_task_id"], a["status"]) for a in live.activities] == [(root, "running"), (kid, "failed")]
+    assert [(a["agent_task_id"], a["status"]) for a in live.activities] == [
+        (root, "running"),
+        (kid, "failed"),
+    ]
     assert (live.subagents[kid]["status"], live.subagents[kid]["brief"]) == ("failed", "Compare the margins")
-    assert frames[-1]["subagent"] == live.subagents[kid] == draft(room, root).subagents[kid], "the same on every replica"
+    assert frames[-1]["subagent"] == live.subagents[kid] == draft(room, root).subagents[kid], (
+        "the same on every replica"
+    )
     assert {e["run_started_at"] for e in frames} == {live.started_at} == {draft(room, root).started_at}
 
 
@@ -365,7 +469,12 @@ def test_busy_subagents_never_push_out_each_others_steps():
     live = TaskStreamDraft(task_id="root", space_id="s", epoch=1, role="lead")
 
     def add(agent, n):
-        event = {"step_id": f"s{n}", "tool": "docs.read", "agent_task_id": agent, "parent_task_id": agent != "root" and "root"}
+        event = {
+            "step_id": f"s{n}",
+            "tool": "docs.read",
+            "agent_task_id": agent,
+            "parent_task_id": agent != "root" and "root",
+        }
         live.add_activity(event, from_subagent=agent != "root")
 
     def steps(agent):
@@ -400,15 +509,20 @@ def test_ending_the_lead_ends_the_live_answer_and_everything_under_it(cf, world)
     assert draft(room, root) is None
 
 
-# --- 2/3. Its own Python session --------------------------------------------------------------------------------------
-
-
 def scope(cf, task, labels=()):
     return ok(cf.s.post(f"/v1/tasks/{task}/sandbox-scope", json={"label_ids": list(labels)}))
 
 
 def alive(cf, sc):
-    keys = ("space_id", "epoch", "thread_root_id", "root_task_id", "background", "session_kind", "owner_task_id")
+    keys = (
+        "space_id",
+        "epoch",
+        "thread_root_id",
+        "root_task_id",
+        "background",
+        "session_kind",
+        "owner_task_id",
+    )
     return ok(cf.s.post("/v1/sandbox-scopes/check", json={"scopes": [{k: sc[k] for k in keys}]}))["scopes"][0]
 
 
@@ -416,7 +530,11 @@ def test_a_subagent_has_a_session_of_its_own_that_names_its_leads(cf, world):
     root = lead(cf, world)
     one, two = child(cf, world, root), child(cf, world, root)
     top, a, b = scope(cf, root), scope(cf, one), scope(cf, two)
-    assert (top["session_kind"], top["owner_task_id"], top["parent_scope_key"]) == ("conversation", None, None)
+    assert (top["session_kind"], top["owner_task_id"], top["parent_scope_key"]) == (
+        "conversation",
+        None,
+        None,
+    )
     assert (a["key"], b["key"]) == (f"sub:{one}", f"sub:{two}")
     assert a["session_kind"] == "sub" and a["owner_task_id"] == one and not a["background"]
     assert a["parent_scope_key"] == b["parent_scope_key"] == top["key"]
@@ -427,7 +545,12 @@ def test_starting_fresh_in_a_chat_starts_its_subagents_fresh_too(cf, world):
     room = world["room"]
 
     def reset(thread=None):
-        ok(cf.s.post(f"/v1/spaces/{room}/python-session/reset", json={"actor": world["ann"], "thread_root_id": thread}))
+        ok(
+            cf.s.post(
+                f"/v1/spaces/{room}/python-session/reset",
+                json={"actor": world["ann"], "thread_root_id": thread},
+            )
+        )
 
     def markers(task):
         sc = scope(cf, task)
@@ -444,7 +567,9 @@ def test_starting_fresh_in_a_chat_starts_its_subagents_fresh_too(cf, world):
     reset()
     main = markers(root)
     assert main[0] == main[1] > 0 and markers(kid) == main
-    assert markers(thread_kid) == markers(run_kid) == (0, 0), "another conversation, and one that can't be reset"
+    assert markers(thread_kid) == markers(run_kid) == (0, 0), (
+        "another conversation, and one that can't be reset"
+    )
     reset(thread)
     assert markers(thread_kid) == markers(in_thread) > main
     assert markers(kid) == main and markers(run_kid) == (0, 0)
@@ -462,7 +587,7 @@ def test_a_subagents_session_is_kept_until_its_run_ends(cf, world):
     assert not scope(cf, one)["allowed"], "it can't use the session itself any more"
     assert not alive(cf, stopped)["alive"] and alive(cf, b)["running"]
 
-    cf.sql("update task set status = 'done' where task_id = %s", root)  # an orphan nobody has swept up yet
+    cf.sql("update task set status = 'done' where task_id = %s", root)
     assert status(cf, two)["status"] == "running" and not alive(cf, b)["alive"]
     assert alive(cf, top)["alive"], "the conversation's own session outlives the run"
 
@@ -471,7 +596,11 @@ def test_a_subagents_session_is_kept_until_its_run_ends(cf, world):
     again = lead(cf, world)
     c = scope(cf, child(cf, world, again))
     assert alive(cf, c)["alive"]
-    cf.sql("update epoch set end_reason = 'revocation' where space_id = %s and epoch = %s", c["space_id"], c["epoch"])
+    cf.sql(
+        "update epoch set end_reason = 'revocation' where space_id = %s and epoch = %s",
+        c["space_id"],
+        c["epoch"],
+    )
     assert not alive(cf, c)["alive"]
 
 
@@ -490,7 +619,6 @@ def test_a_lead_can_put_a_subagent_that_is_done_back_to_work(cf, world, ended):
     assert ok(mint(cf, one, "docs.read")) and scope(cf, one)["key"] == before["key"]
     assert ok(cf.s.post(f"/v1/tasks/{one}/reopen"))["status"] == "running", "asked twice"
 
-    # The open pages show it at work again once the lead's new call says so, and not because of a late word on the old one.
     step(cf, root, "d1", **call)
     assert draft(world["room"], root).subagents[one]["status"] == ended
     step(cf, root, "d2", **call)
@@ -512,14 +640,22 @@ def test_who_cannot_be_put_back_to_work(cf, world):
     assert status(cf, late)["status"] == "done"
 
 
-# --- 5. Files with the same name --------------------------------------------------------------------------------------
-
-
 def save(cf, w, task, name="summary.xlsx"):
-    return ok(cf.s.post("/v1/artifacts", json={
-        "space_id": w["room"], "epoch": 1, "task_id": task, "label_ids": [w["credit"]], "uri": "file:///tmp/x",
-        "kind": "xlsx", "name": name, "revise_same_name": True,
-    }))  # fmt: skip
+    return ok(
+        cf.s.post(
+            "/v1/artifacts",
+            json={
+                "space_id": w["room"],
+                "epoch": 1,
+                "task_id": task,
+                "label_ids": [w["credit"]],
+                "uri": "file:///tmp/x",
+                "kind": "xlsx",
+                "name": name,
+                "revise_same_name": True,
+            },
+        )
+    )
 
 
 def test_siblings_that_save_the_same_name_make_two_files(cf, world):
@@ -552,18 +688,23 @@ def test_files_of_a_subagent_that_did_not_finish_are_only_in_the_lineage(cf, wor
     kept = {i for name, i in made.items() if name != "bad.xlsx"}
     assert listed() == ({*kept, uploaded}, kept)
 
-    # Compliance sees a private room's run only once it was asked about it.
     comp = cf.principal("comp", is_compliance=True)
-    cf.sql("""update approval set stages = '[{"role": "compliance"}]' where approval_id = %s""", ask(cf, root))
+    cf.sql(
+        """update approval set stages = '[{"role": "compliance"}]' where approval_id = %s""", ask(cf, root)
+    )
 
-    # A lead that fails keeps its own files in the list: they are the run's, and people saw them being made.
     ok(cf.s.post(f"/v1/tasks/{root}/status", json={"status": "failed"}))
-    assert listed() == ({made["good.xlsx"], made["lead.xlsx"], uploaded}, {made["good.xlsx"], made["lead.xlsx"]})
+    assert listed() == (
+        {made["good.xlsx"], made["lead.xlsx"], uploaded},
+        {made["good.xlsx"], made["lead.xlsx"]},
+    )
 
     for viewer in (world["ann"], comp):
         got = ok(cf.s.get("/v1/lineage", params={"viewer": viewer, "task_id": root}))
         assert {f"artifact:{i}" for i in made.values()} <= {n["id"] for n in got["nodes"]}
-        assert {"from": f"task:{bad}", "to": f"artifact:{made['bad.xlsx']}", "relation": "exported"} in got["edges"]
+        assert {"from": f"task:{bad}", "to": f"artifact:{made['bad.xlsx']}", "relation": "exported"} in got[
+            "edges"
+        ]
 
 
 def test_a_file_a_subagent_made_counts_when_judging_a_short_answer(cf, world):
@@ -613,21 +754,40 @@ def test_search_offers_no_file_of_a_subagent_that_did_not_finish(cf, world, ende
     assert {"file", "scenario", "diagram"} <= set(SOURCES)
 
     def put(task, name, kind="xlsx", text="", **extra):
-        made = ok(cf.s.post("/v1/artifacts", json={
-            "space_id": room, "epoch": 1, "task_id": task, "label_ids": [world["credit"]], "uri": "file:///tmp/x",
-            "kind": "xlsx", "name": name, "title": name, **extra,
-        }))["artifact_id"]  # fmt: skip
+        made = ok(
+            cf.s.post(
+                "/v1/artifacts",
+                json={
+                    "space_id": room,
+                    "epoch": 1,
+                    "task_id": task,
+                    "label_ids": [world["credit"]],
+                    "uri": "file:///tmp/x",
+                    "kind": "xlsx",
+                    "name": name,
+                    "title": name,
+                    **extra,
+                },
+            )
+        )["artifact_id"]
         cf.sql("update artifact set kind = %s where artifact_id = %s", kind, made)
         if text:
             cf.sql(
                 """insert into space_file_chunk (chunk_id, artifact_id, space_id, epoch, page, ord, heading, text)
                    values (%s, %s, %s, 1, null, 0, 'Notes', %s)""",
-                f"chunk_{made}", made, room, text,
-            )  # fmt: skip
+                f"chunk_{made}",
+                made,
+                room,
+                text,
+            )
         return made
 
     def found(kind, q=word):
-        got = ok(cf.s.post("/v1/search", params={"viewer": world["ann"]}, json={"q": q, "kinds": [kind], "limit": 30}))
+        got = ok(
+            cf.s.post(
+                "/v1/search", params={"viewer": world["ann"]}, json={"q": q, "kinds": [kind], "limit": 30}
+            )
+        )
         return {h["id"]: h for g in got["groups"] for h in g["items"]}
 
     made = {
@@ -636,17 +796,22 @@ def test_search_offers_no_file_of_a_subagent_that_did_not_finish(cf, world, ende
         for kind in ("xlsx", "scenario", "diagram")
     }
     secret = cf.uid("quagga")
-    in_text = {who: put(task, f"plain {who}.xlsx", text=f"about the {secret}") for who, task in (("bad", bad), ("good", good))}
+    in_text = {
+        who: put(task, f"plain {who}.xlsx", text=f"about the {secret}")
+        for who, task in (("bad", bad), ("good", good))
+    }
     uploaded = cf.upload(room, world["ann"], f"{word} by hand.pdf", label_ids=[world["credit"]])
-    # The unfinished subagent also made the newest version of a finished file.
     first = put(good, f"{word} deck.xlsx")
     second = put(bad, f"{word} deck.xlsx")
     cf.sql(
         "update artifact set version = 2, series_id = (select series_id from artifact where artifact_id = %s) where artifact_id = %s",
-        first, second,
-    )  # fmt: skip
+        first,
+        second,
+    )
 
-    assert {made["bad", "xlsx"], made["good", "xlsx"], made["lead", "xlsx"], uploaded, second} <= set(found("file"))
+    assert {made["bad", "xlsx"], made["good", "xlsx"], made["lead", "xlsx"], uploaded, second} <= set(
+        found("file")
+    )
     assert set(found("file", secret)) == set(in_text.values())
     for kind in ("scenario", "diagram"):
         assert set(found(kind)) == {made[who, kind] for who in ("bad", "good", "lead")}
@@ -658,9 +823,6 @@ def test_search_offers_no_file_of_a_subagent_that_did_not_finish(cf, world, ende
     assert set(found("file", secret)) == {in_text["good"]}
     for kind in ("scenario", "diagram"):
         assert set(found(kind)) == {made[who, kind] for who in ("good", "lead")}
-
-
-# --- 6. What a subagent may do, and when it stops ---------------------------------------------------------------------
 
 
 def test_a_subagent_cannot_delegate_further(cf, world):
@@ -677,7 +839,11 @@ def test_allowed_tools_only_ever_narrow_a_subagent(cf, world):
     root = lead(cf, world)
 
     def tools(allowed):
-        return set(cf.sql("select scope from task where task_id = %s", child(cf, world, root, allowed_tools=allowed))[0]["scope"])
+        return set(
+            cf.sql(
+                "select scope from task where task_id = %s", child(cf, world, root, allowed_tools=allowed)
+            )[0]["scope"]
+        )
 
     assert tools(["store1.search"]) == {"store1.search"}
     assert tools(["sandbox.python", "crm.search"]) == {"sandbox.python"}, "nothing the lead doesn't have"
@@ -694,12 +860,16 @@ def test_a_subagent_may_never_reset_or_release_a_sandbox(cf, world):
     assert "sandbox.*" in cf.sql("select scope from task where task_id = %s", kid)[0]["scope"]
     ok(mint(cf, kid, "sandbox.python"))
     with cf.tx() as conn:
-        rows = {t: conn.execute("select * from task where task_id = %s", (t,)).fetchone() for t in (root, kid)}
+        rows = {
+            t: conn.execute("select * from task where task_id = %s", (t,)).fetchone() for t in (root, kid)
+        }
         for tool in ("sandbox.reset", "sandbox.release"):
             refused = mint(cf, kid, tool)
             assert refused.status_code == 403 and "not available to a delegated task" in refused.text
             ok(mint(cf, root, tool))
-            assert "not available to a delegated task" in check_tool_policy_allowed(conn, rows[kid], None, tool)
+            assert "not available to a delegated task" in check_tool_policy_allowed(
+                conn, rows[kid], None, tool
+            )
             assert check_tool_policy_allowed(conn, rows[root], None, tool) is None
         assert check_tool_policy_allowed(conn, rows[kid], None, "sandbox.python") is None
 
@@ -738,7 +908,6 @@ async def test_a_token_minted_before_the_run_ended_is_refused_after(cf, world, m
     of_kid, of_root = (ok(mint(cf, t, "sandbox.python"))["token"] for t in (kid, root))
     assert (await check(of_kid)).claims.task_id == kid and (await check(of_root)).claims.task_id == root
 
-    # The run is over and nobody has closed the subagent's own task yet.
     if ended == "done":
         cf.sql("update task set status = 'done' where task_id = %s", root)
     else:
@@ -798,7 +967,7 @@ def test_a_subagent_started_while_its_run_ends_ends_with_it(cf, world, ended):
     with cf.tx() as conn:
         kid = _create_task_in_tx(conn, agent_role=world["role"], parent_task_id=root)["task_id"]
         with meanwhile(cf, lambda: cf.s.post(f"/v1/tasks/{root}/status", json={"status": ended})) as got:
-            conn.commit()  # the subagent is in only now, after the end of the run was asked for
+            conn.commit()
     ok(got[0])
     assert status(cf, root)["status"] == status(cf, kid)["status"] == ended
 
@@ -840,14 +1009,24 @@ def test_every_way_an_answer_lands_ends_the_subagents_too(cf, world, how):
     if how == "failed":
         extra = {"failed": True}
     if how in ("blocked", "requester lost access"):
-        # A label nobody can read, put there behind the read gate's back.
         secret = cf.label([cf.group("nobody")])
-        cf.sql("insert into read_log (task_id, root_task_id, label_id, server) values (%s, %s, %s, 'store1')", kid, root, secret)
+        cf.sql(
+            "insert into read_log (task_id, root_task_id, label_id, server) values (%s, %s, %s, 'store1')",
+            kid,
+            root,
+            secret,
+        )
         expected = 403 if how == "blocked" else 409
     if how in ("earlier group", "requester lost access"):
-        ok(cf.s.post(f"/v1/spaces/{room}/members", json={
-            "principal_id": cf.principal("cara", groups=[cf.uid("credit")]), "added_by": world["ann"],
-        }))  # fmt: skip
+        ok(
+            cf.s.post(
+                f"/v1/spaces/{room}/members",
+                json={
+                    "principal_id": cf.principal("cara", groups=[cf.uid("credit")]),
+                    "added_by": world["ann"],
+                },
+            )
+        )
         assert cf.sql("select current_epoch from space where space_id = %s", room)[0]["current_epoch"] > 1
 
     r = deliver(cf, root, **extra)
@@ -872,10 +1051,11 @@ def test_the_sweep_ends_subagents_whose_run_is_over(cf, world):
         end_lost_runs(conn)
     assert status(cf, orphan)["status"] == "cancelled" and status(cf, orphan)["ended_at"]
     assert status(cf, ended)["status"] == "done" and status(cf, fine)["status"] == "running"
-    assert (approval(cf, waiting), approval(cf, stale), approval(cf, live)) == ("cancelled", "cancelled", "pending")
-
-
-# --- 7. The audit trail of sandboxes ----------------------------------------------------------------------------------
+    assert (approval(cf, waiting), approval(cf, stale), approval(cf, live)) == (
+        "cancelled",
+        "cancelled",
+        "pending",
+    )
 
 
 def record(cf, task, event_kind="sandbox.created", **extra):
@@ -886,13 +1066,23 @@ def record(cf, task, event_kind="sandbox.created", **extra):
 def test_sandbox_events_take_their_scope_from_the_task_and_reach_the_audit_trail(cf, world):
     root = lead(cf, world)
     kid = child(cf, world, root)
-    made = ok(record(cf, kid, sandbox_id="sbx_1", detail={"restored": 2}, space_id="elsewhere", root_task_id="t_forged"))
+    made = ok(
+        record(
+            cf, kid, sandbox_id="sbx_1", detail={"restored": 2}, space_id="elsewhere", root_task_id="t_forged"
+        )
+    )
     row = cf.sql("select * from sandbox_audit_event where event_id = %s", made["event_id"])[0]
-    assert (row["space_id"], row["epoch"], row["task_id"], row["root_task_id"]) == (world["room"], 1, kid, root)
+    assert (row["space_id"], row["epoch"], row["task_id"], row["root_task_id"]) == (
+        world["room"],
+        1,
+        kid,
+        root,
+    )
     assert row["detail"] == {"restored": 2}
 
     trail = cf.sql(
-        "select op, record from audit_event where stream = 'sandbox_audit_event' and record_id = %s", made["event_id"]
+        "select op, record from audit_event where stream = 'sandbox_audit_event' and record_id = %s",
+        made["event_id"],
     )
     assert len(trail) == 1 and trail[0]["record"]["sandbox_id"] == "sbx_1"
 
@@ -902,7 +1092,13 @@ def test_a_sandbox_event_sent_twice_is_kept_once(cf, world):
     session, number = cf.uid("pys"), 7
 
     def send(**extra):
-        return ok(record(cf, root, **{"session_id": session, "source_event_id": number, "detail": {"files": 1}, **extra}))["event_id"]
+        return ok(
+            record(
+                cf,
+                root,
+                **{"session_id": session, "source_event_id": number, "detail": {"files": 1}, **extra},
+            )
+        )["event_id"]
 
     first = send()
     assert send() == first == send(detail={"files": 2}), "whatever comes later under the same number"
@@ -911,9 +1107,7 @@ def test_a_sandbox_event_sent_twice_is_kept_once(cf, world):
     trail = cf.sql("select 1 from audit_event where stream = 'sandbox_audit_event' and record_id = %s", first)
     assert len(trail) == 1, "nothing is added to the audit trail either"
 
-    # A new sandbox database counts from the start again, for sessions of its own.
     assert send(session_id=cf.uid("pys_new")) != first and send(source_event_id=8) != first
-    # From a sandbox that doesn't number its events, each one counts.
     assert send(source_event_id=None) != send(source_event_id=None)
     assert record(cf, root, source_event_id=0).status_code == 422
 
@@ -925,14 +1119,17 @@ def test_a_sandbox_event_keeps_the_time_it_happened(cf, world):
     early, late = "2026-01-02T03:04:05.678901+00:00", "2026-01-02T05:04:05+02:00"
     session = {"session_id": cf.uid("pys"), "sandbox_id": cf.uid("sbx")}
 
-    # Core was away: it hears of the first event last, and twice.
     now = ok(record(cf, kid, "sandbox.stopped", source_event_id=3, **session))["event_id"]
-    second = ok(record(cf, kid, "sandbox.created", source_event_id=2, occurred_at=early, **session))["event_id"]
+    second = ok(record(cf, kid, "sandbox.created", source_event_id=2, occurred_at=early, **session))[
+        "event_id"
+    ]
     first = ok(record(cf, root, "session.opened", source_event_id=1, occurred_at=late, **session))["event_id"]
     again = {"source_event_id": 1, "occurred_at": "2026-02-02T00:00:00Z", **session}
     assert ok(record(cf, root, "session.opened", **again))["event_id"] == first
 
-    rows = {r["event_id"]: r for r in cf.sql("select * from sandbox_audit_event where root_task_id = %s", root)}
+    rows = {
+        r["event_id"]: r for r in cf.sql("select * from sandbox_audit_event where root_task_id = %s", root)
+    }
     assert rows[second]["occurred_at"] == datetime.fromisoformat(early)
     assert rows[first]["occurred_at"] == datetime.fromisoformat(late), "the first report counts"
     assert rows[first]["created_at"] > rows[first]["occurred_at"]
@@ -941,7 +1138,10 @@ def test_a_sandbox_event_keeps_the_time_it_happened(cf, world):
     details = ok(cf.s.get(f"/v1/tasks/{root}/details", params={"viewer": world["ann"]}))["sandbox_events"]
     assert [e["event_id"] for e in details] == [first, second, now], "in the order it happened"
     assert all(e["occurred_at"] and e["created_at"] for e in details)
-    nodes = {n["id"]: n for n in ok(cf.s.get("/v1/lineage", params={"viewer": world["ann"], "task_id": root}))["nodes"]}
+    nodes = {
+        n["id"]: n
+        for n in ok(cf.s.get("/v1/lineage", params={"viewer": world["ann"], "task_id": root}))["nodes"]
+    }
     for node in (f"session:{session['session_id']}", f"sandbox:{session['sandbox_id']}"):
         assert datetime.fromisoformat(nodes[node]["occurred_at"]) == rows[first]["occurred_at"]
     (event,) = ok(cf.s.get("/v1/audit/events", params={"actor": comp, "record_id": first}))["events"]
@@ -955,9 +1155,16 @@ def test_sandbox_events_of_the_same_moment_keep_the_order_of_their_numbers(cf, w
     session = cf.uid("pys")
     made = {}
     for number in (None, 3, 10, 1, 2):
-        made[number] = ok(record(
-            cf, root, session_id=session, sandbox_id=f"{session}_{number}", source_event_id=number, occurred_at=when,
-        ))["event_id"]  # fmt: skip
+        made[number] = ok(
+            record(
+                cf,
+                root,
+                session_id=session,
+                sandbox_id=f"{session}_{number}",
+                source_event_id=number,
+                occurred_at=when,
+            )
+        )["event_id"]
     expected = [1, 2, 3, 10, None]
 
     details = ok(cf.s.get(f"/v1/tasks/{root}/details", params={"viewer": world["ann"]}))["sandbox_events"]
@@ -996,9 +1203,13 @@ def test_a_database_from_before_occurred_at_is_brought_up_to_date(cf):
                  event_id text primary key, space_id text not null, root_task_id text not null, source_event_id bigint,
                  created_at timestamptz not null default now())"""
         )
-        conn.execute("create index sandbox_audit_event_root_idx on sandbox_audit_event (root_task_id, created_at)")
-        conn.execute("insert into sandbox_audit_event (event_id, space_id, root_task_id) values ('e1', 's', 't')")
-        for _ in range(2):  # a second time changes nothing
+        conn.execute(
+            "create index sandbox_audit_event_root_idx on sandbox_audit_event (root_task_id, created_at)"
+        )
+        conn.execute(
+            "insert into sandbox_audit_event (event_id, space_id, root_task_id) values ('e1', 's', 't')"
+        )
+        for _ in range(2):
             conn.execute(fix)
             columns, indexes = shape(conn, old)
             assert columns["occurred_at"] == fresh[0]["occurred_at"]
@@ -1013,7 +1224,9 @@ def test_a_sandbox_event_sent_twice_at_once_is_kept_once(cf, world):
     root, session = lead(cf, world), cf.uid("pys")
     got: list = []
     threads = [
-        threading.Thread(target=lambda: got.append(ok(record(cf, root, session_id=session, source_event_id=1))["event_id"]))
+        threading.Thread(
+            target=lambda: got.append(ok(record(cf, root, session_id=session, source_event_id=1))["event_id"])
+        )
         for _ in range(8)
     ]
     for t in threads:
@@ -1040,7 +1253,10 @@ def test_only_the_sandbox_service_records_sandbox_events(cf, world, monkeypatch)
 
     root = lead(cf, world)
     monkeypatch.setattr(conclave_service._auth, "mode", "k8s")
-    for (namespace, name), expected in {("data", "conclave-data"): 403, ("sandbox", "conclave-sandbox-mcp"): 200}.items():
+    for (namespace, name), expected in {
+        ("data", "conclave-data"): 403,
+        ("sandbox", "conclave-sandbox-mcp"): 200,
+    }.items():
         who = ServiceIdentity(name=name, namespace=namespace)
         monkeypatch.setattr(conclave_service._auth, "verify", lambda *_, who=who: who)
         assert record(cf, root).status_code == expected
@@ -1060,17 +1276,37 @@ def test_details_and_lineage_show_the_sandboxes_of_a_run(cf, world):
     root = lead(cf, world)
     kid = child(cf, world, root)
     ok(record(cf, root, "session.opened", session_id="pys_lead", session_kind="conversation"))
-    ok(record(cf, root, "sandbox.created", session_id="pys_lead", session_kind="conversation", sandbox_id="sbx_lead"))
+    ok(
+        record(
+            cf,
+            root,
+            "sandbox.created",
+            session_id="pys_lead",
+            session_kind="conversation",
+            sandbox_id="sbx_lead",
+        )
+    )
     ok(record(cf, kid, "session.opened", session_id="pys_kid"))
-    ok(record(cf, kid, "sandbox.seeded", session_id="pys_kid", sandbox_id="sbx_kid", parent_session_id="pys_lead"))
+    ok(
+        record(
+            cf,
+            kid,
+            "sandbox.seeded",
+            session_id="pys_kid",
+            sandbox_id="sbx_kid",
+            parent_session_id="pys_lead",
+        )
+    )
     ok(record(cf, lead(cf, world), session_id="pys_other", sandbox_id="sbx_other"))
 
     details = ok(cf.s.get(f"/v1/tasks/{root}/details", params={"viewer": world["ann"]}))
     seen = [(e["task_id"], e["event_kind"], e["session_id"]) for e in details["sandbox_events"]]
     assert seen == [
-        (root, "session.opened", "pys_lead"), (root, "sandbox.created", "pys_lead"),
-        (kid, "session.opened", "pys_kid"), (kid, "sandbox.seeded", "pys_kid"),
-    ]  # fmt: skip
+        (root, "session.opened", "pys_lead"),
+        (root, "sandbox.created", "pys_lead"),
+        (kid, "session.opened", "pys_kid"),
+        (kid, "sandbox.seeded", "pys_kid"),
+    ]
 
     message = ok(deliver(cf, root))["message_id"]
     got = ok(cf.s.get("/v1/lineage", params={"viewer": world["ann"], "message_id": message}))

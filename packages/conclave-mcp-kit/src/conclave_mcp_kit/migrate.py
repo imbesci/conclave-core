@@ -26,7 +26,9 @@ def apply_migrations(url: str, package: str) -> list[str]:
     )
     applied: list[str] = []
     with psycopg.connect(url, autocommit=True) as conn:
-        conn.execute("create table if not exists schema_migration (name text primary key, applied_at timestamptz default now())")
+        conn.execute(
+            "create table if not exists schema_migration (name text primary key, applied_at timestamptz default now())"
+        )
         done = {r[0] for r in conn.execute("select name from schema_migration").fetchall()}
         for f in files:
             if f.name in done:

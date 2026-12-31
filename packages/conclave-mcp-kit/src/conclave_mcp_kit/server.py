@@ -22,8 +22,6 @@ from .stores import close_pools
 
 log = logging.getLogger("conclave.mcp")
 
-# Captures the exact raw MCP JSON-RPC `arguments` dict for the active `tools/call` so Guard.check() can
-# verify promoted-tool tokens bound to `claims.args_digest` without Python default-argument drift.
 CURRENT_MCP_TOOL_ARGS: contextvars.ContextVar[dict[str, Any] | None] = contextvars.ContextVar(
     "conclave_mcp_tool_args", default=None
 )
@@ -56,7 +54,11 @@ def build_server(
     setup_telemetry(service_name)
     audience = audience_for(name)
     issuer = os.environ.get("CONCLAVE_BROKER_ISSUER", "https://broker.conclave.internal")
-    jwks_url = None if jwks else os.environ.get("CONCLAVE_BROKER_JWKS_URL", "http://localhost:8103/.well-known/jwks.json")
+    jwks_url = (
+        None
+        if jwks
+        else os.environ.get("CONCLAVE_BROKER_JWKS_URL", "http://localhost:8103/.well-known/jwks.json")
+    )
     verifier = TaskTokenVerifier(audience=audience, issuer=issuer, jwks_url=jwks_url, jwks=jwks)
     server = _ConclaveMCPServer(
         name=f"conclave-{name}",
@@ -76,7 +78,7 @@ def build_server(
         if ready is not None and not started.is_set():
             try:
                 await run_in_threadpool(ready)
-            except Exception as exc:  # noqa: BLE001 - any failure means not ready
+            except Exception as exc:
                 log.warning("%s is not ready: %s", name, type(exc).__name__)
                 return JSONResponse({"ok": False, "server": name}, status_code=503)
             started.set()

@@ -44,7 +44,6 @@ from .model_pool import (
 from .permissions import require_permission
 from .secrets_crypto import decrypt_connector_secret, drop_secret, load_secret
 
-# Who may change what in the platform settings: `models.manage` and `safety.pause`.
 _MODEL_SETTINGS = frozenset(
     {
         "model_provider",
@@ -84,14 +83,13 @@ class PlatformConfigIn(BaseModel):
     export_deny_regex: str | None = None
     verification_floor: Literal["off", "on", "required"] | None = None
     system_prompts: dict[str, str] | None = None
-    # Whole lists, for the providers named. The scripted demo's single model is fixed.
     model_pools: dict[Literal["openrouter", "bedrock"], list[EnabledModelIn]] | None = None
     max_subagent_turns: int | None = Field(default=None, ge=5, le=80)
     max_concurrent_subagents: int | None = Field(default=None, ge=1, le=10)
     lead_thinking_level: ThinkingLevel | None = None
     subagent_thinking_level: ThinkingLevel | None = None
     unrestricted_sensitivity_labels: list[str] | None = Field(default=None, max_length=100)
-    base_version: int | None = None  # the version the form was filled from
+    base_version: int | None = None
 
 
 class ConnectorIn(BaseModel):
@@ -121,7 +119,6 @@ class ConnectorRefreshIn(BaseModel):
 
 
 _MAX_PROBE_BODY_BYTES = 262_144
-# As many as the agents take from one server (conclave-agents, mcp.ts), so an admin sees what they get.
 _MAX_CATALOG_TOOLS = 500
 _MAX_CATALOG_PAGES = 50
 
@@ -176,7 +173,9 @@ def _pinned_request_url(url: str, pinned_ip: str) -> tuple[str, str, dict[str, A
     netloc = f"{ip_host}:{port}" if port else ip_host
     pinned_url = urlunparse(parsed._replace(netloc=netloc))
     host_header = f"{host}:{port}" if port else host
-    extensions: dict[str, Any] = {"sni_hostname": host.encode("ascii", errors="ignore")} if parsed.scheme == "https" else {}
+    extensions: dict[str, Any] = (
+        {"sni_hostname": host.encode("ascii", errors="ignore")} if parsed.scheme == "https" else {}
+    )
     return pinned_url, host_header, extensions
 
 
@@ -199,12 +198,16 @@ def _probe_mcp_tools(
     budget = max(3.0, min(float(timeout_seconds), 20.0))
     deadline = time.monotonic() + budget
 
-    def _post_json(client: httpx.Client, payload: dict[str, Any], *, expect_body: bool = True) -> tuple[int, dict[str, str], bytes]:
+    def _post_json(
+        client: httpx.Client, payload: dict[str, Any], *, expect_body: bool = True
+    ) -> tuple[int, dict[str, str], bytes]:
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             raise TimeoutError("MCP server probe timed out")
         req = client.build_request("POST", pinned_url, headers=headers, json=payload, extensions=extensions)
-        with client.stream(req.method, req.url, headers=req.headers, content=req.content, extensions=extensions) as resp:
+        with client.stream(
+            req.method, req.url, headers=req.headers, content=req.content, extensions=extensions
+        ) as resp:
             if not expect_body:
                 return resp.status_code, dict(resp.headers), b""
             raw = _read_bounded_response(resp, deadline)
@@ -237,7 +240,6 @@ def _probe_mcp_tools(
         with contextlib.suppress(httpx.HTTPError, TimeoutError):
             _post_json(client, {"jsonrpc": "2.0", "method": "notifications/initialized"}, expect_body=False)
 
-        # A server may list its tools in pages. The deadline above holds for all of them together.
         raw_tools: list[Any] = []
         cursor: str | None = None
         seen: set[str] = set()
@@ -255,7 +257,9 @@ def _probe_mcp_tools(
                 raise ValueError(f"MCP tools/list failed (HTTP {list_status})")
             list_data = _parse_mcp_http_bytes(list_raw, list_headers.get("content-type", ""))
             if list_data.get("error"):
-                code = (list_data["error"] or {}).get("code", "") if isinstance(list_data["error"], dict) else ""
+                code = (
+                    (list_data["error"] or {}).get("code", "") if isinstance(list_data["error"], dict) else ""
+                )
                 raise ValueError(f"MCP tools/list returned JSON-RPC error{f' ({code})' if code else ''}")
             result = list_data.get("result") or {}
             raw_tools.extend(result.get("tools") or [])
@@ -297,7 +301,9 @@ def _stored(name: str, row: dict) -> Any:
     if name == "model_pools":
         return merge_pools(row["model_pools"], None)
     if name == "system_prompts":
-        return {k: v for k, v in dict(row.get("system_prompts") or {}).items() if isinstance(v, str) and v.strip()}
+        return {
+            k: v for k, v in dict(row.get("system_prompts") or {}).items() if isinstance(v, str) and v.strip()
+        }
     return row.get(name)
 
 
@@ -334,9 +340,9 @@ def _settle_stale_form(conn, body: PlatformConfigIn, cur: dict) -> None:
             continue
         was, now = _stored(name, base), _stored(name, cur)
         if now == was:
-            continue  # nobody else touched it
+            continue
         if _as_saved(name, base, new) == was:
-            setattr(body, name, None)  # left as it was in the form: the newer value stays
+            setattr(body, name, None)
         elif _as_saved(name, cur, new) != now:
             raise HTTPException(409, _STALE)
 
@@ -357,11 +363,13 @@ def build_platform_config_router(db: Database) -> APIRouter:
     @router.post("/v1/config/platform")
     def update_platform_config(body: PlatformConfigIn, _=EdgeOrCoreCaller) -> dict:
         if body.export_deny_regex is not None:
-            body.export_deny_regex = body.export_deny_regex.strip()  # as it is when used
+            body.export_deny_regex = body.export_deny_regex.strip()
         if body.export_deny_regex:
             _validate_regex(body.export_deny_regex, "export_deny_regex", max_len=500)
             if re.search(body.export_deny_regex, ""):
-                raise HTTPException(400, "this export pattern matches every text, so it would stop every export")
+                raise HTTPException(
+                    400, "this export pattern matches every text, so it would stop every export"
+                )
         if body.system_prompts is not None:
             for role_key, text_val in body.system_prompts.items():
                 if role_key not in _PROMPT_ROLES:
@@ -399,18 +407,20 @@ def build_platform_config_router(db: Database) -> APIRouter:
                 body.model_provider if body.model_provider is not None else cur.get("model_provider", "")
             )
             eff_lead = (body.lead_model if body.lead_model is not None else cur["lead_model"]).strip()
-            eff_spec = (body.specialist_model if body.specialist_model is not None else cur["specialist_model"]).strip()
+            eff_spec = (
+                body.specialist_model if body.specialist_model is not None else cur["specialist_model"]
+            ).strip()
             eff_pools = merge_pools(cur["model_pools"], body.model_pools)
-            # H5: Never carry one provider's model over to another when an admin switches without naming a new one.
             if eff_provider != cur.get("model_provider", ""):
                 kept_lead, kept_spec = carried_defaults(eff_provider, eff_pools, eff_lead, eff_spec)
                 eff_lead = kept_lead if body.lead_model is None else eff_lead
                 eff_spec = kept_spec if body.specialist_model is None else eff_spec
-            # Checked only when one of these changes, so an older install's settings never get in the way of a freeze.
             if changed & {"model_provider", "lead_model", "specialist_model", "model_pools"}:
                 check_defaults(eff_provider, eff_pools, eff_lead, eff_spec)
             eff_prompts: dict[str, str] = {
-                k: v for k, v in dict(cur.get("system_prompts") or {}).items() if isinstance(v, str) and v.strip()
+                k: v
+                for k, v in dict(cur.get("system_prompts") or {}).items()
+                if isinstance(v, str) and v.strip()
             }
             if body.system_prompts is not None:
                 for role_key, text_val in body.system_prompts.items():
@@ -418,8 +428,6 @@ def build_platform_config_router(db: Database) -> APIRouter:
                         eff_prompts[role_key] = text_val
                     else:
                         eff_prompts.pop(role_key, None)
-            # Everything this page doesn't own (how long closed rooms are kept, the private-room policy, the firm's
-            # spending cap) is carried over as it is.
             row = append_platform_config(
                 conn,
                 {
@@ -433,11 +441,15 @@ def build_platform_config_router(db: Database) -> APIRouter:
                     "max_concurrent_tasks_per_room": body.max_concurrent_tasks_per_room
                     if body.max_concurrent_tasks_per_room is not None
                     else cur["max_concurrent_tasks_per_room"],
-                    "actions_frozen": body.actions_frozen if body.actions_frozen is not None else cur["actions_frozen"],
+                    "actions_frozen": body.actions_frozen
+                    if body.actions_frozen is not None
+                    else cur["actions_frozen"],
                     "disabled_servers": body.disabled_servers
                     if body.disabled_servers is not None
                     else cur["disabled_servers"],
-                    "disabled_tools": body.disabled_tools if body.disabled_tools is not None else cur["disabled_tools"],
+                    "disabled_tools": body.disabled_tools
+                    if body.disabled_tools is not None
+                    else cur["disabled_tools"],
                     "export_deny_regex": body.export_deny_regex
                     if body.export_deny_regex is not None
                     else cur["export_deny_regex"],
@@ -463,7 +475,6 @@ def build_platform_config_router(db: Database) -> APIRouter:
                 changed_by=body.actor,
                 reason=body.reason,
             )
-            # Tightening platform default_label_mode to strict immediately rotates all open epochs.
             if new_mode == "strict" and cur["default_label_mode"] != "strict":
                 bad_priv = conn.execute(
                     """select space_id from space
@@ -493,18 +504,12 @@ def build_platform_config_router(db: Database) -> APIRouter:
                     if not t.startswith("actions.") and t not in _NEVER_REPLAY_SAFE
                 }
             )
-            # Strip secret_hint and catalog_tools from runtime config so data/sandbox never see hints or bulky schemas (F13, F14).
             connectors = [
                 {k: v for k, v in c.items() if k not in ("secret_hint", "catalog_tools")}
                 for c in connectors_raw
             ]
-            has_openrouter = (
-                load_secret(conn, "provider", provider="openrouter")
-                is not None
-            )
-            div_rows = conn.execute(
-                "select division_id, token_budget_per_task from division"
-            ).fetchall()
+            has_openrouter = load_secret(conn, "provider", provider="openrouter") is not None
+            div_rows = conn.execute("select division_id, token_budget_per_task from division").fetchall()
             division_budgets = {
                 r["division_id"]: int(r["token_budget_per_task"])
                 for r in div_rows
@@ -525,7 +530,6 @@ def build_platform_config_router(db: Database) -> APIRouter:
             "export_deny_regex": pc["export_deny_regex"],
             "system_prompts": pc.get("system_prompts") or {},
             "enabled_models": runtime_models(pc),
-            # Every provider's list: with no provider chosen, only the agents service knows which one it runs on.
             "model_pools": pc["model_pools"],
             "max_subagent_turns": pc["max_subagent_turns"],
             "max_concurrent_subagents": pc["max_concurrent_subagents"],
@@ -535,8 +539,6 @@ def build_platform_config_router(db: Database) -> APIRouter:
             "replay_safe_tools": replay_safe,
             "division_budgets": division_budgets,
         }
-
-    # ------------------------------------------------------------ connector registry
 
     @router.get("/v1/connectors")
     def list_connectors(_=ServiceCaller) -> list[dict]:
@@ -552,13 +554,13 @@ def build_platform_config_router(db: Database) -> APIRouter:
                 f"invalid server_id {body.server_id!r}: use 2-24 lowercase letters, digits, '-' or '_' (no '__'), and avoid built-in namespaces",
             )
         clean_url = validate_connector_url(body.url)
-        # Safe default auth_type (F5): never send Conclave's internal broker JWT to an external host unless explicitly requested.
         if body.auth_type is not None:
             eff_auth_type = body.auth_type
         else:
             host = (urlparse(clean_url).hostname or "").strip().lower().rstrip(".") if clean_url else ""
-            eff_auth_type = "broker_jwt" if (sid in _BUILTIN_MCP_SERVERS or is_cluster_internal_host(host)) else "none"
-        # Never allow external action or mutating sandbox tools to be marked replay-safe.
+            eff_auth_type = (
+                "broker_jwt" if (sid in _BUILTIN_MCP_SERVERS or is_cluster_internal_host(host)) else "none"
+            )
         clean_replay: list[str] = []
         for raw_t in body.replay_safe_tools:
             t = raw_t.strip()
@@ -586,7 +588,6 @@ def build_platform_config_router(db: Database) -> APIRouter:
 
                 if not is_feature_enabled(conn, "custom_connectors", body.actor):
                     raise HTTPException(403, "Custom MCP connectors are disabled by feature flag policy.")
-            # P2-C4: Preserve existing classification & read_only_tools when omitted on edit (e.g. toggling enabled).
             if body.label_groups is not None:
                 clean_label_groups = sorted({g.strip() for g in body.label_groups if g and g.strip()})
             else:
@@ -613,8 +614,6 @@ def build_platform_config_router(db: Database) -> APIRouter:
 
             if clean_label_groups and eff_is_public:
                 raise HTTPException(400, "connector cannot set both label_groups and is_public_data=true")
-            # P2-C4 / P2-N11: Every non-OAuth custom connector (bearer_secret, broker_jwt, none) MUST declare
-            # either label_groups OR is_public_data=true — never silently treated as public!
             if (
                 sid not in _BUILTIN_MCP_SERVERS
                 and eff_auth_type != "user_oauth"
@@ -625,7 +624,6 @@ def build_platform_config_router(db: Database) -> APIRouter:
                     400,
                     "custom non-OAuth connectors must set either label_groups or is_public_data=true",
                 )
-            # P2-C1: Shared-room user_oauth connectors must be read_only with an explicit admin read_only_tools allowlist!
             if eff_auth_type == "user_oauth" and body.allow_shared_room_reads:
                 if body.access_mode != "read_only":
                     raise HTTPException(
@@ -647,10 +645,13 @@ def build_platform_config_router(db: Database) -> APIRouter:
                 missing_g = sorted(set(clean_label_groups) - known_g)
                 if missing_g:
                     raise HTTPException(400, "unknown group in label_groups")
-            # Prevent write-only secret exfiltration via URL repointing or auth_type switching (F5).
             if prev:
-                origin_changed = bool(prev.get("url")) and connector_url_origin(prev["url"]) != connector_url_origin(clean_url)
-                auth_left_bearer = prev.get("auth_type") == "bearer_secret" and eff_auth_type != "bearer_secret"
+                origin_changed = bool(prev.get("url")) and connector_url_origin(
+                    prev["url"]
+                ) != connector_url_origin(clean_url)
+                auth_left_bearer = (
+                    prev.get("auth_type") == "bearer_secret" and eff_auth_type != "bearer_secret"
+                )
                 auth_left_user_oauth = prev.get("auth_type") == "user_oauth" and eff_auth_type != "user_oauth"
                 if origin_changed or auth_left_bearer:
                     deleted = drop_secret(conn, "connector", connector_id=sid)
@@ -691,7 +692,6 @@ def build_platform_config_router(db: Database) -> APIRouter:
                                 ),
                             ),
                         )
-            # Validate oauth_config stays compact and free of embedded secrets.
             clean_oauth: dict[str, Any] = {}
             for k in ("provider_name", "scopes", "docs_url", "authorize_url"):
                 if k in (body.oauth_config or {}):
@@ -773,7 +773,9 @@ def build_platform_config_router(db: Database) -> APIRouter:
             )
         with db.tx() as conn:
             require_permission(conn, actor, "connectors.manage")
-            cur = conn.execute("delete from connector_config where server_id = %s returning server_id", (server_id,)).fetchone()
+            cur = conn.execute(
+                "delete from connector_config where server_id = %s returning server_id", (server_id,)
+            ).fetchone()
             if not cur:
                 raise HTTPException(404, f"unknown connector {server_id!r}")
         return {"deleted": True, "server_id": server_id}
@@ -806,7 +808,6 @@ def build_platform_config_router(db: Database) -> APIRouter:
                 auth_header = f"Bearer {decrypt_connector_secret(server_id, sec['ciphertext'], sec['nonce'])}"
             timeout_seconds = int(cc.get("timeout_seconds") or 30)
 
-        # Perform DNS resolution + pinned-IP HTTP probe OUTSIDE any database transaction (F6, F14).
         _host, _port, ips = resolve_connector_ips(url)
         try:
             tools = _probe_mcp_tools(
@@ -818,7 +819,11 @@ def build_platform_config_router(db: Database) -> APIRouter:
             error_text = ""
         except (httpx.HTTPError, ValueError, TypeError, TimeoutError, OSError) as exc:
             tools = None
-            error_text = str(exc)[:240] if isinstance(exc, (ValueError, TypeError, TimeoutError)) else f"MCP probe error ({type(exc).__name__})"
+            error_text = (
+                str(exc)[:240]
+                if isinstance(exc, (ValueError, TypeError, TimeoutError))
+                else f"MCP probe error ({type(exc).__name__})"
+            )
 
         with db.tx() as conn:
             if tools is not None:

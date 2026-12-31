@@ -102,7 +102,9 @@ def _edge_headers() -> dict[str, str]:
     return outbound_headers("conclave-core")
 
 
-def _call_edge(method: str, path: str, *, payload: dict[str, Any] | None = None, timeout: float = 30.0) -> dict | None:
+def _call_edge(
+    method: str, path: str, *, payload: dict[str, Any] | None = None, timeout: float = 30.0
+) -> dict | None:
     base = _edge_url()
     if not base:
         return None
@@ -113,7 +115,7 @@ def _call_edge(method: str, path: str, *, payload: dict[str, Any] | None = None,
             try:
                 body = r.json()
                 detail = str(body.get("detail") or body)
-            except (ValueError, AttributeError):  # not JSON, or not an object
+            except (ValueError, AttributeError):
                 detail = r.text[:300]
             raise HTTPException(r.status_code, detail or f"edge error {r.status_code}")
         return r.json()
@@ -144,14 +146,10 @@ def _require_operator_task(conn, task_id: str, tool: str, *perms: str) -> tuple[
             "Platform admin and compliance tools only work in your private personal session so privileged data cannot leak into shared rooms.",
         )
     if perms and not can_any(conn, who.principal_id, *perms):
-        # Also allow division-scoped permission holders where applicable.
         has_scoped = any(bool(permission_scopes(conn, who.principal_id, p)) for p in perms)
         if not has_scoped:
             raise HTTPException(403, f"you lack the required permission ({', '.join(perms)}) for {tool}")
     return task, space, who.principal_id
-
-
-# ---------------------------------------------------------------- Request Models
 
 
 class ListRoomsIn(BaseModel):
@@ -173,7 +171,9 @@ class ListGroupsIn(BaseModel):
 
 
 class ReadItemIn(BaseModel):
-    kind: Literal["message", "answer", "file", "artifact", "note", "memory", "grid", "scenario", "calculator", "diagram"]
+    kind: Literal[
+        "message", "answer", "file", "artifact", "note", "memory", "grid", "scenario", "calculator", "diagram"
+    ]
     item_id: str = Field(min_length=1, max_length=160)
     from_section: int = Field(default=0, ge=0, le=1000)
 
@@ -289,9 +289,6 @@ class ComplianceLineageIn(BaseModel):
     limit: int = Field(default=40, ge=1, le=100)
 
 
-# ---------------------------------------------------------------- Folder Browse Helper (Standalone Fallback)
-
-
 def _allowed_share_roots() -> list[Path]:
     raw = os.environ.get("CONCLAVE_FILE_SHARE_ROOTS", "").strip()
     if not raw:
@@ -338,13 +335,8 @@ def _browse_local_folder(base_path: str, at: str, query: str) -> dict[str, Any]:
     return {"items": items, "more": None}
 
 
-# ---------------------------------------------------------------- Router
-
-
 def build_platform_read_tools_router(db: Database) -> APIRouter:
     router = APIRouter()
-
-    # ================================================================ Rooms, People & Cross-Room Context
 
     @router.post("/v1/tasks/{task_id}/conclave/list-rooms")
     def list_rooms_for_task(task_id: str, body: ListRoomsIn, _=AgentsOrCoreCaller) -> dict:
@@ -395,9 +387,15 @@ def build_platform_read_tools_router(db: Database) -> APIRouter:
                 ).fetchall()
                 q = body.query.strip().lower()
                 if q:
-                    rows = [r for r in rows if q in r["display_name"].lower() or q in r["principal_id"].lower()]
+                    rows = [
+                        r for r in rows if q in r["display_name"].lower() or q in r["principal_id"].lower()
+                    ]
                 people = [
-                    {"principal_id": r["principal_id"], "display_name": r["display_name"], "in_this_room": True}
+                    {
+                        "principal_id": r["principal_id"],
+                        "display_name": r["display_name"],
+                        "in_this_room": True,
+                    }
                     for r in rows[: body.limit]
                 ]
             else:
@@ -422,7 +420,6 @@ def build_platform_read_tools_router(db: Database) -> APIRouter:
         with db.tx() as conn:
             task, acting = acting_for_task(conn, task_id, "conclave.read_item")
             kind = body.kind
-            # L1: Enforce the same kind kill-switches as find_work (`acting.kinds`).
             _kind_to_gate = {
                 "message": "message",
                 "answer": "answer",
@@ -452,18 +449,34 @@ def build_platform_read_tools_router(db: Database) -> APIRouter:
                         "select epoch, label_ids from message where message_id = %s and space_id = %s",
                         (msg["thread_root_id"], msg["space_id"]),
                     ).fetchone()
-                    if not root or not acting.reach.can_read(msg["space_id"], root["epoch"], root["label_ids"]):
+                    if not root or not acting.reach.can_read(
+                        msg["space_id"], root["epoch"], root["label_ids"]
+                    ):
                         raise HTTPException(404, "item not found or outside permitted scope")
                 mb = msg["body"] if isinstance(msg["body"], dict) else {}
                 if mb.get("released") or mb.get("no_reshare"):
-                    raise HTTPException(403, "compliance-released no-reshare messages cannot be read across rooms")
+                    raise HTTPException(
+                        403, "compliance-released no-reshare messages cannot be read across rooms"
+                    )
                 text = str(mb.get("prompt") or "") if msg["kind"] == "task" else text_with_notes(mb)
                 labels = sorted(set(msg["label_ids"] or []))
                 log_reads(
                     conn,
                     task,
                     "conclave",
-                    [(msg["message_id"], labels, {"kind": "passage", "title": f"Message in {acting.reach.rooms[msg['space_id']].name}", "text": text[:4000], "from_space": msg["space_id"], "untrusted": True})],
+                    [
+                        (
+                            msg["message_id"],
+                            labels,
+                            {
+                                "kind": "passage",
+                                "title": f"Message in {acting.reach.rooms[msg['space_id']].name}",
+                                "text": text[:4000],
+                                "from_space": msg["space_id"],
+                                "untrusted": True,
+                            },
+                        )
+                    ],
                 )
                 return {
                     "kind": "answer" if msg["kind"] == "agent" else "message",
@@ -493,7 +506,19 @@ def build_platform_read_tools_router(db: Database) -> APIRouter:
                     conn,
                     task,
                     "conclave",
-                    [(mem["memory_id"], labels, {"kind": "passage", "title": mem["title"] or "Pinned note", "text": mem["body"][:4000], "from_space": mem["space_id"], "untrusted": True})],
+                    [
+                        (
+                            mem["memory_id"],
+                            labels,
+                            {
+                                "kind": "passage",
+                                "title": mem["title"] or "Pinned note",
+                                "text": mem["body"][:4000],
+                                "from_space": mem["space_id"],
+                                "untrusted": True,
+                            },
+                        )
+                    ],
                 )
                 return {
                     "kind": "note",
@@ -523,7 +548,19 @@ def build_platform_read_tools_router(db: Database) -> APIRouter:
                         conn,
                         task,
                         "conclave",
-                        [(art["artifact_id"], labels, {"kind": "artifact", "title": art.get("title") or art["name"], "text": content[:4000], "from_space": art["space_id"], "untrusted": True})],
+                        [
+                            (
+                                art["artifact_id"],
+                                labels,
+                                {
+                                    "kind": "artifact",
+                                    "title": art.get("title") or art["name"],
+                                    "text": content[:4000],
+                                    "from_space": art["space_id"],
+                                    "untrusted": True,
+                                },
+                            )
+                        ],
                     )
                     return {
                         "kind": art["kind"],
@@ -552,7 +589,19 @@ def build_platform_read_tools_router(db: Database) -> APIRouter:
                     conn,
                     task,
                     "conclave",
-                    [(art["artifact_id"], labels, {"kind": "passage", "title": art["name"], "text": combined[:4000], "from_space": art["space_id"], "untrusted": True})],
+                    [
+                        (
+                            art["artifact_id"],
+                            labels,
+                            {
+                                "kind": "passage",
+                                "title": art["name"],
+                                "text": combined[:4000],
+                                "from_space": art["space_id"],
+                                "untrusted": True,
+                            },
+                        )
+                    ],
                 )
                 return {
                     "kind": art["kind"],
@@ -563,12 +612,20 @@ def build_platform_read_tools_router(db: Database) -> APIRouter:
                     "space_id": art["space_id"],
                     "title": art.get("title") or art["name"],
                     "name": art["name"],
-                    "chunks": [{"id": c["chunk_id"], "page": c["page"], "ord": c["ord"], "heading": c["heading"], "text": c["text"]} for c in chunks],
+                    "chunks": [
+                        {
+                            "id": c["chunk_id"],
+                            "page": c["page"],
+                            "ord": c["ord"],
+                            "heading": c["heading"],
+                            "text": c["text"],
+                        }
+                        for c in chunks
+                    ],
                     "next_section": chunks[-1]["ord"] + 1 if more else None,
                     "link": f"/spaces/{art['space_id']}/artifacts/{art['artifact_id']}",
                     "label_ids": labels,
                 }
-            # kind == "grid"
             grid = conn.execute("select * from grid where grid_id = %s", (item_id,)).fetchone()
             if not grid or not acting.reach.can_read(grid["space_id"], grid["epoch"], grid["label_ids"]):
                 raise HTTPException(404, "grid not found or outside permitted scope")
@@ -576,7 +633,6 @@ def build_platform_read_tools_router(db: Database) -> APIRouter:
             reader = Reader(room.since, sorted(acting.reach.labels), ceiling=1_000_000_000)
             cols = columns_of(conn, grid["grid_id"], reader)
             rows = read_rows(conn, grid["grid_id"], reader, limit=40)
-            # H4: Include every visible row's and source artifact's labels (matching grid_tools.py:127-137).
             label_set: set[int] = {*grid["label_ids"], *(lid for c in cols for lid in c["label_ids"])}
             for r_lbl in conn.execute(
                 f"select r.label_ids || a.label_ids as label_ids {VISIBLE_ROWS}",
@@ -590,7 +646,11 @@ def build_platform_read_tools_router(db: Database) -> APIRouter:
                     "artifact_id": r["artifact_id"],
                     "file": r["name"],
                     "answers": [
-                        {"column_id": c["column_id"], "question": c["title"], "answer": (r["cells"].get(c["column_id"]) or {}).get("text", "")}
+                        {
+                            "column_id": c["column_id"],
+                            "question": c["title"],
+                            "answer": (r["cells"].get(c["column_id"]) or {}).get("text", ""),
+                        }
                         for c in cols
                     ],
                 }
@@ -600,7 +660,19 @@ def build_platform_read_tools_router(db: Database) -> APIRouter:
                 conn,
                 task,
                 "conclave",
-                [(grid["grid_id"], labels, {"kind": "passage", "title": grid["title"], "text": json.dumps(items)[:4000], "from_space": grid["space_id"], "untrusted": True})],
+                [
+                    (
+                        grid["grid_id"],
+                        labels,
+                        {
+                            "kind": "passage",
+                            "title": grid["title"],
+                            "text": json.dumps(items)[:4000],
+                            "from_space": grid["space_id"],
+                            "untrusted": True,
+                        },
+                    )
+                ],
             )
             return {
                 "kind": "grid",
@@ -622,7 +694,9 @@ def build_platform_read_tools_router(db: Database) -> APIRouter:
         with db.tx() as conn:
             task, space, _min_ep, _permitted = _require_task_tool(conn, task_id, "conclave.check_invite")
             who = check_person(conn, task, space, "conclave.check_invite")
-            cand_row = conn.execute("select * from principal where principal_id = %s", (body.candidate.strip(),)).fetchone()
+            cand_row = conn.execute(
+                "select * from principal where principal_id = %s", (body.candidate.strip(),)
+            ).fetchone()
             if not cand_row or not cand_row.get("active", True) or cand_row.get("is_service"):
                 raise HTTPException(404, f"unknown active colleague {body.candidate!r}")
             target_space = space
@@ -631,18 +705,23 @@ def build_platform_read_tools_router(db: Database) -> APIRouter:
 
                 ask = Ask("conclave.check_invite", task, space, who, body, [], is_alone(conn, space))
                 target_space = _target(conn, ask, body.room.strip())
-                # M-1: Never probe or expose another private room's name/barriers from a shared room.
                 if target_space["space_id"] != space["space_id"] and not is_alone(conn, space):
                     raise HTTPException(403, NOT_PRIVATE)
-            expire_wall_crossings(conn, space_id=target_space["space_id"], principal_id=cand_row["principal_id"])
+            expire_wall_crossings(
+                conn, space_id=target_space["space_id"], principal_id=cand_row["principal_id"]
+            )
             current_mems = [
                 r["principal_id"]
-                for r in conn.execute("select principal_id from space_member where space_id = %s", (target_space["space_id"],)).fetchall()
+                for r in conn.execute(
+                    "select principal_id from space_member where space_id = %s", (target_space["space_id"],)
+                ).fetchall()
             ]
             barriers = _space_barriers(conn, target_space["space_id"])
             crossed = has_active_wall_crossing(conn, cand_row["principal_id"], target_space["space_id"])
             admission = target_space.get("admission") or []
-            qualifies = (not admission) or meets_admission(groups_of(conn, cand_row["principal_id"]), admission)
+            qualifies = (not admission) or meets_admission(
+                groups_of(conn, cand_row["principal_id"]), admission
+            )
             decision = authorize_join(
                 cand_row,
                 target_space,
@@ -683,14 +762,25 @@ def build_platform_read_tools_router(db: Database) -> APIRouter:
                     open_text = x.labels is not None and x.labels <= acting.reach.labels
                     if open_text:
                         labels |= x.labels
-                    items.append({"text": x.text if open_text else x.safe or x.text, "link": x.link, "at": x.at})
+                    items.append(
+                        {"text": x.text if open_text else x.safe or x.text, "link": x.link, "at": x.at}
+                    )
                 sections.append({"key": key, "title": title, "total": len(lines), "items": items})
-            text = "\n".join(f"{s['title']}: {i['text']}" for s in sections for i in s["items"]) or "Nothing pending."
+            text = (
+                "\n".join(f"{s['title']}: {i['text']}" for s in sections for i in s["items"])
+                or "Nothing pending."
+            )
             log_reads(
                 conn,
                 task,
                 "conclave",
-                [("morning_brief", sorted(labels), {"kind": "passage", "title": "Morning brief", "text": text[:4000]})],
+                [
+                    (
+                        "morning_brief",
+                        sorted(labels),
+                        {"kind": "passage", "title": "Morning brief", "text": text[:4000]},
+                    )
+                ],
             )
             return {"sections": sections, "since": since, "incomplete": failed, "label_ids": sorted(labels)}
 
@@ -716,14 +806,18 @@ def build_platform_read_tools_router(db: Database) -> APIRouter:
 
         person_b = {**dict(person), "barriers": barriers_of(conn, principal_id)}
         conflicts = barrier_conflicts(conn)
-        for sp in conn.execute("select * from space where kind = 'division' and division_id is not null").fetchall():
+        for sp in conn.execute(
+            "select * from space where kind = 'division' and division_id is not null"
+        ).fetchall():
             if sp["division_id"] in divs:
                 continue
             if not meets_admission(g, sp["admission"] or []):
                 continue
             barriers = space_member_barriers(conn, sp["space_id"])
             crossed = has_active_wall_crossing(conn, principal_id, sp["space_id"])
-            if authorize_join(person_b, sp, barriers, True, has_wall_crossing=crossed, conflict_pairs=conflicts).allowed:
+            if authorize_join(
+                person_b, sp, barriers, True, has_wall_crossing=crossed, conflict_pairs=conflicts
+            ).allowed:
                 divs.add(sp["division_id"])
         return divs
 
@@ -734,7 +828,6 @@ def build_platform_read_tools_router(db: Database) -> APIRouter:
             task, acting = acting_for_task(conn, task_id, "conclave.list_groups")
             space = conn.execute("select * from space where space_id = %s", (task["space_id"],)).fetchone()
             viewer = acting.reach.principal_id
-            # M3: A linked Teams channel has readers outside Conclave; expose only the room's own declared groups.
             linked_teams = bool(
                 conn.execute(
                     "select 1 from channel_binding where space_id = %s and provider = 'teams' and enabled and deleted_at is null limit 1",
@@ -745,20 +838,22 @@ def build_platform_read_tools_router(db: Database) -> APIRouter:
                 allowed_groups = _member_groups_clean(conn, viewer)
                 allowed_divs = _member_accessible_divisions(conn, viewer)
             elif space["kind"] == "division" or linked_teams:
-                # In a division room or Teams-bridged room, expose only groups declared for this room/division
-                # that the viewer holds, so private deal/barrier groups of any member can never leak.
                 declared: set[str] = {
-                    g for clause in (space.get("admission") or []) for g in (clause or []) if not g.startswith("user:")
+                    g
+                    for clause in (space.get("admission") or [])
+                    for g in (clause or [])
+                    if not g.startswith("user:")
                 }
                 div_id = space.get("division_id")
                 if div_id:
-                    drow = conn.execute("select group_ids from division where division_id = %s", (div_id,)).fetchone()
+                    drow = conn.execute(
+                        "select group_ids from division where division_id = %s", (div_id,)
+                    ).fetchone()
                     if drow:
                         declared.update(g for g in (drow["group_ids"] or []) if not g.startswith("user:"))
                 allowed_groups = _member_groups_clean(conn, viewer) & declared
                 allowed_divs = {div_id} if div_id else set()
             else:
-                # Shared private room: strict intersection across ALL active human members so private deal groups never leak!
                 mems = [
                     r["principal_id"]
                     for r in conn.execute(
@@ -806,9 +901,10 @@ def build_platform_read_tools_router(db: Database) -> APIRouter:
                 if not q or q in r["division_id"].casefold() or q in r["display_name"].casefold()
             ][: body.limit]
 
-            # L7: Record audit/lineage trace in read_log without adding false ACG taint labels.
             if groups or divisions:
-                summary_txt = ", ".join([*(g["group_id"] for g in groups), *(d["division_id"] for d in divisions)])
+                summary_txt = ", ".join(
+                    [*(g["group_id"] for g in groups), *(d["division_id"] for d in divisions)]
+                )
                 log_reads(
                     conn,
                     task,
@@ -817,7 +913,12 @@ def build_platform_read_tools_router(db: Database) -> APIRouter:
                         (
                             f"groups:{space['space_id']}",
                             [],
-                            {"kind": "passage", "title": "Groups and divisions", "text": summary_txt[:4000], "from_space": space["space_id"]},
+                            {
+                                "kind": "passage",
+                                "title": "Groups and divisions",
+                                "text": summary_txt[:4000],
+                                "from_space": space["space_id"],
+                            },
                         )
                     ],
                 )
@@ -842,7 +943,9 @@ def build_platform_read_tools_router(db: Database) -> APIRouter:
         with db.tx() as conn:
             task, space, _min_ep, _permitted = _require_task_tool(conn, task_id, "conclave.list_channels")
             who = check_person(conn, task, space, "conclave.list_channels")
-            teams_on = is_feature_enabled(conn, "microsoft_teams", who.principal_id, space_id=space["space_id"])
+            teams_on = is_feature_enabled(
+                conn, "microsoft_teams", who.principal_id, space_id=space["space_id"]
+            )
             rows = conn.execute(
                 """select binding_id, provider, external_channel_name, space_id,
                           post_agent_answers, post_approvals, enabled
@@ -852,7 +955,6 @@ def build_platform_read_tools_router(db: Database) -> APIRouter:
                    order by external_channel_name, binding_id""",
                 (space["space_id"], provider, provider),
             ).fetchall()
-            # L1: Exclude Teams channels whenever the microsoft_teams feature flag is disabled/killed.
             channels = [
                 {
                     "binding_id": r["binding_id"],
@@ -866,7 +968,6 @@ def build_platform_read_tools_router(db: Database) -> APIRouter:
                 for r in rows
                 if r["provider"] != "teams" or teams_on
             ]
-            # L7: Record audit trace in read_log when linked channels are returned.
             if channels:
                 log_reads(
                     conn,
@@ -912,7 +1013,6 @@ def build_platform_read_tools_router(db: Database) -> APIRouter:
             seen_labels: set[int] = set()
             reads: list[tuple[str, list[int], dict[str, Any]]] = []
             unread_count = 0
-            # L5: Paginate across batches so category filtering doesn't miss matches beyond the first 200 rows.
             cursor_at = None
             cursor_id = ""
             batch_size = 200
@@ -950,7 +1050,6 @@ def build_platform_read_tools_router(db: Database) -> APIRouter:
                         open_body = set(r_labels) <= permitted
                         eff_labels = r_labels if open_body else []
                         seen_labels.update(eff_labels)
-                        # M5: Log one read per notification with its exact from_space and labels so source-room rules apply.
                         ev: dict[str, Any] = {"kind": "passage", "title": r["title"], "untrusted": True}
                         if r.get("space_id"):
                             ev["from_space"] = r["space_id"]
@@ -984,8 +1083,6 @@ def build_platform_read_tools_router(db: Database) -> APIRouter:
                 "unread_count": unread_count,
                 "label_ids": sorted(seen_labels),
             }
-
-    # ================================================================ Artifacts & History
 
     @router.get("/v1/tasks/{task_id}/artifacts")
     def list_artifacts_for_task(
@@ -1040,7 +1137,13 @@ def build_platform_read_tools_router(db: Database) -> APIRouter:
                     conn,
                     task,
                     "artifacts",
-                    [("artifacts_list", sorted(seen_labels), {"kind": "artifact", "title": "Room artifacts list"})],
+                    [
+                        (
+                            "artifacts_list",
+                            sorted(seen_labels),
+                            {"kind": "artifact", "title": "Room artifacts list"},
+                        )
+                    ],
                 )
             return {"items": items, "count": len(items), "label_ids": sorted(seen_labels)}
 
@@ -1096,7 +1199,13 @@ def build_platform_read_tools_router(db: Database) -> APIRouter:
                     continue
                 lids = sorted(set(r["label_ids"] or []))
                 seen_labels.update(lids)
-                reads.append((r["message_id"], lids, {"kind": "history", "message_id": r["message_id"], "untrusted": True}))
+                reads.append(
+                    (
+                        r["message_id"],
+                        lids,
+                        {"kind": "history", "message_id": r["message_id"], "untrusted": True},
+                    )
+                )
                 out_msgs.append(
                     {
                         "message_id": r["message_id"],
@@ -1117,13 +1226,13 @@ def build_platform_read_tools_router(db: Database) -> APIRouter:
                 "label_ids": sorted(seen_labels),
             }
 
-    # ================================================================ Grids & Question Sets
-
     @router.post("/v1/tasks/{task_id}/grids/{grid_id}/export-excel")
     def export_grid_excel_for_task(task_id: str, grid_id: str, _=AgentsOrCoreCaller) -> dict:
         with db.tx() as conn:
             task, space, min_ep, permitted = _require_task_tool(conn, task_id, "grids.export_excel")
-            reader = Reader(min_ep, sorted(permitted), ceiling=int(task["epoch"]), principal_id=task["requested_by"])
+            reader = Reader(
+                min_ep, sorted(permitted), ceiling=int(task["epoch"]), principal_id=task["requested_by"]
+            )
             grid = conn.execute(
                 "select * from grid where grid_id = %s and space_id = %s", (grid_id, space["space_id"])
             ).fetchone()
@@ -1131,7 +1240,6 @@ def build_platform_read_tools_router(db: Database) -> APIRouter:
                 raise HTTPException(404, "no such grid in this space")
             columns = columns_of(conn, grid_id, reader)
             rows = read_rows(conn, grid_id, reader, limit=MAX_ROWS)
-            # M-10 + Pass 3 #1: Union grid, column, AND every visible row + source-artifact label before exporting and logging taint!
             row_label_rows = conn.execute(
                 f"select r.label_ids as r_lids, a.label_ids as a_lids {VISIBLE_ROWS}",
                 reader.args(grid_id),
@@ -1140,7 +1248,11 @@ def build_platform_read_tools_router(db: Database) -> APIRouter:
                 {
                     *(int(x) for x in (grid["label_ids"] or [])),
                     *(int(lid) for c in columns for lid in (c["label_ids"] or [])),
-                    *(int(lid) for rr in row_label_rows for lid in (*(rr.get("r_lids") or []), *(rr.get("a_lids") or []))),
+                    *(
+                        int(lid)
+                        for rr in row_label_rows
+                        for lid in (*(rr.get("r_lids") or []), *(rr.get("a_lids") or []))
+                    ),
                 }
             )
             export_id = new_id("gex")
@@ -1155,7 +1267,6 @@ def build_platform_read_tools_router(db: Database) -> APIRouter:
                 "grids",
                 [(f"{grid_id}:export:{export_id}", labels, {"kind": "passage", "title": grid["title"]})],
             )
-        # Render and file actual .xlsx via edge-api when configured; otherwise return export metadata + download path.
         edge_res = _call_edge(
             "POST",
             f"/internal/agent-ops/grids/{grid_id}/export-excel",
@@ -1218,7 +1329,12 @@ def build_platform_read_tools_router(db: Database) -> APIRouter:
                     }
                 )
             if seen_labels:
-                log_reads(conn, task, "question_sets", [("list", sorted(seen_labels), {"kind": "passage", "title": "Question sets"})])
+                log_reads(
+                    conn,
+                    task,
+                    "question_sets",
+                    [("list", sorted(seen_labels), {"kind": "passage", "title": "Question sets"})],
+                )
             return {"items": items, "count": len(items), "label_ids": sorted(seen_labels)}
 
     @router.post("/v1/tasks/{task_id}/question-sets", status_code=201)
@@ -1234,9 +1350,13 @@ def build_platform_read_tools_router(db: Database) -> APIRouter:
             ]
             if hit := _scan_inline_dlp(conn, "\n".join(q_texts)):
                 raise HTTPException(400, f"text blocked by data loss prevention policy ({hit})")
-            labels = sorted(set(_context_label_set(conn, task)) | set(classify_text_to_label_ids(conn, q_texts)))
+            labels = sorted(
+                set(_context_label_set(conn, task)) | set(classify_text_to_label_ids(conn, q_texts))
+            )
             if labels and not label_set_readable(labels, viewer_permitted(conn, actor)):
-                raise HTTPException(403, "This content is restricted and cannot be saved in a personal question set.")
+                raise HTTPException(
+                    403, "This content is restricted and cannot be saved in a personal question set."
+                )
             set_id = new_id("qst")
             conn.execute("select set_config('conclave.actor', %s, true)", (actor,))
             row = conn.execute(
@@ -1260,13 +1380,13 @@ def build_platform_read_tools_router(db: Database) -> APIRouter:
                 "scope": "personal",
             }
 
-    # ================================================================ Monitors (Read-Only)
-
     @router.get("/v1/tasks/{task_id}/monitors/{monitor_id}")
     def read_monitor_for_task(task_id: str, monitor_id: str, _=AgentsOrCoreCaller) -> dict:
         with db.tx() as conn:
             task, space, min_ep, permitted = _require_task_tool(conn, task_id, "monitors.read")
-            scope = MonitorViewer(task["requested_by"], min_ep, frozenset(permitted), max_epoch=int(task["epoch"]))
+            scope = MonitorViewer(
+                task["requested_by"], min_ep, frozenset(permitted), max_epoch=int(task["epoch"])
+            )
             m = conn.execute(
                 "select * from monitor where monitor_id = %s and space_id = %s",
                 (monitor_id, space["space_id"]),
@@ -1306,10 +1426,19 @@ def build_platform_read_tools_router(db: Database) -> APIRouter:
             out = monitor_summaries(conn, rows, scopes)
             labels = sorted({lid for r in rows for lid in (r["label_ids"] or [])})
             if rows:
-                log_reads(conn, task, "monitors", [("all_monitors", labels, {"kind": "monitor", "title": "All monitors", "untrusted": True})])
+                log_reads(
+                    conn,
+                    task,
+                    "monitors",
+                    [
+                        (
+                            "all_monitors",
+                            labels,
+                            {"kind": "monitor", "title": "All monitors", "untrusted": True},
+                        )
+                    ],
+                )
             return {"monitors": out, "count": len(out), "label_ids": labels}
-
-    # ================================================================ Calculators & Scenarios (Read-Only / Personal)
 
     @router.get("/v1/tasks/{task_id}/scenario-templates")
     def list_scenario_templates_for_task(task_id: str, _=AgentsOrCoreCaller) -> dict:
@@ -1350,7 +1479,13 @@ def build_platform_read_tools_router(db: Database) -> APIRouter:
                 conn,
                 task,
                 "scenarios",
-                [(art["artifact_id"], labels, {"kind": "artifact", "title": art.get("title") or art["name"]})],
+                [
+                    (
+                        art["artifact_id"],
+                        labels,
+                        {"kind": "artifact", "title": art.get("title") or art["name"]},
+                    )
+                ],
             )
         edge_res = _call_edge(
             "POST",
@@ -1369,7 +1504,9 @@ def build_platform_read_tools_router(db: Database) -> APIRouter:
         }
 
     @router.post("/v1/tasks/{task_id}/calculators/save-personal", status_code=201)
-    def save_personal_calculator_for_task(task_id: str, body: SavePersonalCalcIn, _=AgentsOrCoreCaller) -> dict:
+    def save_personal_calculator_for_task(
+        task_id: str, body: SavePersonalCalcIn, _=AgentsOrCoreCaller
+    ) -> dict:
         with db.tx() as conn:
             task, space, min_ep, permitted = _require_task_tool(conn, task_id, "calculators.save_personal")
             who = check_person(conn, task, space, "calculators.save_personal")
@@ -1411,7 +1548,9 @@ def build_platform_read_tools_router(db: Database) -> APIRouter:
             carried_labels |= set(classify_text_to_label_ids(conn, texts))
             sorted_labels = sorted(carried_labels)
             if sorted_labels and not label_set_readable(sorted_labels, viewer_permitted(conn, actor)):
-                raise HTTPException(403, "This content is restricted and cannot be saved to your personal library.")
+                raise HTTPException(
+                    403, "This content is restricted and cannot be saved to your personal library."
+                )
             desired_slug = (body.slug or "").strip() or calc_lib.slugify_title(clean_title)
             from . import scenario_words as words
             from .calculator_library_api import _unique_personal_slug
@@ -1427,7 +1566,19 @@ def build_platform_read_tools_router(db: Database) -> APIRouter:
                      agent_discoverable, status, active_version, is_builtin, created_by, updated_by
                    )
                    values (%s, %s, 'personal', %s, %s, %s, %s, %s, %s, %s, false, 'active', 1, false, %s, %s)""",
-                (calc_id, slug, actor, sorted_labels, clean_title, clean_desc, clean_when, clean_cat, tags, actor, actor),
+                (
+                    calc_id,
+                    slug,
+                    actor,
+                    sorted_labels,
+                    clean_title,
+                    clean_desc,
+                    clean_when,
+                    clean_cat,
+                    tags,
+                    actor,
+                    actor,
+                ),
             )
             conn.execute(
                 """insert into calculator_def_version (
@@ -1444,8 +1595,6 @@ def build_platform_read_tools_router(db: Database) -> APIRouter:
                 "warnings": warnings,
                 "link": f"/scenarios?calc={calc_id}",
             }
-
-    # ================================================================ Skills, Workflows & Playbooks
 
     @router.get("/v1/tasks/{task_id}/workflows")
     def list_workflows_for_task(task_id: str, scope: str = "all", _=AgentsOrCoreCaller) -> dict:
@@ -1466,7 +1615,6 @@ def build_platform_read_tools_router(db: Database) -> APIRouter:
                     continue
                 if not _can_view_workflow(conn, r, viewer):
                     continue
-                # Pass 3 #9: Never list workflows carrying labels outside the current room's permitted epoch scope!
                 if not label_set_readable(r.get("label_ids") or [], permitted):
                     continue
                 trigs = conn.execute(
@@ -1489,7 +1637,12 @@ def build_platform_read_tools_router(db: Database) -> APIRouter:
                     }
                 )
             if seen_labels:
-                log_reads(conn, task, "workflows", [("list", sorted(seen_labels), {"kind": "passage", "title": "Workflows"})])
+                log_reads(
+                    conn,
+                    task,
+                    "workflows",
+                    [("list", sorted(seen_labels), {"kind": "passage", "title": "Workflows"})],
+                )
             return {"workflows": items, "count": len(items), "label_ids": sorted(seen_labels)}
 
     @router.get("/v1/tasks/{task_id}/workflows/{workflow_id}/runs")
@@ -1499,12 +1652,13 @@ def build_platform_read_tools_router(db: Database) -> APIRouter:
             task, space, _min_ep, permitted = _require_task_tool(conn, task_id, "workflows.runs")
             who = check_person(conn, task, space, "workflows.runs")
             alone = is_alone(conn, space)
-            wf = conn.execute("select * from workflow_agent where workflow_id = %s", (workflow_id,)).fetchone()
+            wf = conn.execute(
+                "select * from workflow_agent where workflow_id = %s", (workflow_id,)
+            ).fetchone()
             if not wf or not _can_view_workflow(conn, wf, who.principal_id):
                 raise HTTPException(404, "unknown workflow")
             if wf["scope"] == "user" and not alone:
                 raise HTTPException(403, NOT_PRIVATE)
-            # M-1: Never expose another room's workflow name or runs inside a shared room!
             if wf["scope"] == "space" and not alone and wf.get("space_id") != space["space_id"]:
                 raise HTTPException(403, NOT_PRIVATE)
             readable_labels = who.labels if alone else permitted
@@ -1523,15 +1677,30 @@ def build_platform_read_tools_router(db: Database) -> APIRouter:
                 seen_labels.update(int(x) for x in (r.get("label_ids") or []))
                 out.append({k: v for k, v in r.items() if k != "label_ids"})
             if seen_labels:
-                log_reads(conn, task, "workflows", [(f"{workflow_id}:runs", sorted(seen_labels), {"kind": "passage", "title": wf["name"]})])
-            return {"workflow_id": workflow_id, "name": wf["name"], "runs": out, "count": len(out), "label_ids": sorted(seen_labels)}
+                log_reads(
+                    conn,
+                    task,
+                    "workflows",
+                    [(f"{workflow_id}:runs", sorted(seen_labels), {"kind": "passage", "title": wf["name"]})],
+                )
+            return {
+                "workflow_id": workflow_id,
+                "name": wf["name"],
+                "runs": out,
+                "count": len(out),
+                "label_ids": sorted(seen_labels),
+            }
 
     @router.post("/v1/tasks/{task_id}/workflows/{workflow_id}/update-draft")
-    def update_workflow_draft_for_task(task_id: str, workflow_id: str, body: WorkflowUpdateDraftIn, _=AgentsOrCoreCaller) -> dict:
+    def update_workflow_draft_for_task(
+        task_id: str, workflow_id: str, body: WorkflowUpdateDraftIn, _=AgentsOrCoreCaller
+    ) -> dict:
         with db.tx() as conn:
             task, space, _min_ep, _permitted = _require_task_tool(conn, task_id, "workflows.update_draft")
             who = check_person(conn, task, space, "workflows.update_draft")
-            wf = conn.execute("select * from workflow_agent where workflow_id = %s for update", (workflow_id,)).fetchone()
+            wf = conn.execute(
+                "select * from workflow_agent where workflow_id = %s for update", (workflow_id,)
+            ).fetchone()
             if not wf or wf["scope"] != "user" or wf.get("owner_principal_id") != who.principal_id:
                 raise HTTPException(404, "draft workflow not found")
             if wf["enabled"]:
@@ -1592,7 +1761,9 @@ def build_platform_read_tools_router(db: Database) -> APIRouter:
         with db.tx() as conn:
             task, space, _min_ep, _permitted = _require_task_tool(conn, task_id, "workflows.instantiate")
             who = check_person(conn, task, space, "workflows.instantiate")
-            tpl = conn.execute("select * from workflow_agent where workflow_id = %s", (workflow_id,)).fetchone()
+            tpl = conn.execute(
+                "select * from workflow_agent where workflow_id = %s", (workflow_id,)
+            ).fetchone()
             if not tpl or tpl["scope"] != "template" or not _can_view_workflow(conn, tpl, who.principal_id):
                 raise HTTPException(404, "workflow template not found")
             trigs = conn.execute(
@@ -1620,20 +1791,31 @@ def build_platform_read_tools_router(db: Database) -> APIRouter:
             }
 
     @router.post("/v1/tasks/{task_id}/skills/{skill_id}/update-draft")
-    def update_skill_draft_for_task(task_id: str, skill_id: str, body: SkillUpdateDraftIn, _=AgentsOrCoreCaller) -> dict:
+    def update_skill_draft_for_task(
+        task_id: str, skill_id: str, body: SkillUpdateDraftIn, _=AgentsOrCoreCaller
+    ) -> dict:
         with db.tx() as conn:
             task, space, _min_ep, _permitted = _require_task_tool(conn, task_id, "skills.update_draft")
             who = check_person(conn, task, space, "skills.update_draft")
             sk = conn.execute("select * from skill where skill_id = %s for update", (skill_id,)).fetchone()
-            if not sk or sk["scope"] != "personal" or sk.get("owner_id") != who.principal_id or not may_read_draft(conn, sk, who.principal_id):
+            if (
+                not sk
+                or sk["scope"] != "personal"
+                or sk.get("owner_id") != who.principal_id
+                or not may_read_draft(conn, sk, who.principal_id)
+            ):
                 raise HTTPException(404, "draft skill not found")
             if sk["enabled"]:
                 raise HTTPException(409, "only disabled draft skills can be edited directly by an agent")
             next_instr = body.instructions.strip() if body.instructions is not None else sk["instructions"]
-            next_params = _validate_params(body.inputs) if body.inputs is not None else (sk.get("parameters") or [])
+            next_params = (
+                _validate_params(body.inputs) if body.inputs is not None else (sk.get("parameters") or [])
+            )
             unknown_ph = set(_PLACEHOLDER_RE.findall(next_instr)) - {p["name"] for p in next_params}
             if unknown_ph:
-                raise HTTPException(422, f"list these placeholders in inputs: {', '.join(sorted(unknown_ph))}")
+                raise HTTPException(
+                    422, f"list these placeholders in inputs: {', '.join(sorted(unknown_ph))}"
+                )
             texts = [x for x in (body.name, body.description, body.instructions) if x]
             if texts and (hit := _scan_inline_dlp(conn, "\n".join(texts))):
                 raise HTTPException(400, f"text blocked by data loss prevention policy ({hit})")
@@ -1684,7 +1866,6 @@ def build_platform_read_tools_router(db: Database) -> APIRouter:
                        from playbook_run where playbook_id = %s order by started_at desc limit 20""",
                     (pb["playbook_id"],),
                 ).fetchall()
-                # C3: Filter recent_runs through _load_visible_run + acting.reach so non-members never see private run IDs.
                 runs = []
                 for cr in cand_runs:
                     try:
@@ -1712,7 +1893,9 @@ def build_platform_read_tools_router(db: Database) -> APIRouter:
             return {"playbooks": items, "count": len(items)}
 
     @router.post("/v1/tasks/{task_id}/playbooks/{playbook_id}/diff")
-    def diff_playbook_for_task(task_id: str, playbook_id: str, body: PlaybookDiffIn, _=AgentsOrCoreCaller) -> dict:
+    def diff_playbook_for_task(
+        task_id: str, playbook_id: str, body: PlaybookDiffIn, _=AgentsOrCoreCaller
+    ) -> dict:
         with db.tx() as conn:
             task, acting = acting_for_task(conn, task_id, "playbooks.diff")
             space = conn.execute("select * from space where space_id = %s", (task["space_id"],)).fetchone()
@@ -1723,7 +1906,6 @@ def build_platform_read_tools_router(db: Database) -> APIRouter:
             if not acting.alone and pb.get("space_id") and pb["space_id"] != space["space_id"]:
                 raise HTTPException(403, NOT_PRIVATE)
             if body.left_run_id and body.right_run_id:
-                # C3: Authorize both runs with _load_visible_run (membership, joined_epoch, message labels) + acting.reach.
                 left = _load_visible_run(conn, body.left_run_id, who.principal_id, who.labels)
                 right = _load_visible_run(conn, body.right_run_id, who.principal_id, who.labels)
                 if left["playbook_id"] != playbook_id or right["playbook_id"] != playbook_id:
@@ -1731,7 +1913,6 @@ def build_platform_read_tools_router(db: Database) -> APIRouter:
                 if left["space_id"] not in acting.reach.rooms or right["space_id"] not in acting.reach.rooms:
                     raise HTTPException(404, "playbook run not found")
             else:
-                # C3: Status column allows running/done/failed/cancelled (not 'completed'), and every candidate must pass _load_visible_run.
                 cand = conn.execute(
                     """select run_id from playbook_run
                        where playbook_id = %s and status = 'done'
@@ -1756,7 +1937,9 @@ def build_platform_read_tools_router(db: Database) -> APIRouter:
             r_body = right.get("message_body")
             if not isinstance(l_body, dict) or not isinstance(r_body, dict):
                 raise HTTPException(404, "playbook run outputs unavailable")
-            eff_labels = sorted(set(left.get("message_label_ids") or []) | set(right.get("message_label_ids") or []))
+            eff_labels = sorted(
+                set(left.get("message_label_ids") or []) | set(right.get("message_label_ids") or [])
+            )
             if not label_set_readable(eff_labels, acting.reach.labels):
                 raise HTTPException(404, "playbook runs outside permitted scope")
             l_text, r_text = text_with_notes(l_body), text_with_notes(r_body)
@@ -1768,7 +1951,13 @@ def build_platform_read_tools_router(db: Database) -> APIRouter:
                 conn,
                 task,
                 "playbooks",
-                [(f"{playbook_id}:{left['run_id']}:{right['run_id']}", eff_labels, {"kind": "passage", "title": pb["name"], "untrusted": True})],
+                [
+                    (
+                        f"{playbook_id}:{left['run_id']}:{right['run_id']}",
+                        eff_labels,
+                        {"kind": "passage", "title": pb["name"], "untrusted": True},
+                    )
+                ],
             )
             return {
                 "playbook_id": playbook_id,
@@ -1781,8 +1970,6 @@ def build_platform_read_tools_router(db: Database) -> APIRouter:
                 "truncated": lt or rt or htrunc or len(hunks) > 30,
                 "label_ids": eff_labels,
             }
-
-    # ================================================================ Pinned Room Memory (Read-Only)
 
     @router.get("/v1/tasks/{task_id}/room-memories")
     def list_all_room_memories_for_task(task_id: str, limit: int = 50, _=AgentsOrCoreCaller) -> dict:
@@ -1804,7 +1991,18 @@ def build_platform_read_tools_router(db: Database) -> APIRouter:
             for r in rows:
                 lids = sorted(set(r["label_ids"] or []))
                 seen_labels.update(lids)
-                reads.append((r["memory_id"], lids, {"kind": "passage", "title": r["title"] or "Pinned note", "text": r["body"][:2000], "untrusted": True}))
+                reads.append(
+                    (
+                        r["memory_id"],
+                        lids,
+                        {
+                            "kind": "passage",
+                            "title": r["title"] or "Pinned note",
+                            "text": r["body"][:2000],
+                            "untrusted": True,
+                        },
+                    )
+                )
                 items.append(
                     {
                         "memory_id": r["memory_id"],
@@ -1817,8 +2015,6 @@ def build_platform_read_tools_router(db: Database) -> APIRouter:
             log_reads(conn, task, "memory", reads)
             return {"memories": items, "count": len(items), "label_ids": sorted(seen_labels)}
 
-    # ================================================================ Co-Review, Comments & Diffs (Read-Only)
-
     @router.post("/v1/tasks/{task_id}/diffs/files")
     def compare_files_for_task(task_id: str, body: CompareFilesIn, _=AgentsOrCoreCaller) -> dict:
         with db.tx() as conn:
@@ -1828,7 +2024,13 @@ def build_platform_read_tools_router(db: Database) -> APIRouter:
                    where artifact_id = any(%s) and space_id = %s and deleted_at is null
                      and classification_state = 'ready' and epoch >= %s and epoch <= %s
                      and label_ids <@ %s::int[]""",
-                ([body.left_artifact_id, body.right_artifact_id], space["space_id"], min_ep, task["epoch"], sorted(permitted)),
+                (
+                    [body.left_artifact_id, body.right_artifact_id],
+                    space["space_id"],
+                    min_ep,
+                    task["epoch"],
+                    sorted(permitted),
+                ),
             ).fetchall()
             by_id = {a["artifact_id"]: a for a in arts}
             left, right = by_id.get(body.left_artifact_id), by_id.get(body.right_artifact_id)
@@ -1850,11 +2052,29 @@ def build_platform_read_tools_router(db: Database) -> APIRouter:
                 conn,
                 task,
                 "diffs",
-                [(f"{left['artifact_id']}:{right['artifact_id']}", labels, {"kind": "passage", "title": f"Diff {left['name']} vs {right['name']}", "untrusted": True})],
+                [
+                    (
+                        f"{left['artifact_id']}:{right['artifact_id']}",
+                        labels,
+                        {
+                            "kind": "passage",
+                            "title": f"Diff {left['name']} vs {right['name']}",
+                            "untrusted": True,
+                        },
+                    )
+                ],
             )
             return {
-                "left": {"artifact_id": left["artifact_id"], "name": left["name"], "version": left["version"]},
-                "right": {"artifact_id": right["artifact_id"], "name": right["name"], "version": right["version"]},
+                "left": {
+                    "artifact_id": left["artifact_id"],
+                    "name": left["name"],
+                    "version": left["version"],
+                },
+                "right": {
+                    "artifact_id": right["artifact_id"],
+                    "name": right["name"],
+                    "version": right["version"],
+                },
                 "counts": counts,
                 "hunks": hunks[:40],
                 "truncated": lt or rt or htrunc or len(hunks) > 40,
@@ -1870,7 +2090,13 @@ def build_platform_read_tools_router(db: Database) -> APIRouter:
                    where artifact_id = any(%s) and space_id = %s and deleted_at is null
                      and classification_state = 'ready' and epoch >= %s and epoch <= %s
                      and label_ids <@ %s::int[]""",
-                ([body.left_artifact_id, body.right_artifact_id], space["space_id"], min_ep, task["epoch"], sorted(permitted)),
+                (
+                    [body.left_artifact_id, body.right_artifact_id],
+                    space["space_id"],
+                    min_ep,
+                    task["epoch"],
+                    sorted(permitted),
+                ),
             ).fetchall()
             by_id = {a["artifact_id"]: a for a in arts}
             left, right = by_id.get(body.left_artifact_id), by_id.get(body.right_artifact_id)
@@ -1894,11 +2120,29 @@ def build_platform_read_tools_router(db: Database) -> APIRouter:
                 conn,
                 task,
                 "diffs",
-                [(f"{left['artifact_id']}:{right['artifact_id']}", labels, {"kind": "artifact", "title": f"Diff {left.get('title') or left['name']} vs {right.get('title') or right['name']}", "untrusted": True})],
+                [
+                    (
+                        f"{left['artifact_id']}:{right['artifact_id']}",
+                        labels,
+                        {
+                            "kind": "artifact",
+                            "title": f"Diff {left.get('title') or left['name']} vs {right.get('title') or right['name']}",
+                            "untrusted": True,
+                        },
+                    )
+                ],
             )
             return {
-                "left": {"artifact_id": left["artifact_id"], "title": left.get("title") or left["name"], "version": left["version"]},
-                "right": {"artifact_id": right["artifact_id"], "title": right.get("title") or right["name"], "version": right["version"]},
+                "left": {
+                    "artifact_id": left["artifact_id"],
+                    "title": left.get("title") or left["name"],
+                    "version": left["version"],
+                },
+                "right": {
+                    "artifact_id": right["artifact_id"],
+                    "title": right.get("title") or right["name"],
+                    "version": right["version"],
+                },
                 "counts": counts,
                 "hunks": hunks[:40],
                 "truncated": lt or rt or htrunc or len(hunks) > 40,
@@ -1944,7 +2188,18 @@ def build_platform_read_tools_router(db: Database) -> APIRouter:
             )
             labels = sorted(comment_labels(found))
             if found:
-                log_reads(conn, task, "comments", [("comments_list", labels, {"kind": "passage", "title": "Review comments", "untrusted": True})])
+                log_reads(
+                    conn,
+                    task,
+                    "comments",
+                    [
+                        (
+                            "comments_list",
+                            labels,
+                            {"kind": "passage", "title": "Review comments", "untrusted": True},
+                        )
+                    ],
+                )
             items = [
                 {
                     **comment_for_agent(c),
@@ -1954,8 +2209,6 @@ def build_platform_read_tools_router(db: Database) -> APIRouter:
                 for c in found
             ]
             return {"comments": items, "count": len(items), "label_ids": labels}
-
-    # ================================================================ Verification & Sign-Off
 
     @router.post("/v1/tasks/{task_id}/verification/status")
     def verification_status_for_task(task_id: str, body: VerificationStatusIn, _=AgentsOrCoreCaller) -> dict:
@@ -1977,7 +2230,12 @@ def build_platform_read_tools_router(db: Database) -> APIRouter:
                 else []
             )
             labels = sorted({*(int(x) for x in (msg["label_ids"] or [])), *chk_lids})
-            log_reads(conn, task, "verification", [(body.message_id, labels, {"kind": "passage", "title": "Verification status"})])
+            log_reads(
+                conn,
+                task,
+                "verification",
+                [(body.message_id, labels, {"kind": "passage", "title": "Verification status"})],
+            )
             return {"message_id": body.message_id, **state, "label_ids": labels}
 
     @router.post("/v1/tasks/{task_id}/verification/check-answer")
@@ -1994,7 +2252,9 @@ def build_platform_read_tools_router(db: Database) -> APIRouter:
                 raise HTTPException(404, "agent answer not found in this room")
             src_task = message_run(conn, msg)
             if not src_task:
-                raise HTTPException(409, "this answer's sources aren't in this room, so it can't be checked here")
+                raise HTTPException(
+                    409, "this answer's sources aren't in this room, so it can't be checked here"
+                )
             check_message(conn, msg, src_task, requested_by=task["requested_by"], again=True)
             state = answer_state(conn, space, msg, task["requested_by"], permitted, full=True)
             chk = current_check(conn, "message", msg["message_id"])
@@ -2004,8 +2264,12 @@ def build_platform_read_tools_router(db: Database) -> APIRouter:
                 else []
             )
             labels = sorted({*(int(x) for x in (msg["label_ids"] or [])), *chk_lids})
-            # H4 + M-10: Always record full read taint (message + check labels) before returning verification state.
-            log_reads(conn, task, "verification", [(body.message_id, labels, {"kind": "passage", "title": "Verification check"})])
+            log_reads(
+                conn,
+                task,
+                "verification",
+                [(body.message_id, labels, {"kind": "passage", "title": "Verification check"})],
+            )
         from .jobs import wake_job
 
         wake_job("verify-run")
@@ -2024,12 +2288,31 @@ def build_platform_read_tools_router(db: Database) -> APIRouter:
             if not art:
                 raise HTTPException(404, "workbook artifact not found in this room")
             chk = current_check(conn, "workbook", body.artifact_id)
-            labels = sorted({*(art["label_ids"] or []), *((chk["label_ids"] or []) if (chk and label_set_readable(chk["label_ids"], permitted)) else [])})
-            # H4: Always record the workbook artifact read (cached AND uncached paths).
-            log_reads(conn, task, "verification", [(body.artifact_id, labels, {"kind": "artifact", "title": art["name"]})])
+            labels = sorted(
+                {
+                    *(art["label_ids"] or []),
+                    *(
+                        (chk["label_ids"] or [])
+                        if (chk and label_set_readable(chk["label_ids"], permitted))
+                        else []
+                    ),
+                }
+            )
+            log_reads(
+                conn,
+                task,
+                "verification",
+                [(body.artifact_id, labels, {"kind": "artifact", "title": art["name"]})],
+            )
             if chk and label_set_readable(chk["label_ids"], permitted):
                 findings = chk["findings"] if isinstance(chk["findings"], dict) else {}
-                return {"artifact_id": body.artifact_id, "name": art["name"], "status": "done", **findings, "label_ids": labels}
+                return {
+                    "artifact_id": body.artifact_id,
+                    "name": art["name"],
+                    "status": "done",
+                    **findings,
+                    "label_ids": labels,
+                }
         edge_res = _call_edge(
             "POST",
             f"/internal/agent-ops/artifacts/{body.artifact_id}/workbook-check",
@@ -2069,11 +2352,25 @@ def build_platform_read_tools_router(db: Database) -> APIRouter:
                 if not row:
                     raise HTTPException(404, "artifact not found in this room")
                 sha = str(row.get("content_sha256") or "")
-            approvals = approvals_of(conn, body.subject_kind, body.subject_id, sha, task["requested_by"], permitted, space=space)
-            why = why_not_approve(conn, body.subject_kind, row, task["requested_by"], space=space, mine=permitted)
+            approvals = approvals_of(
+                conn, body.subject_kind, body.subject_id, sha, task["requested_by"], permitted, space=space
+            )
+            why = why_not_approve(
+                conn, body.subject_kind, row, task["requested_by"], space=space, mine=permitted
+            )
             labels = sorted(set(row.get("label_ids") or []))
-            # H4: Always record read taint before returning signoff status.
-            log_reads(conn, task, "signoff", [(f"{body.subject_kind}:{body.subject_id}", labels, {"kind": "passage", "title": "Signoff status"})])
+            log_reads(
+                conn,
+                task,
+                "signoff",
+                [
+                    (
+                        f"{body.subject_kind}:{body.subject_id}",
+                        labels,
+                        {"kind": "passage", "title": "Signoff status"},
+                    )
+                ],
+            )
             return {
                 "subject_kind": body.subject_kind,
                 "subject_id": body.subject_id,
@@ -2083,8 +2380,6 @@ def build_platform_read_tools_router(db: Database) -> APIRouter:
                 "why_not": why,
                 "label_ids": labels,
             }
-
-    # ================================================================ External File Sources (Read-Only)
 
     @router.get("/v1/tasks/{task_id}/file-sources")
     def list_file_sources_for_task(task_id: str, _=AgentsOrCoreCaller) -> dict:
@@ -2105,19 +2400,25 @@ def build_platform_read_tools_router(db: Database) -> APIRouter:
             return {"sources": rows, "count": len(rows)}
 
     @router.post("/v1/tasks/{task_id}/file-sources/{source_id}/browse")
-    def browse_file_source_for_task(task_id: str, source_id: str, body: FileSourceBrowseIn, _=AgentsOrCoreCaller) -> dict:
+    def browse_file_source_for_task(
+        task_id: str, source_id: str, body: FileSourceBrowseIn, _=AgentsOrCoreCaller
+    ) -> dict:
         with db.tx() as conn:
             task, space, _min_ep, permitted = _require_task_tool(conn, task_id, "file_sources.browse")
             who = check_person(conn, task, space, "file_sources.browse")
-            src = conn.execute("select * from file_source where source_id = %s and enabled", (source_id,)).fetchone()
-            if not src or (src["allowed_groups"] and not set(src["allowed_groups"]) & set(groups_of(conn, who.principal_id))):
+            src = conn.execute(
+                "select * from file_source where source_id = %s and enabled", (source_id,)
+            ).fetchone()
+            if not src or (
+                src["allowed_groups"]
+                and not set(src["allowed_groups"]) & set(groups_of(conn, who.principal_id))
+            ):
                 raise HTTPException(404, "this file source isn't available to you")
             if src["kind"] == "microsoft" and not is_alone(conn, space):
                 raise HTTPException(
                     403,
                     "Browsing a personal Microsoft 365 file source is restricted to private personal sessions.",
                 )
-            # M7: Label restricted folder sources with their allowed_groups and refuse if this room cannot read them.
             src_labels: list[int] = []
             if src["allowed_groups"]:
                 src_lid = intern_label(conn, Label.of(any_of=list(src["allowed_groups"])))
@@ -2135,7 +2436,13 @@ def build_platform_read_tools_router(db: Database) -> APIRouter:
                 conn,
                 task,
                 "file_sources",
-                [(f"{source_id}:{body.at}", src_labels, {"kind": "passage", "title": src["name"], "untrusted": True})],
+                [
+                    (
+                        f"{source_id}:{body.at}",
+                        src_labels,
+                        {"kind": "passage", "title": src["name"], "untrusted": True},
+                    )
+                ],
             )
         edge_res = _call_edge(
             "POST",
@@ -2145,10 +2452,15 @@ def build_platform_read_tools_router(db: Database) -> APIRouter:
         if edge_res:
             return {"source_id": source_id, "name": src["name"], **edge_res, "label_ids": src_labels}
         if src_kind == "folder":
-            return {"source_id": source_id, "name": src["name"], **_browse_local_folder(str(src_settings.get("path") or ""), body.at, body.query), "label_ids": src_labels}
-        raise HTTPException(502, "Microsoft 365 file browsing requires edge-api (CONCLAVE_EDGE_URL) to be configured.")
-
-    # ================================================================ Daily Digest (Read-Only in Chat)
+            return {
+                "source_id": source_id,
+                "name": src["name"],
+                **_browse_local_folder(str(src_settings.get("path") or ""), body.at, body.query),
+                "label_ids": src_labels,
+            }
+        raise HTTPException(
+            502, "Microsoft 365 file browsing requires edge-api (CONCLAVE_EDGE_URL) to be configured."
+        )
 
     @router.post("/v1/tasks/{task_id}/digest/list")
     def list_digest_for_task(task_id: str, body: DigestListIn, _=AgentsOrCoreCaller) -> dict:
@@ -2157,9 +2469,15 @@ def build_platform_read_tools_router(db: Database) -> APIRouter:
             if not acting.alone:
                 raise HTTPException(403, NOT_PRIVATE)
             viewer = acting.reach.principal_id
-            pref = conn.execute("select extras from user_preference where principal_id = %s", (viewer,)).fetchone()
+            pref = conn.execute(
+                "select extras from user_preference where principal_id = %s", (viewer,)
+            ).fetchone()
             saved_sens = 50
-            if pref and isinstance(pref.get("extras"), dict) and isinstance(pref["extras"].get("digest_sensitivity"), int):
+            if (
+                pref
+                and isinstance(pref.get("extras"), dict)
+                and isinstance(pref["extras"].get("digest_sensitivity"), int)
+            ):
                 saved_sens = pref["extras"]["digest_sensitivity"]
             threshold = body.min_score if body.min_score is not None else saved_sens
             rows = conn.execute(
@@ -2190,16 +2508,37 @@ def build_platform_read_tools_router(db: Database) -> APIRouter:
                 if len(items) >= body.limit:
                     break
             if items:
-                log_reads(conn, task, "digest", [("digest_list", sorted(seen_labels), {"kind": "passage", "title": "Daily Digest", "untrusted": True})])
-            return {"items": items, "count": len(items), "sensitivity": threshold, "label_ids": sorted(seen_labels)}
-
-    # ================================================================ Admin & Compliance (RBAC-Gated, Read-Only)
+                log_reads(
+                    conn,
+                    task,
+                    "digest",
+                    [
+                        (
+                            "digest_list",
+                            sorted(seen_labels),
+                            {"kind": "passage", "title": "Daily Digest", "untrusted": True},
+                        )
+                    ],
+                )
+            return {
+                "items": items,
+                "count": len(items),
+                "sensitivity": threshold,
+                "label_ids": sorted(seen_labels),
+            }
 
     @router.post("/v1/tasks/{task_id}/admin/simulate-approval")
-    def admin_simulate_approval_for_task(task_id: str, body: AdminSimulateApprovalIn, _=AgentsOrCoreCaller) -> dict:
+    def admin_simulate_approval_for_task(
+        task_id: str, body: AdminSimulateApprovalIn, _=AgentsOrCoreCaller
+    ) -> dict:
         with db.tx() as conn:
             _task, _space, actor = _require_operator_task(
-                conn, task_id, "admin.simulate_approval", "policies.platform", "policies.compliance", "policies.division"
+                conn,
+                task_id,
+                "admin.simulate_approval",
+                "policies.platform",
+                "policies.compliance",
+                "policies.division",
             )
             sp = conn.execute("select * from space where space_id = %s", (body.space_id,)).fetchone()
             if not sp:
@@ -2237,8 +2576,12 @@ def build_platform_read_tools_router(db: Database) -> APIRouter:
     @router.post("/v1/tasks/{task_id}/admin/spend-summary")
     def admin_spend_summary_for_task(task_id: str, body: AdminSpendIn, _=AgentsOrCoreCaller) -> dict:
         with db.tx() as conn:
-            _task, _space, actor = _require_operator_task(conn, task_id, "admin.spend_summary", "spend.view", "spend.manage")
-            scopes = permission_scopes(conn, actor, "spend.view") | permission_scopes(conn, actor, "spend.manage")
+            _task, _space, actor = _require_operator_task(
+                conn, task_id, "admin.spend_summary", "spend.view", "spend.manage"
+            )
+            scopes = permission_scopes(conn, actor, "spend.view") | permission_scopes(
+                conn, actor, "spend.manage"
+            )
             firm = "*" in scopes
             start, end = _month(body.month)
             args = {"start": start, "end": end, "firm": firm, "divs": sorted(scopes)}
@@ -2294,13 +2637,17 @@ def build_platform_read_tools_router(db: Database) -> APIRouter:
         if days not in PERIODS:
             days = 30
         with db.tx() as conn:
-            _task, _space, _actor = _require_operator_task(conn, task_id, "admin.model_quality", "models.manage")
+            _task, _space, _actor = _require_operator_task(
+                conn, task_id, "admin.model_quality", "models.manage"
+            )
             return model_quality(conn, days)
 
     @router.get("/v1/tasks/{task_id}/admin/features-status")
     def admin_features_status_for_task(task_id: str, category: str = "", _=AgentsOrCoreCaller) -> dict:
         with db.tx() as conn:
-            _task, _space, _actor = _require_operator_task(conn, task_id, "admin.features_status", "features.govern")
+            _task, _space, _actor = _require_operator_task(
+                conn, task_id, "admin.features_status", "features.govern"
+            )
             ensure_feature_catalog(conn)
             flags = conn.execute(
                 "select feature_key, parent_key, category, display_name, default_enabled, kill_switched, kill_reason from feature_flag order by category, feature_key"
@@ -2326,7 +2673,9 @@ def build_platform_read_tools_router(db: Database) -> APIRouter:
     @router.get("/v1/tasks/{task_id}/admin/connectors-status")
     def admin_connectors_status_for_task(task_id: str, _=AgentsOrCoreCaller) -> dict:
         with db.tx() as conn:
-            _task, _space, _actor = _require_operator_task(conn, task_id, "admin.connectors_status", "connectors.manage")
+            _task, _space, _actor = _require_operator_task(
+                conn, task_id, "admin.connectors_status", "connectors.manage"
+            )
             pc = latest_platform_config(conn)
             rows = conn.execute(
                 """select server_id, display_name, description, url, auth_type, access_mode, rollout_scope,
@@ -2343,9 +2692,13 @@ def build_platform_read_tools_router(db: Database) -> APIRouter:
             }
 
     @router.post("/v1/tasks/{task_id}/compliance/audit-search")
-    def compliance_audit_search_for_task(task_id: str, body: ComplianceAuditSearchIn, _=AgentsOrCoreCaller) -> dict:
+    def compliance_audit_search_for_task(
+        task_id: str, body: ComplianceAuditSearchIn, _=AgentsOrCoreCaller
+    ) -> dict:
         with db.tx() as conn:
-            _task, _space, _actor = _require_operator_task(conn, task_id, "compliance.audit_search", "audit.view")
+            _task, _space, _actor = _require_operator_task(
+                conn, task_id, "compliance.audit_search", "audit.view"
+            )
             if body.kind == "token_mints":
                 rows = conn.execute(
                     """select jti, task_id, audience, tool, decision, reason, created_at
@@ -2384,14 +2737,15 @@ def build_platform_read_tools_router(db: Database) -> APIRouter:
                        order by seq desc limit %s""",
                     (body.stream, body.stream, body.record_id, body.record_id, body.limit),
                 ).fetchall()
-            # C4: Use the exact fail-closed allow-list sanitizer from audit.py (zero private-room god-mode).
-            check_ids = sorted({
-                str(r["record"].get("check_id"))
-                for r in rows
-                if r["stream"] in ("content_claim", "claim_acceptance")
-                and isinstance(r["record"], dict)
-                and r["record"].get("check_id")
-            })
+            check_ids = sorted(
+                {
+                    str(r["record"].get("check_id"))
+                    for r in rows
+                    if r["stream"] in ("content_claim", "claim_acceptance")
+                    and isinstance(r["record"], dict)
+                    and r["record"].get("check_id")
+                }
+            )
             division_check_ids = (
                 {
                     r["check_id"]
@@ -2404,13 +2758,15 @@ def build_platform_read_tools_router(db: Database) -> APIRouter:
                 if check_ids
                 else set()
             )
-            task_ids = sorted({
-                str(r["record"].get("task_id"))
-                for r in rows
-                if r["stream"] in ("approval", "read_log")
-                and isinstance(r["record"], dict)
-                and r["record"].get("task_id")
-            })
+            task_ids = sorted(
+                {
+                    str(r["record"].get("task_id"))
+                    for r in rows
+                    if r["stream"] in ("approval", "read_log")
+                    and isinstance(r["record"], dict)
+                    and r["record"].get("task_id")
+                }
+            )
             division_task_ids = (
                 {
                     r["task_id"]
@@ -2463,7 +2819,6 @@ def build_platform_read_tools_router(db: Database) -> APIRouter:
                 sp = conn.execute("select * from space where space_id = %s", (t["space_id"],)).fetchone()
                 if not sp:
                     raise HTTPException(404, "not found")
-                # C4: Enforce identical zero-god-mode authorization as /v1/lineage!
                 allow_comp = compliance_may_see_space_item(
                     conn, sp, actor, person=person, task_id=t["root_task_id"]
                 )
@@ -2476,7 +2831,8 @@ def build_platform_read_tools_router(db: Database) -> APIRouter:
                     t_labels = [
                         r["label_id"]
                         for r in conn.execute(
-                            "select distinct label_id from read_log where root_task_id = %s", (t["root_task_id"],)
+                            "select distinct label_id from read_log where root_task_id = %s",
+                            (t["root_task_id"],),
                         ).fetchall()
                     ]
                     if (
@@ -2491,7 +2847,9 @@ def build_platform_read_tools_router(db: Database) -> APIRouter:
                         "insert into audit_event (stream, record_id, op, record) values ('lineage_access', %s, 'read', %s)",
                         (
                             body.task_id,
-                            json.dumps({"viewer": actor, "task_id": body.task_id, "via": "compliance.lineage"}),
+                            json.dumps(
+                                {"viewer": actor, "task_id": body.task_id, "via": "compliance.lineage"}
+                            ),
                         ),
                     )
                 reads = conn.execute(
@@ -2509,12 +2867,16 @@ def build_platform_read_tools_router(db: Database) -> APIRouter:
                        from approval where task_id = %s order by created_at desc limit %s""",
                     (body.task_id, body.limit),
                 ).fetchall()
-                return {"task_id": body.task_id, "reads": reads, "artifacts": artifacts, "approvals": approvals}
+                return {
+                    "task_id": body.task_id,
+                    "reads": reads,
+                    "artifacts": artifacts,
+                    "approvals": approvals,
+                }
             if body.source_ref:
                 clean_ref = body.source_ref.strip()
                 if len(clean_ref) < 2:
                     raise HTTPException(422, "source_ref must be at least 2 characters")
-                # C4: Escape ILIKE wildcards and filter strictly to spaces compliance is authorized to inspect.
                 escaped = clean_ref.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
                 conn.execute(
                     "insert into audit_event (stream, record_id, op, record) values ('lineage_access', %s, 'read', %s)",
@@ -2536,11 +2898,15 @@ def build_platform_read_tools_router(db: Database) -> APIRouter:
                 for r in cand_rows:
                     sid = r["space_id"]
                     if sid not in space_cache:
-                        space_cache[sid] = conn.execute("select * from space where space_id = %s", (sid,)).fetchone()
+                        space_cache[sid] = conn.execute(
+                            "select * from space where space_id = %s", (sid,)
+                        ).fetchone()
                     sp = space_cache[sid]
                     if not sp:
                         continue
-                    if compliance_may_see_space_item(conn, sp, actor, person=person, task_id=r["root_task_id"]):
+                    if compliance_may_see_space_item(
+                        conn, sp, actor, person=person, task_id=r["root_task_id"]
+                    ):
                         visible_rows.append(r)
                         if len(visible_rows) >= body.limit:
                             break

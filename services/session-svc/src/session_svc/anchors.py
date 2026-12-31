@@ -79,7 +79,9 @@ def normalize_cell_range(value: str) -> str:
     if not m:
         raise _bad("'range' must be a cell such as C14 or a range such as C14:D20")
     first = f"{m[1].upper()}{m[2]}"
-    return first if not m[3] or (m[3].upper(), m[4]) == (m[1].upper(), m[2]) else f"{first}:{m[3].upper()}{m[4]}"
+    return (
+        first if not m[3] or (m[3].upper(), m[4]) == (m[1].upper(), m[2]) else f"{first}:{m[3].upper()}{m[4]}"
+    )
 
 
 def normalize_anchor(anchor: dict[str, Any], render_mode: str) -> dict[str, Any] | None:
@@ -114,7 +116,10 @@ def normalize_anchor(anchor: dict[str, Any], render_mode: str) -> dict[str, Any]
         out["page"] = page
         box = [anchor.get(k) for k in ("x", "y", "w", "h")]
         if any(v is not None for v in box):
-            if not all(isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) and 0 <= v <= 1 for v in box):
+            if not all(
+                isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) and 0 <= v <= 1
+                for v in box
+            ):
                 raise _bad("region must be four numbers from 0 to 1")
             out.update({k: round(float(v), 5) for k, v in zip(("x", "y", "w", "h"), box, strict=True)})
     elif kind == "slide":
@@ -136,7 +141,9 @@ def normalize_anchor(anchor: dict[str, Any], render_mode: str) -> dict[str, Any]
             out["point"] = point.strip() if isinstance(point, str) else point
         if not series and "point" not in out:
             raise _bad("needs a series or a point")
-        quote = quote or ", ".join(str(v) for v in (out.get("series"), out.get("point")) if v not in (None, ""))
+        quote = quote or ", ".join(
+            str(v) for v in (out.get("series"), out.get("point")) if v not in (None, "")
+        )
     elif kind == "text":
         if not quote:
             raise _bad("needs the selected text")

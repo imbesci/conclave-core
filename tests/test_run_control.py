@@ -15,16 +15,50 @@ class Desk:
             self.f.principal(name, name.title(), barrier="public", groups=[self.f.uid("open")])
         self.ada, self.kit, self.pat, self.ola = (self.f.uid(n) for n in ("ada", "kit", "pat", "ola"))
         ok(self.s.post("/v1/roles", json={"principal_id": self.pat, "role": "platform_admin"}))
-        role = f"role_{self.f.tag}"  # made here: naming a super admin would change who may give roles in other tests
-        self.sql("insert into access_role (role_id, name, permissions) values (%s, %s, %s)", role, role, ["runs.manage", "oversight.read"])
-        self.sql("insert into principal_role (principal_id, role, scope_id, granted_by) values (%s, %s, '*', 'test')", self.ola, role)
-        ok(self.s.post("/v1/agent-definitions", json={"role": "lead", "version": -1, "tools": ["docs.search", "agents.delegate"], "model": "m"}))
-        ok(self.s.post("/v1/agent-definitions", json={"role": "subagent", "version": -1, "tools": ["*"], "model": "m"}))
+        role = f"role_{self.f.tag}"
+        self.sql(
+            "insert into access_role (role_id, name, permissions) values (%s, %s, %s)",
+            role,
+            role,
+            ["runs.manage", "oversight.read"],
+        )
+        self.sql(
+            "insert into principal_role (principal_id, role, scope_id, granted_by) values (%s, %s, '*', 'test')",
+            self.ola,
+            role,
+        )
+        ok(
+            self.s.post(
+                "/v1/agent-definitions",
+                json={
+                    "role": "lead",
+                    "version": -1,
+                    "tools": ["docs.search", "agents.delegate"],
+                    "model": "m",
+                },
+            )
+        )
+        ok(
+            self.s.post(
+                "/v1/agent-definitions",
+                json={"role": "subagent", "version": -1, "tools": ["*"], "model": "m"},
+            )
+        )
 
     def run(self, room: str, prompt: str = "Price Falcon", who: str | None = None) -> str:
         who = who or self.ada
-        task = ok(self.s.post("/v1/tasks", json={"space_id": room, "requested_by": who, "agent_role": "lead", "can_ask": True}))["task_id"]
-        body = {"author": who, "kind": "task", "body": {"prompt": prompt, "model_id": "lab/one"}, "task_id": task}
+        task = ok(
+            self.s.post(
+                "/v1/tasks",
+                json={"space_id": room, "requested_by": who, "agent_role": "lead", "can_ask": True},
+            )
+        )["task_id"]
+        body = {
+            "author": who,
+            "kind": "task",
+            "body": {"prompt": prompt, "model_id": "lab/one"},
+            "task_id": task,
+        }
         ok(self.s.post(f"/v1/spaces/{room}/messages", json=body))
         return task
 
@@ -41,7 +75,10 @@ class Desk:
 def d(apps):
     desk = Desk(apps)
     yield desk
-    desk.sql("update task set status = 'cancelled' where status = 'running' and requested_by like %s", f"%_{desk.f.tag}")
+    desk.sql(
+        "update task set status = 'cancelled' where status = 'running' and requested_by like %s",
+        f"%_{desk.f.tag}",
+    )
 
 
 def test_only_who_may_manage_runs_sees_or_stops_them(d):
@@ -55,10 +92,14 @@ def test_only_who_may_manage_runs_sees_or_stops_them(d):
 def test_a_private_rooms_prompt_and_name_stay_in_the_room(d):
     task = d.run(d.f.space(d.ada, [d.ada, d.kit], name="Project Falcon"))
     r = d.seen(d.pat, task)
-    assert (r["requested_by_name"], r["space_kind"], r["model_id"], r["can_open"]) == ("Ada", "private", "lab/one", False)
+    assert (r["requested_by_name"], r["space_kind"], r["model_id"], r["can_open"]) == (
+        "Ada",
+        "private",
+        "lab/one",
+        False,
+    )
     assert r["prompt"] is None and r["space_name"] is None
     assert "Falcon" not in str(r)
-    # Nor does oversight of division rooms open it.
     assert "Falcon" not in str(d.seen(d.ola, task))
 
 
@@ -69,9 +110,13 @@ def test_the_prompt_shows_where_the_admin_could_read_it_anyway(d):
     division = d.f.space(d.ada, name="Credit", kind="division", admission=[[d.f.uid("open")]])
     task = d.run(division)
     r = d.seen(d.pat, task)
-    assert (r["can_open"], r["prompt"], r["space_name"]) == (False, None, None), "running the platform isn't oversight"
+    assert (r["can_open"], r["prompt"], r["space_name"]) == (False, None, None), (
+        "running the platform isn't oversight"
+    )
     r = d.seen(d.ola, task)
-    assert (r["can_open"], r["prompt"], r["space_name"]) == (False, "Price Falcon", "Credit"), "its page is for members"
+    assert (r["can_open"], r["prompt"], r["space_name"]) == (False, "Price Falcon", "Credit"), (
+        "its page is for members"
+    )
 
 
 def test_a_member_doesnt_see_a_prompt_with_labels_they_cant_read(d):
@@ -102,7 +147,9 @@ def test_a_prompt_in_a_thread_they_cant_read_stays_hidden(d):
     task = d.run(room)
     d.sql("update task set thread_root_id = %s where task_id = %s", root, task)
     assert d.seen(d.pat, task)["prompt"] == "Price Falcon"
-    d.sql("update message set label_ids = %s where message_id = %s", [d.f.label(all_of=[d.f.uid("deal")])], root)
+    d.sql(
+        "update message set label_ids = %s where message_id = %s", [d.f.label(all_of=[d.f.uid("deal")])], root
+    )
     r = d.seen(d.pat, task)
     assert (r["can_open"], r["prompt"]) == (False, None)
 
@@ -118,9 +165,19 @@ def test_the_agents_can_ask_which_runs_were_stopped(d):
 
 def test_it_says_what_a_run_waits_for(d):
     task = d.run(d.f.space(d.ada, [d.ada]))
-    assert (d.seen(d.pat, task)["waits_for_approval"], d.seen(d.pat, task)["waits_for_answer"]) == (False, False)
-    child = ok(d.s.post("/v1/tasks", json={"parent_task_id": task, "agent_role": "subagent", "title": "Secret part"}))["task_id"]
-    ok(d.s.post("/v1/approvals", json={"task_id": child, "tool": "actions.email_send", "args_digest": "x", "summary": {}}))
+    assert (d.seen(d.pat, task)["waits_for_approval"], d.seen(d.pat, task)["waits_for_answer"]) == (
+        False,
+        False,
+    )
+    child = ok(
+        d.s.post("/v1/tasks", json={"parent_task_id": task, "agent_role": "subagent", "title": "Secret part"})
+    )["task_id"]
+    ok(
+        d.s.post(
+            "/v1/approvals",
+            json={"task_id": child, "tool": "actions.email_send", "args_digest": "x", "summary": {}},
+        )
+    )
     q = {"kind": "yes_no", "question": "Send it?", "why": "w"}
     ok(d.s.post(f"/v1/tasks/{task}/questions", json={"call_id": "1", "workflow_id": "w", "question": q}))
     r = d.seen(d.pat, task)
@@ -133,17 +190,28 @@ def test_stopping_ends_all_of_the_run_and_says_who_did_it(d):
     room = d.f.space(d.ada, [d.ada, d.kit])
     task = d.run(room)
     child = ok(d.s.post("/v1/tasks", json={"parent_task_id": task, "agent_role": "subagent"}))["task_id"]
-    ok(d.s.post("/v1/approvals", json={"task_id": child, "tool": "actions.email_send", "args_digest": "x", "summary": {}}))
+    ok(
+        d.s.post(
+            "/v1/approvals",
+            json={"task_id": child, "tool": "actions.email_send", "args_digest": "x", "summary": {}},
+        )
+    )
     assert d.stop(d.pat, child).status_code == 404
     ok(d.stop(d.pat, task, " It hangs.\n"))
 
-    assert {r["status"] for r in d.sql("select status from task where root_task_id = %s", task)} == {"cancelled"}
+    assert {r["status"] for r in d.sql("select status from task where root_task_id = %s", task)} == {
+        "cancelled"
+    }
     assert d.sql("select status from approval where task_id = %s", child)[0]["status"] == "cancelled"
     assert d.seen(d.pat, task) is None
     again = d.stop(d.pat, task)
     assert (again.status_code, again.json()["detail"]) == (409, "this run is already over")
     [told] = d.sql("select * from notification where kind = 'run.stopped' and space_id = %s", room)
-    assert (told["principal_id"], told["title"], told["body"]) == (d.ada, "Pat stopped your agent run", "It hangs.")
+    assert (told["principal_id"], told["title"], told["body"]) == (
+        d.ada,
+        "Pat stopped your agent run",
+        "It hangs.",
+    )
     [log] = d.sql("select record from audit_event where stream = 'run_stop' and record_id = %s", task)
     assert log["record"]["stopped_by"] == d.pat and log["record"]["reason"] == "It hangs."
 

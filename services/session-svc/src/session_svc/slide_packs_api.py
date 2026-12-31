@@ -67,7 +67,6 @@ _SHA256_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 _CONTROL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 _WS_RUN_RE = re.compile(r"[\r\n\t]+")
 
-# Aligned with sandbox-mcp's MAX_PPTX_AUX_ASSETS_BYTES (9.5 MB) so uploaded packs always fit runtime budget (H4).
 MAX_TEMPLATE_BYTES = 9_500_000
 MAX_FONT_BYTES = 4_000_000
 MAX_FONTS_PER_PACK = 4
@@ -100,7 +99,9 @@ def _safe_int(val: Any, default: int = 0) -> int:
 def _validate_slug(raw: str) -> str:
     slug = (raw or "").strip().lower()
     if not _SLUG_RE.fullmatch(slug):
-        raise HTTPException(400, "slug must be 2-48 lowercase letters, digits, or hyphens (starting with a letter/digit)")
+        raise HTTPException(
+            400, "slug must be 2-48 lowercase letters, digits, or hyphens (starting with a letter/digit)"
+        )
     if slug in ("none", "default", "null", "off", "false"):
         raise HTTPException(400, f"slug {slug!r} is reserved")
     return slug
@@ -301,7 +302,9 @@ def _can_manage_scope(
     if scope == "space":
         if not space_id:
             return False
-        sp = conn.execute("select * from space where space_id = %s and archived_at is null", (space_id,)).fetchone()
+        sp = conn.execute(
+            "select * from space where space_id = %s and archived_at is null", (space_id,)
+        ).fetchone()
         if not sp:
             return False
         if sp["kind"] == "division":
@@ -314,7 +317,6 @@ def _can_manage_scope(
             return False
         if sp["kind"] == "personal":
             return True
-        # Private room: require slide_packs.manage (firm-wide) in addition to room membership (M2)
         return can(conn, actor, "slide_packs.manage")
     return False
 
@@ -371,7 +373,9 @@ def _derive_pack_labels(
     if scope == "global":
         return []
     if scope == "division" and division_id:
-        drow = conn.execute("select group_ids from division where division_id = %s", (division_id,)).fetchone()
+        drow = conn.execute(
+            "select group_ids from division where division_id = %s", (division_id,)
+        ).fetchone()
         gids = sorted({str(g) for g in (drow["group_ids"] or []) if g}) if drow else []
         if gids:
             return [intern_label(conn, Label(any_of=frozenset(gids)))]
@@ -445,9 +449,7 @@ def _catalog_stats(catalog: dict[str, Any]) -> dict[str, Any]:
     samples = catalog.get("sample_slides") if isinstance(catalog.get("sample_slides"), list) else []
     icon_cats = list(
         dict.fromkeys(
-            _clean_line(ic.get("category"), 48)
-            for ic in icons
-            if isinstance(ic, dict) and ic.get("category")
+            _clean_line(ic.get("category"), 48) for ic in icons if isinstance(ic, dict) and ic.get("category")
         )
     )[:12]
     sample_icon_labels = [
@@ -516,7 +518,9 @@ def _visible_packs_for_task(
         div_id = space.get("division_id")
         if div_id:
             allowed_divs = {div_id}
-            d_row = conn.execute("select group_ids from division where division_id = %s", (div_id,)).fetchone()
+            d_row = conn.execute(
+                "select group_ids from division where division_id = %s", (div_id,)
+            ).fetchone()
             div_groups = set(d_row["group_ids"] or []) if d_row else set()
             if div_groups:
                 members = conn.execute(
@@ -690,8 +694,12 @@ def _serialize_pack_core(
         "version": int(row.get("version") or 1),
         "created_by": row["created_by"],
         "updated_by": row["updated_by"],
-        "created_at": row["created_at"].isoformat() if hasattr(row.get("created_at"), "isoformat") else row.get("created_at"),
-        "updated_at": row["updated_at"].isoformat() if hasattr(row.get("updated_at"), "isoformat") else row.get("updated_at"),
+        "created_at": row["created_at"].isoformat()
+        if hasattr(row.get("created_at"), "isoformat")
+        else row.get("created_at"),
+        "updated_at": row["updated_at"].isoformat()
+        if hasattr(row.get("updated_at"), "isoformat")
+        else row.get("updated_at"),
         **stats,
     }
     if include_catalog:
@@ -735,9 +743,6 @@ def _serialize_pack(
             space_id=row.get("space_id"),
         )
     return out
-
-
-# ---------------------------------------------------------------- Request Models
 
 
 class FontAssetIn(BaseModel):
@@ -808,13 +813,8 @@ class SlidePackPatchIn(BaseModel):
     fonts: list[FontAssetIn] | None = Field(default=None, max_length=MAX_FONTS_PER_PACK)
 
 
-# ---------------------------------------------------------------- Router
-
-
 def build_slide_packs_router(db: Database) -> APIRouter:
     router = APIRouter()
-
-    # ------------------------------------------------------------ Pre-upload authorization check (M10)
 
     @router.get("/v1/slide-packs/authorize")
     def authorize_slide_pack_write(
@@ -830,7 +830,9 @@ def build_slide_packs_router(db: Database) -> APIRouter:
         with db.tx() as conn:
             person = _require_active_human(conn, actor)
             if not is_feature_enabled(conn, "office_deliverables", actor, space_id=space_id):
-                raise HTTPException(403, "Office deliverables & brand kits are disabled by feature flag policy.")
+                raise HTTPException(
+                    403, "Office deliverables & brand kits are disabled by feature flag policy."
+                )
             if pack_id:
                 rd = _visible_pack_for_viewer(conn, pack_id, actor, person)
                 if not _can_manage_scope(
@@ -852,7 +854,9 @@ def build_slide_packs_router(db: Database) -> APIRouter:
                 if scope == "division":
                     if not div_id:
                         raise HTTPException(400, "division_id is required for division scope")
-                    if not conn.execute("select 1 from division where division_id = %s", (div_id,)).fetchone():
+                    if not conn.execute(
+                        "select 1 from division where division_id = %s", (div_id,)
+                    ).fetchone():
                         raise HTTPException(404, "division not found")
                 elif scope == "group":
                     if not grp_id:
@@ -879,8 +883,6 @@ def build_slide_packs_router(db: Database) -> APIRouter:
                     raise HTTPException(403, "you do not hold label access required for this scope")
                 return {"allowed": True}
 
-            # Generic create pre-check (when multipart scope hasn't been parsed yet): must hold slide_packs.manage
-            # anywhere OR own an active personal space.
             if permission_scopes(conn, actor, "slide_packs.manage"):
                 return {"allowed": True}
             has_personal = conn.execute(
@@ -896,8 +898,6 @@ def build_slide_packs_router(db: Database) -> APIRouter:
                 return {"allowed": True}
             raise HTTPException(403, "you do not have permission to manage slide packs")
 
-    # ------------------------------------------------------------ Human / Admin CRUD
-
     @router.get("/v1/slide-packs")
     def list_slide_packs(
         viewer: str,
@@ -909,7 +909,9 @@ def build_slide_packs_router(db: Database) -> APIRouter:
         with db.tx() as conn:
             person = _require_active_human(conn, viewer)
             if not is_feature_enabled(conn, "office_deliverables", viewer, space_id=space_id):
-                raise HTTPException(403, "Office deliverables & brand kits are disabled by feature flag policy.")
+                raise HTTPException(
+                    403, "Office deliverables & brand kits are disabled by feature flag policy."
+                )
             v_divs = _viewer_divisions(conn, viewer, person)
             v_groups = set(groups_of(conn, viewer))
             v_space_mems = _viewer_space_memberships(conn, viewer)
@@ -926,7 +928,13 @@ def build_slide_packs_router(db: Database) -> APIRouter:
                 if target_space["kind"] == "division":
                     did = target_space.get("division_id")
                     target_allowed_divs = {did} if did else set()
-                    d_row = conn.execute("select group_ids from division where division_id = %s", (did,)).fetchone() if did else None
+                    d_row = (
+                        conn.execute(
+                            "select group_ids from division where division_id = %s", (did,)
+                        ).fetchone()
+                        if did
+                        else None
+                    )
                     div_groups = set(d_row["group_ids"] or []) if d_row else set()
                     mems = conn.execute(
                         "select sm.principal_id from space_member sm join principal p on p.principal_id = sm.principal_id "
@@ -934,7 +942,9 @@ def build_slide_packs_router(db: Database) -> APIRouter:
                         (target_space["space_id"],),
                     ).fetchall()
                     mids = [m["principal_id"] for m in mems] or [viewer]
-                    common_g = set.intersection(*(set(groups_of(conn, mid)) for mid in mids)) if mids else set()
+                    common_g = (
+                        set.intersection(*(set(groups_of(conn, mid)) for mid in mids)) if mids else set()
+                    )
                     target_allowed_groups = div_groups & common_g
                 elif target_space["kind"] == "private":
                     target_min_ep = _room_file_min_epoch(conn, target_space)
@@ -944,8 +954,12 @@ def build_slide_packs_router(db: Database) -> APIRouter:
                         (target_space["space_id"],),
                     ).fetchall()
                     mids = [m["principal_id"] for m in mems] or [viewer]
-                    target_allowed_divs = set.intersection(*(_member_divisions(conn, mid) for mid in mids)) if mids else set()
-                    target_allowed_groups = set.intersection(*(set(groups_of(conn, mid)) for mid in mids)) if mids else set()
+                    target_allowed_divs = (
+                        set.intersection(*(_member_divisions(conn, mid) for mid in mids)) if mids else set()
+                    )
+                    target_allowed_groups = (
+                        set.intersection(*(set(groups_of(conn, mid)) for mid in mids)) if mids else set()
+                    )
 
             rows = conn.execute(
                 """
@@ -996,7 +1010,9 @@ def build_slide_packs_router(db: Database) -> APIRouter:
                                 "select space_id, kind, current_epoch from space where space_id = %s",
                                 (sid_k,),
                             ).fetchone()
-                            priv_min_ep_cache[sid_k] = _room_file_min_epoch(conn, dict(sp_row)) if sp_row else 0
+                            priv_min_ep_cache[sid_k] = (
+                                _room_file_min_epoch(conn, dict(sp_row)) if sp_row else 0
+                            )
                         if int(rd.get("created_epoch") or 0) < priv_min_ep_cache[sid_k]:
                             epoch_restricted_ids.add(rd["pack_id"])
                 if rd.get("label_ids") and not label_set_readable(rd["label_ids"], v_permitted):
@@ -1006,9 +1022,17 @@ def build_slide_packs_router(db: Database) -> APIRouter:
                 if target_space is not None:
                     if rd["scope"] == "space" and rd["space_id"] != target_space["space_id"]:
                         continue
-                    if rd["scope"] == "division" and target_allowed_divs is not None and rd["division_id"] not in target_allowed_divs:
+                    if (
+                        rd["scope"] == "division"
+                        and target_allowed_divs is not None
+                        and rd["division_id"] not in target_allowed_divs
+                    ):
                         continue
-                    if rd["scope"] == "group" and target_allowed_groups is not None and rd["group_id"] not in target_allowed_groups:
+                    if (
+                        rd["scope"] == "group"
+                        and target_allowed_groups is not None
+                        and rd["group_id"] not in target_allowed_groups
+                    ):
                         continue
                 if needle:
                     hay = f"{rd['name']} {rd['slug']} {rd['description']} {rd['when_to_use']} {' '.join(rd['tags'] or [])}".casefold()
@@ -1017,7 +1041,6 @@ def build_slide_packs_router(db: Database) -> APIRouter:
                 filtered.append(rd)
 
             maps = _batch_scope_labels(conn, filtered)
-            # M3: Exclude epoch-restricted private-room packs when computing effective default so UI matches task resolution!
             eff_candidates = [p for p in filtered if p["pack_id"] not in epoch_restricted_ids]
             eff_def = _effective_default_pack_id(eff_candidates) if target_space is not None else None
             items = [
@@ -1033,10 +1056,13 @@ def build_slide_packs_router(db: Database) -> APIRouter:
                 for rd in filtered
             ]
 
-            # Manageable target metadata for Admin UI (filtered to scopes whose labels the viewer holds!)
             if can_manage_global:
-                raw_divs = conn.execute("select division_id, display_name as name, group_ids from division order by display_name").fetchall()
-                raw_grps = conn.execute("select group_id, display_name from acg_group order by display_name").fetchall()
+                raw_divs = conn.execute(
+                    "select division_id, display_name as name, group_ids from division order by display_name"
+                ).fetchall()
+                raw_grps = conn.execute(
+                    "select group_id, display_name from acg_group order by display_name"
+                ).fetchall()
             else:
                 managed_divs = sorted(d for d in manage_scopes if d != "*")
                 raw_divs = (
@@ -1047,7 +1073,6 @@ def build_slide_packs_router(db: Database) -> APIRouter:
                     if managed_divs
                     else []
                 )
-                # M1: Group scope requires firm-wide slide_packs.manage
                 raw_grps = []
 
             divisions: list[dict[str, Any]] = []
@@ -1070,11 +1095,15 @@ def build_slide_packs_router(db: Database) -> APIRouter:
             }
 
     @router.get("/v1/slide-packs/{pack_id}")
-    def get_slide_pack(pack_id: str, viewer: str, include_uris: bool = False, _=EdgeOrCoreCaller) -> dict[str, Any]:
+    def get_slide_pack(
+        pack_id: str, viewer: str, include_uris: bool = False, _=EdgeOrCoreCaller
+    ) -> dict[str, Any]:
         with db.tx() as conn:
             person = _require_active_human(conn, viewer)
             if not is_feature_enabled(conn, "office_deliverables", viewer):
-                raise HTTPException(403, "Office deliverables & brand kits are disabled by feature flag policy.")
+                raise HTTPException(
+                    403, "Office deliverables & brand kits are disabled by feature flag policy."
+                )
             rd = _visible_pack_for_viewer(conn, pack_id, viewer, person)
             maps = _batch_scope_labels(conn, [rd])
             return _serialize_pack(
@@ -1090,8 +1119,15 @@ def build_slide_packs_router(db: Database) -> APIRouter:
     def create_slide_pack(body: SlidePackCreateIn, _=EdgeOrCoreCaller) -> dict[str, Any]:
         with db.tx() as conn:
             _require_active_human(conn, body.actor)
-            if not is_feature_enabled(conn, "office_deliverables", body.actor, space_id=body.space_id if body.scope == "space" else None):
-                raise HTTPException(403, "Office deliverables & brand kits are disabled by feature flag policy.")
+            if not is_feature_enabled(
+                conn,
+                "office_deliverables",
+                body.actor,
+                space_id=body.space_id if body.scope == "space" else None,
+            ):
+                raise HTTPException(
+                    403, "Office deliverables & brand kits are disabled by feature flag policy."
+                )
             slug = _validate_slug(body.slug)
             name = _clean_line(body.name, 120)
             if not name:
@@ -1103,9 +1139,13 @@ def build_slide_packs_router(db: Database) -> APIRouter:
                 raise HTTPException(400, "template_filename must end with .pptx or .potx")
 
             logo_l_uri = _validate_storage_uri(body.logo_light_uri, "logo_light_uri")
-            logo_l_sha = _validate_sha256(body.logo_light_sha256, "logo_light_sha256", required=bool(logo_l_uri))
+            logo_l_sha = _validate_sha256(
+                body.logo_light_sha256, "logo_light_sha256", required=bool(logo_l_uri)
+            )
             logo_d_uri = _validate_storage_uri(body.logo_dark_uri, "logo_dark_uri")
-            logo_d_sha = _validate_sha256(body.logo_dark_sha256, "logo_dark_sha256", required=bool(logo_d_uri))
+            logo_d_sha = _validate_sha256(
+                body.logo_dark_sha256, "logo_dark_sha256", required=bool(logo_d_uri)
+            )
             fonts = _validate_fonts(body.fonts)
             catalog = _validate_catalog(body.catalog)
 
@@ -1134,7 +1174,9 @@ def build_slide_packs_router(db: Database) -> APIRouter:
                     raise HTTPException(400, "space_id is required for space scope")
                 target_space, _, _ = room_scope(conn, sp_id, body.actor)
                 if not _can_manage_scope(conn, body.actor, "space", space_id=sp_id):
-                    raise HTTPException(403, "you do not have permission to manage slide packs for this space")
+                    raise HTTPException(
+                        403, "you do not have permission to manage slide packs for this space"
+                    )
                 created_epoch = int(target_space.get("current_epoch") or 0)
 
             labels = _derive_pack_labels(
@@ -1143,7 +1185,9 @@ def build_slide_packs_router(db: Database) -> APIRouter:
             if labels and not label_set_readable(labels, viewer_permitted(conn, body.actor)):
                 raise HTTPException(403, "you do not hold label access required for this scope")
 
-            tags = list(dict.fromkeys(_clean_line(t, 32).lower() for t in body.tags if _clean_line(t, 32)))[:16]
+            tags = list(dict.fromkeys(_clean_line(t, 32).lower() for t in body.tags if _clean_line(t, 32)))[
+                :16
+            ]
             is_default = bool(body.is_default and body.enabled)
 
             conn.execute("select set_config('conclave.actor', %s, true)", (body.actor,))
@@ -1222,8 +1266,9 @@ def build_slide_packs_router(db: Database) -> APIRouter:
         with db.tx() as conn:
             person = _require_active_human(conn, body.actor)
             if not is_feature_enabled(conn, "office_deliverables", body.actor):
-                raise HTTPException(403, "Office deliverables & brand kits are disabled by feature flag policy.")
-            # H2: Enforce visibility (scope, private-room joined_epoch, labels) BEFORE manage check (404 if invisible!)
+                raise HTTPException(
+                    403, "Office deliverables & brand kits are disabled by feature flag policy."
+                )
             rd = _visible_pack_for_viewer(conn, pack_id, body.actor, person, for_update=True)
             if not _can_manage_scope(
                 conn,
@@ -1251,7 +1296,9 @@ def build_slide_packs_router(db: Database) -> APIRouter:
             if body.when_to_use is not None:
                 updates["when_to_use"] = _clean_line(body.when_to_use, 500)
             if body.tags is not None:
-                updates["tags"] = list(dict.fromkeys(_clean_line(t, 32).lower() for t in body.tags if _clean_line(t, 32)))[:16]
+                updates["tags"] = list(
+                    dict.fromkeys(_clean_line(t, 32).lower() for t in body.tags if _clean_line(t, 32))
+                )[:16]
             if body.logo_position is not None:
                 updates["logo_position"] = body.logo_position
             if body.clear_logo_width:
@@ -1318,8 +1365,6 @@ def build_slide_packs_router(db: Database) -> APIRouter:
             if bump_version:
                 updates["version"] = int(rd.get("version") or 1) + 1
 
-            # M3 / Low 3: When a manager replaces the template or explicitly re-confirms an ENABLED default on a
-            # private-room pack, advance created_epoch to current_epoch (never advance when disabling the pack!).
             if (
                 rd["scope"] == "space"
                 and rd.get("space_id")
@@ -1376,8 +1421,9 @@ def build_slide_packs_router(db: Database) -> APIRouter:
         with db.tx() as conn:
             person = _require_active_human(conn, actor)
             if not is_feature_enabled(conn, "office_deliverables", actor):
-                raise HTTPException(403, "Office deliverables & brand kits are disabled by feature flag policy.")
-            # H2: Enforce visibility (scope, private-room joined_epoch, labels) BEFORE manage check (404 if invisible!)
+                raise HTTPException(
+                    403, "Office deliverables & brand kits are disabled by feature flag policy."
+                )
             rd = _visible_pack_for_viewer(conn, pack_id, actor, person, for_update=True)
             if not _can_manage_scope(
                 conn,
@@ -1400,8 +1446,6 @@ def build_slide_packs_router(db: Database) -> APIRouter:
             )
             return {"archived": True, "pack_id": pack_id, "archived_uris": archived_uris}
 
-    # ------------------------------------------------------------ Agent & Sandbox Discovery
-
     @router.get("/v1/tasks/{task_id}/slide-packs")
     def list_task_slide_packs(
         task_id: str,
@@ -1417,14 +1461,16 @@ def build_slide_packs_router(db: Database) -> APIRouter:
             task, space, min_ep, permitted = active_task(conn, task_id)
             if all(
                 check_tool_policy_allowed(conn, task, space, tname) is not None
-                for tname in ("sandbox.office_create", "sandbox.office_slide_packs", "sandbox.office_slide_pack_inspect")
+                for tname in (
+                    "sandbox.office_create",
+                    "sandbox.office_slide_packs",
+                    "sandbox.office_slide_pack_inspect",
+                )
             ):
                 return []
             packs = _visible_packs_for_task(conn, task, space, min_ep=min_ep, permitted=permitted)
             if not packs:
                 return []
-            # Compute true effective default BEFORE filtering for_prompt so a lower-precedence public pack is
-            # never falsely flagged as `is_effective_default: true` when a higher-precedence labelled pack wins (M1).
             eff_def = _effective_default_pack_id(packs)
             if for_prompt:
                 anybody = {
@@ -1461,10 +1507,13 @@ def build_slide_packs_router(db: Database) -> APIRouter:
         """Resolve a specific slide pack (by `pack_id` or `slug`) or the task's effective default (`ref=None`)."""
         with db.tx() as conn:
             task, space, min_ep, permitted = active_task(conn, task_id)
-            # M8: Enforce office deliverables feature/tool policy on /resolve as well as list
             if all(
                 check_tool_policy_allowed(conn, task, space, tname) is not None
-                for tname in ("sandbox.office_create", "sandbox.office_mutate", "sandbox.office_slide_pack_inspect")
+                for tname in (
+                    "sandbox.office_create",
+                    "sandbox.office_mutate",
+                    "sandbox.office_slide_pack_inspect",
+                )
             ):
                 raise HTTPException(404, "no matching slide pack available")
             packs = _visible_packs_for_task(conn, task, space, min_ep=min_ep, permitted=permitted)

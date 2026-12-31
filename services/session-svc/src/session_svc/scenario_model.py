@@ -38,7 +38,9 @@ MAX_TOTAL_STEPS = 2_000_000
 BIGGEST = 1e15
 
 _NAME_RE = re.compile(r"[a-z][a-z0-9_]{0,39}")
-_THRESHOLD_RE = re.compile(r"\s*(>=|<=|!=|<>|==|=|>|<|≥|≤)?\s*(-?\d+(?:\.\d+)?)\s*(?:%|x|bps)?\s*", re.IGNORECASE)
+_THRESHOLD_RE = re.compile(
+    r"\s*(>=|<=|!=|<>|==|=|>|<|≥|≤)?\s*(-?\d+(?:\.\d+)?)\s*(?:%|x|bps)?\s*", re.IGNORECASE
+)
 _SYMBOL_RE = re.compile(r"([A-Z]{0,3}[$€£¥₹])\s*(.*)")
 
 
@@ -48,9 +50,6 @@ class ScenarioProblems(ValueError):
     def __init__(self, problems: list[str]) -> None:
         super().__init__("; ".join(problems))
         self.problems = problems
-
-
-# --------------------------------------------------------------------------------------------- values and words
 
 
 def tidy(x: float) -> float | int:
@@ -109,7 +108,9 @@ def format_value(value: Any, fmt: str, unit: str = "", decimals: int | None = No
         return format_day(value) if lang.MIN_DAY <= value < lang.MAX_DAY + 1 else "Can't be calculated"
     x = shown_number(value, fmt)
     if decimals is None:
-        decimals = {"percent": 1, "bps": 0, "multiple": 2, "currency": 1}.get(fmt, min(2, _places(lang.round_half_away(x, 2))))
+        decimals = {"percent": 1, "bps": 0, "multiple": 2, "currency": 1}.get(
+            fmt, min(2, _places(lang.round_half_away(x, 2)))
+        )
     return _with_unit(x, decimals, fmt, unit)
 
 
@@ -128,7 +129,7 @@ def format_input(inp: dict[str, Any], value: Any) -> str:
 
 
 def tone_of(output: dict[str, Any], value: Any) -> str:
-    """"good", "bad" or "" for a result, by the output's own thresholds. Bad wins when both apply."""
+    """ "good", "bad" or "" for a result, by the output's own thresholds. Bad wins when both apply."""
     if value is None or isinstance(value, Failure):
         return ""
     for tone in ("bad", "good"):
@@ -141,14 +142,17 @@ def tone_of(output: dict[str, Any], value: Any) -> str:
         else:
             x, op = shown_number(value, output["format"]), rule["op"]
             same = lang.same_number(x, float(want))
-            hit = {"=": same, "!=": not same, "<": x < want and not same, "<=": x < want or same,
-                   ">": x > want and not same, ">=": x > want or same}[op]  # fmt: skip
+            hit = {
+                "=": same,
+                "!=": not same,
+                "<": x < want and not same,
+                "<=": x < want or same,
+                ">": x > want and not same,
+                ">=": x > want or same,
+            }[op]
         if hit:
             return tone
     return ""
-
-
-# --------------------------------------------------------------------------------------------- reading a document
 
 
 def _from_name(name: str) -> str:
@@ -176,7 +180,11 @@ class _Check:
         for key in raw:
             if key not in allowed:
                 close = difflib.get_close_matches(str(key), allowed, n=1, cutoff=0.6)
-                self.no(where, f"there is no field `{str(key)[:40]}`" + (f"; did you mean `{close[0]}`?" if close else ""))
+                self.no(
+                    where,
+                    f"there is no field `{str(key)[:40]}`"
+                    + (f"; did you mean `{close[0]}`?" if close else ""),
+                )
         return {k: v for k, v in raw.items() if k in allowed and v is not None}
 
     def text(self, raw: Any, where: str, limit: int, *, required: bool = False, lines: bool = False) -> str:
@@ -190,7 +198,9 @@ class _Check:
         out = raw.strip() if lines else " ".join(raw.split())
         if len(out) > limit:
             self.no(where, f"is longer than {limit} characters")
-        elif any(ord(c) < 32 and c not in "\n\t" or 0x7F <= ord(c) < 0xA0 or 0xD800 <= ord(c) < 0xE000 for c in out):
+        elif any(
+            ord(c) < 32 and c not in "\n\t" or 0x7F <= ord(c) < 0xA0 or 0xD800 <= ord(c) < 0xE000 for c in out
+        ):
             self.no(where, "has characters that can't be shown")
         elif required and not out:
             self.no(where, "is missing")
@@ -214,7 +224,11 @@ class _Check:
         if raw in options:
             return raw
         close = difflib.get_close_matches(str(raw), options, n=1, cutoff=0.5)
-        self.no(where, f"`{str(raw)[:40]}` is not one of {', '.join(options)}" + (f"; did you mean `{close[0]}`?" if close else ""))
+        self.no(
+            where,
+            f"`{str(raw)[:40]}` is not one of {', '.join(options)}"
+            + (f"; did you mean `{close[0]}`?" if close else ""),
+        )
         return default
 
     def decimals(self, raw: Any, where: str) -> int | None:
@@ -227,7 +241,10 @@ class _Check:
 
     def name(self, raw: Any, where: str, taken: dict[str, str], what: str) -> str:
         if not isinstance(raw, str) or not _NAME_RE.fullmatch(raw):
-            self.no(where, f"needs a `name` in lower case letters, digits and _, starting with a letter, not {str(raw)[:40]!r}")
+            self.no(
+                where,
+                f"needs a `name` in lower case letters, digits and _, starting with a letter, not {str(raw)[:40]!r}",
+            )
             return ""
         if raw in lang.KEYWORDS:
             self.no(where, f"`{raw}` is a word formulas use; choose another name")
@@ -249,8 +266,7 @@ class _Check:
 def _number(raw: Any) -> float | int:
     if isinstance(raw, bool) or not isinstance(raw, (int, float)):
         hint = "; write 5 for 5%, 250 for 250 bps" if isinstance(raw, str) else ""
-        raise ValueError(f"must be a number, not {str(raw)[:40]!r}{hint}")  # noqa: TRY004
-    # Size first: isfinite() itself fails on a whole number with hundreds of digits.
+        raise ValueError(f"must be a number, not {str(raw)[:40]!r}{hint}")
     if abs(raw) >= BIGGEST or not math.isfinite(raw):
         raise ValueError("is too large")
     return tidy(float(raw))
@@ -276,7 +292,7 @@ def read_value(inp: dict[str, Any], raw: Any, periods: int) -> Any:
         one = {k: v for k, v in inp.items() if k != "per_period"}
         return [read_value(one, v, periods) for v in raw]
     if isinstance(raw, list):
-        raise ValueError("takes one value, not a list; set `per_period` to true to give one for each period")  # noqa: TRY004
+        raise ValueError("takes one value, not a list; set `per_period` to true to give one for each period")
     kind = inp["type"]
     if kind == "switch":
         if not isinstance(raw, bool):
@@ -291,9 +307,13 @@ def read_value(inp: dict[str, Any], raw: Any, periods: int) -> Any:
     value = _iso_day(raw) if kind == "date" else _number(raw)
     low, high = inp.get("min"), inp.get("max")
     if low is not None and value < low:
-        raise ValueError(f"{format_input(inp, value)} is below the smallest allowed value, {format_input(inp, low)}")
+        raise ValueError(
+            f"{format_input(inp, value)} is below the smallest allowed value, {format_input(inp, low)}"
+        )
     if high is not None and value > high:
-        raise ValueError(f"{format_input(inp, value)} is above the largest allowed value, {format_input(inp, high)}")
+        raise ValueError(
+            f"{format_input(inp, value)} is above the largest allowed value, {format_input(inp, high)}"
+        )
     return value
 
 
@@ -302,13 +322,19 @@ def _nice(x: float, *, up: bool) -> float:
     power = 10.0 ** math.floor(math.log10(x))
     steps = [1.0, 2.0, 2.5, 5.0, 10.0]
     lead = x / power
-    picked = min(s for s in steps if s >= lead * (1 - 1e-9)) if up else max(s for s in steps if s <= lead * (1 + 1e-9))
+    picked = (
+        min(s for s in steps if s >= lead * (1 - 1e-9))
+        if up
+        else max(s for s in steps if s <= lead * (1 + 1e-9))
+    )
     return float(f"{picked * power:.12g}")
 
 
 def _fill_range(inp: dict[str, Any], values: list[float]) -> None:
     """A slider's ends and step where the author gave none: from zero to about twice the starting value."""
-    size = max(abs(v) for v in values) or {"percent": 5.0, "bps": 100.0, "multiple": 5.0}.get(inp["type"], 50.0)
+    size = max(abs(v) for v in values) or {"percent": 5.0, "bps": 100.0, "multiple": 5.0}.get(
+        inp["type"], 50.0
+    )
     top = _nice(2 * size, up=True)
     if "min" not in inp:
         lowest = 0 if min(values) >= 0 else -top
@@ -342,7 +368,10 @@ def _source(c: _Check, raw: Any, where: str) -> dict[str, Any] | None:
     except ValidationError as e:
         first = e.errors()[0]
         field = ".".join(str(p) for p in first["loc"])
-        c.no(where, f"{field or 'source'}: {first['msg']}; copy server and object_ref from the tool result you read")
+        c.no(
+            where,
+            f"{field or 'source'}: {first['msg']}; copy server and object_ref from the tool result you read",
+        )
         return None
     out = ref.model_dump(mode="json", exclude_none=True)
     for key, value in out.items():
@@ -360,7 +389,10 @@ def _input(c: _Check, raw: Any, where: str, taken: dict[str, str], periods: int)
         return None
     where = f"inputs.{name}"
     before = len(c.problems)
-    out: dict[str, Any] = {"name": name, "label": c.text(f.get("label"), f"{where}.label", 80) or _from_name(name)}
+    out: dict[str, Any] = {
+        "name": name,
+        "label": c.text(f.get("label"), f"{where}.label", 80) or _from_name(name),
+    }
     kind = out["type"] = c.one_of(f.get("type"), f"{where}.type", INPUT_TYPES, "number")
     unit = c.text(f.get("unit"), f"{where}.unit", 16)
     if unit and kind in ("number", "currency"):
@@ -377,7 +409,7 @@ def _input(c: _Check, raw: Any, where: str, taken: dict[str, str], periods: int)
         for o in c.items(f.get("options"), f"{where}.options", 20):
             word = c.text(o, f"{where}.options", 60, required=True)
             if any(ch in '"*?~' for ch in word):
-                c.no(f"{where}.options", 'can\'t contain " * ? or ~')
+                c.no(f"{where}.options", "can't contain \" * ? or ~")
             elif word and word.casefold() in (x.casefold() for x in options):
                 c.no(f"{where}.options", f"has `{word}` twice")
             elif word:
@@ -407,7 +439,6 @@ def _input(c: _Check, raw: Any, where: str, taken: dict[str, str], periods: int)
                     was = f["suggested"] if isinstance(f.get("suggested"), dict) else {}
                     kept = {e: out[e] for e in ("min", "max") if e in out and e in was and was[e] == out[e]}
                     if any(v < kept.get("min", v) or v > kept.get("max", v) for v in flat):
-                        # The starting value moved past an end that nobody set, so the slider moves with it.
                         for e in kept:
                             del out[e]
                         kept = {}
@@ -427,7 +458,9 @@ def _input(c: _Check, raw: Any, where: str, taken: dict[str, str], periods: int)
                         c.no(f"{where}.default", str(e))
                 small = kind == "percent" and any(flat) and all(abs(v) < 1 for v in flat) and out["max"] <= 1
                 if small:
-                    c.warnings.append(f"{where}: {format_input(out, flat[0])} is less than one percent; write 5 for 5%")
+                    c.warnings.append(
+                        f"{where}: {format_input(out, flat[0])} is less than one percent; write 5 for 5%"
+                    )
     for key, limit in (("group", 60), ("note", 400)):
         if text := c.text(f.get(key), f"{where}.{key}", limit):
             out[key] = text
@@ -439,16 +472,24 @@ def _input(c: _Check, raw: Any, where: str, taken: dict[str, str], periods: int)
 
 
 def _table(c: _Check, raw: Any, where: str, taken: dict[str, str]) -> dict[str, Any] | None:
-    f = c.fields(raw, where, ("name", "label", "keys", "values", "type", "unit", "key_label", "note", "source"))
+    f = c.fields(
+        raw, where, ("name", "label", "keys", "values", "type", "unit", "key_label", "note", "source")
+    )
     if f is None:
         return None
     name = c.name(f.get("name"), where, taken, "another table")
     if not name:
         return None
     where = f"tables.{name}"
-    out: dict[str, Any] = {"name": name, "label": c.text(f.get("label"), f"{where}.label", 80) or _from_name(name)}
+    out: dict[str, Any] = {
+        "name": name,
+        "label": c.text(f.get("label"), f"{where}.label", 80) or _from_name(name),
+    }
     out["type"] = c.one_of(f.get("type"), f"{where}.type", NUMBER_TYPES, "number")
-    keys, values = c.items(f.get("keys"), f"{where}.keys", MAX_ROWS), c.items(f.get("values"), f"{where}.values", MAX_ROWS)
+    keys, values = (
+        c.items(f.get("keys"), f"{where}.keys", MAX_ROWS),
+        c.items(f.get("values"), f"{where}.values", MAX_ROWS),
+    )
     if not keys or len(keys) != len(values):
         c.no(where, "`keys` and `values` must be lists of the same length")
         return None
@@ -458,12 +499,14 @@ def _table(c: _Check, raw: Any, where: str, taken: dict[str, str]) -> dict[str, 
         if len({k.casefold() for k in out["keys"]}) != len(keys):
             c.no(f"{where}.keys", "has the same key twice")
         if any(ch in '"*?~' for k in out["keys"] for ch in k):
-            c.no(f"{where}.keys", 'can\'t contain " * ? or ~')
+            c.no(f"{where}.keys", "can't contain \" * ? or ~")
     else:
         out["keys"] = [c.number(k, f"{where}.keys") for k in keys]
         numbers = [k for k in out["keys"] if k is not None]
         if len(numbers) == len(keys) and any(a >= b for a, b in pairwise(numbers)):
-            c.no(f"{where}.keys", "must go up from row to row; a lookup uses the last row at or below the key")
+            c.no(
+                f"{where}.keys", "must go up from row to row; a lookup uses the last row at or below the key"
+            )
     for key, limit in (("unit", 16), ("key_label", 60), ("note", 400)):
         if text := c.text(f.get(key), f"{where}.{key}", limit):
             out[key] = text
@@ -472,11 +515,15 @@ def _table(c: _Check, raw: Any, where: str, taken: dict[str, str]) -> dict[str, 
     return out
 
 
-def _looks(c: _Check, f: dict[str, Any], where: str, out: dict[str, Any], base: dict[str, Any] | None = None) -> None:
+def _looks(
+    c: _Check, f: dict[str, Any], where: str, out: dict[str, Any], base: dict[str, Any] | None = None
+) -> None:
     """How a result is written: its format, unit, decimals and note."""
     base = base or {}
     out["format"] = c.one_of(f.get("format"), f"{where}.format", FORMATS, base.get("format", "number"))
-    unit = c.text(f.get("unit"), f"{where}.unit", 16) or (base.get("unit", "") if out["format"] == base.get("format") else "")
+    unit = c.text(f.get("unit"), f"{where}.unit", 16) or (
+        base.get("unit", "") if out["format"] == base.get("format") else ""
+    )
     if unit and out["format"] in ("number", "currency"):
         out["unit"] = unit
     decimals = c.decimals(f.get("decimals", base.get("decimals")), f"{where}.decimals")
@@ -506,9 +553,6 @@ def _threshold(c: _Check, raw: Any, where: str, is_test: bool) -> dict[str, Any]
         c.no(where, "is too large")
         return None
     return {"op": op, "value": tidy(value)}
-
-
-# --------------------------------------------------------------------------------------------- running
 
 
 def _way(start: str, end: str, needs: dict[str, set[str]]) -> list[str]:
@@ -562,7 +606,7 @@ def _groups(needs: dict[str, set[str]]) -> list[list[str]]:
 class Result:
     name: str
     label: str
-    value: Any  # a number, yes/no, or None when it can't be calculated
+    value: Any
     text: str
     tone: str
     reason: str = ""
@@ -582,14 +626,15 @@ class Model:
         self.per_period = self._which_vary()
         self.names = self._names()
         self.uses: dict[str, lang.Uses] = {}
-        # Groups of formulas in the order to work them out. Those in one group are worked out period by period together.
         self.order: list[list[str]] = []
 
     def _which_vary(self) -> set[str]:
         vary = {n for n, i in self.inputs.items() if i.get("per_period")}
         grew = True
         while grew:
-            more = {n for n, tree in self.trees.items() if n not in vary and lang.varies(tree, vary.__contains__)}
+            more = {
+                n for n, tree in self.trees.items() if n not in vary and lang.varies(tree, vary.__contains__)
+            }
             vary |= more
             grew = bool(more)
         return vary
@@ -598,7 +643,13 @@ class Model:
         if tree[0] == "bool" or (tree[0] == "op" and tree[1] in OPS):
             return "bool"
         if tree[0] == "call":
-            return "bool" if tree[1] in ("and", "or", "not") else self._kind(tree[2][1], seen) if tree[1] == "if" else "number"
+            return (
+                "bool"
+                if tree[1] in ("and", "or", "not")
+                else self._kind(tree[2][1], seen)
+                if tree[1] == "if"
+                else "number"
+            )
         if tree[0] == "name":
             n = tree[1]
             if n in self.inputs:
@@ -608,10 +659,18 @@ class Model:
         return "number"
 
     def _names(self) -> dict[str, Name]:
-        out = {n: Name(self._kind(("name", n)), n in self.per_period, tuple(i.get("options", ()))) for n, i in self.inputs.items()}
-        out |= {n: Name("bool" if self._kind(t) == "bool" else "number", n in self.per_period) for n, t in self.trees.items()}
+        out = {
+            n: Name(self._kind(("name", n)), n in self.per_period, tuple(i.get("options", ())))
+            for n, i in self.inputs.items()
+        }
+        out |= {
+            n: Name("bool" if self._kind(t) == "bool" else "number", n in self.per_period)
+            for n, t in self.trees.items()
+        }
         for n, t in self.tables.items():
-            out[n] = Name("table", False, tuple(t["keys"]), "text" if isinstance(t["keys"][0], str) else "number")
+            out[n] = Name(
+                "table", False, tuple(t["keys"]), "text" if isinstance(t["keys"][0], str) else "number"
+            )
         return out
 
     def check(self) -> list[str]:
@@ -619,7 +678,9 @@ class Model:
         problems = []
         for n, tree in self.trees.items():
             try:
-                _, self.uses[n] = lang.check(tree, self.names, per_period=n in self.per_period, has_periods=self.periods > 0)
+                _, self.uses[n] = lang.check(
+                    tree, self.names, per_period=n in self.per_period, has_periods=self.periods > 0
+                )
             except lang.FormulaError as e:
                 problems.append(f"formulas.{n}: {e}")
         if problems:
@@ -632,7 +693,6 @@ class Model:
                 self.order.append(group)
                 continue
             inside = set(group)
-            # Whatever needs every period of something in the same group can't be worked out period by period.
             stuck = next(((n, w) for n in sorted(inside) for w in sorted(self.uses[n].whole & inside)), None)
             loop: list[str] = []
             if stuck:
@@ -654,11 +714,14 @@ class Model:
                     self.order.append(ordered)
             if loop:
                 steps = ", ".join(f"`{a}` needs `{b}`" for a, b in pairwise(loop))
-                fix = f"read the period before with prev({loop[-1]}, start)" if set(loop) <= self.per_period else "remove one of these links"
+                fix = (
+                    f"read the period before with prev({loop[-1]}, start)"
+                    if set(loop) <= self.per_period
+                    else "remove one of these links"
+                )
                 problems.append(f"formulas.{loop[0]}: goes round in a circle ({steps}); {fix}")
         return problems
 
-    # Which formulas matter to a table that only changes two inputs and shows one output.
     def needed_for(self, names: set[str]) -> set[str]:
         out, todo = set(), list(names)
         while todo:
@@ -684,7 +747,9 @@ class Model:
         for n, v in raw.items():
             if n not in self.inputs:
                 close = difflib.get_close_matches(str(n), self.inputs, n=1, cutoff=0.6)
-                problems.append(f"there is no input `{str(n)[:40]}`" + (f"; did you mean `{close[0]}`?" if close else ""))
+                problems.append(
+                    f"there is no input `{str(n)[:40]}`" + (f"; did you mean `{close[0]}`?" if close else "")
+                )
                 continue
             try:
                 out[n] = read_value(self.inputs[n], v, self.periods)
@@ -717,10 +782,13 @@ class Model:
                     break
         return out, warnings
 
-    def run(self, values: dict[str, Any] | None = None, *, base: Run | None = None, only: set[str] | None = None) -> Run:
+    def run(
+        self, values: dict[str, Any] | None = None, *, base: Run | None = None, only: set[str] | None = None
+    ) -> Run:
         """Work everything out for the starting values changed by ``values``. With ``base`` and ``only``, redo just those."""
         tables = {
-            n: Table(tuple(t["keys"]), tuple(to_inner(t["type"], v) for v in t["values"])) for n, t in self.tables.items()
+            n: Table(tuple(t["keys"]), tuple(to_inner(t["type"], v) for v in t["values"]))
+            for n, t in self.tables.items()
         }
         run = Run(self.periods, tables)
         if base:
@@ -750,7 +818,14 @@ class Model:
     def result(self, out: dict[str, Any], run: Run) -> Result:
         v = run.values[out["name"]]
         if isinstance(v, Failure):
-            return Result(out["name"], out["label"], None, format_value(None, out["format"]), "", self.why(out["name"], v))
+            return Result(
+                out["name"],
+                out["label"],
+                None,
+                format_value(None, out["format"]),
+                "",
+                self.why(out["name"], v),
+            )
         text = format_value(v, out["format"], out.get("unit", ""), out.get("decimals"))
         return Result(out["name"], out["label"], v, text, tone_of(out, v))
 
@@ -762,16 +837,31 @@ class Model:
         s = self.doc["sensitivity"]
         rows, columns, out = s["rows"], s["columns"], s["output"]
         base = base or self.run(values)
-        only = self.needed_for({out}) & self.moved_by({rows["input"], columns["input"]}) & self.formulas.keys()
+        only = (
+            self.needed_for({out}) & self.moved_by({rows["input"], columns["input"]}) & self.formulas.keys()
+        )
         return [
-            [self.run({rows["input"]: r, columns["input"]: k}, base=base, only=only).values[out] for k in columns["values"]]
+            [
+                self.run({rows["input"]: r, columns["input"]: k}, base=base, only=only).values[out]
+                for k in columns["values"]
+            ]
             for r in rows["values"]
         ]
 
 
-# --------------------------------------------------------------------------------------------- the whole document
-
-_TOP = ("format", "title", "description", "periods", "inputs", "tables", "formulas", "outputs", "sensitivity", "charts", "cases")
+_TOP = (
+    "format",
+    "title",
+    "description",
+    "periods",
+    "inputs",
+    "tables",
+    "formulas",
+    "outputs",
+    "sensitivity",
+    "charts",
+    "cases",
+)
 
 
 def _periods(c: _Check, raw: Any) -> dict[str, Any] | None:
@@ -782,8 +872,10 @@ def _periods(c: _Check, raw: Any) -> dict[str, Any] | None:
     f = c.fields(raw, "periods", ("count", "labels"))
     if f is None:
         return None
-    labels = [c.text(x if isinstance(x, str) else str(x), "periods.labels", 24, required=True)
-              for x in c.items(f.get("labels"), "periods.labels", MAX_PERIODS)]  # fmt: skip
+    labels = [
+        c.text(x if isinstance(x, str) else str(x), "periods.labels", 24, required=True)
+        for x in c.items(f.get("labels"), "periods.labels", MAX_PERIODS)
+    ]
     count = f.get("count", len(labels))
     if isinstance(count, bool) or not isinstance(count, int) or not 1 <= count <= MAX_PERIODS:
         c.no("periods.count", f"must be a whole number from 1 to {MAX_PERIODS}")
@@ -798,7 +890,11 @@ def _around(inp: dict[str, Any]) -> list[float]:
     middle, low, high = inp["default"], inp["min"], inp["max"]
     step = _nice((high - low) / 10, up=False)
     first = min(max(low, middle - 2 * step), max(low, high - 4 * step))
-    return [tidy(float(f"{first + i * step:.12g}")) for i in range(5) if first + i * step <= high * (1 + 1e-12) + 1e-12]
+    return [
+        tidy(float(f"{first + i * step:.12g}"))
+        for i in range(5)
+        if first + i * step <= high * (1 + 1e-12) + 1e-12
+    ]
 
 
 def _sensitivity(c: _Check, raw: Any, model: Model) -> dict[str, Any] | None:
@@ -814,12 +910,20 @@ def _sensitivity(c: _Check, raw: Any, model: Model) -> dict[str, Any] | None:
             continue
         inp = model.inputs.get(g.get("input", ""))
         if inp is None or inp.get("per_period"):
-            c.no(f"sensitivity.{side}.input", f"must be an input with one value, not `{str(g.get('input'))[:40]}`")
+            c.no(
+                f"sensitivity.{side}.input",
+                f"must be an input with one value, not `{str(g.get('input'))[:40]}`",
+            )
             continue
         values: list[Any] = []
         if "values" not in g:
-            values = inp["options"][:MAX_GRID] if inp["type"] == "choice" else [False, True] if inp["type"] == "switch" else (
-                _around(inp) if inp["type"] in NUMBER_TYPES else [])  # fmt: skip
+            values = (
+                inp["options"][:MAX_GRID]
+                if inp["type"] == "choice"
+                else [False, True]
+                if inp["type"] == "switch"
+                else (_around(inp) if inp["type"] in NUMBER_TYPES else [])
+            )
         for v in c.items(g.get("values"), f"sensitivity.{side}.values", MAX_GRID):
             try:
                 value = read_value(inp, v, 0)
@@ -840,7 +944,10 @@ def _chart(c: _Check, raw: Any, where: str, model: Model) -> dict[str, Any] | No
     f = c.fields(raw, where, ("title", "type", "over", "show"))
     if f is None:
         return None
-    out = {"title": c.text(f.get("title"), f"{where}.title", 100), "type": c.one_of(f.get("type"), f"{where}.type", ("line", "bar"), "line")}
+    out = {
+        "title": c.text(f.get("title"), f"{where}.title", 100),
+        "type": c.one_of(f.get("type"), f"{where}.type", ("line", "bar"), "line"),
+    }
     over = f.get("over", "periods")
     show = [str(s)[:40] for s in c.items(f.get("show"), f"{where}.show", 6)]
     if not show:
@@ -859,7 +966,9 @@ def _chart(c: _Check, raw: Any, where: str, model: Model) -> dict[str, Any] | No
             if s not in model.outputs or model.names[s].kind != "number":
                 c.no(f"{where}.show", f"`{s}` is not one of the outputs with a number")
     if not out["title"] and show:
-        out["title"] = f"{model.label(show[0])} by {'period' if over == 'periods' else model.label(str(over)).lower()}"
+        out["title"] = (
+            f"{model.label(show[0])} by {'period' if over == 'periods' else model.label(str(over)).lower()}"
+        )
     return {**out, "over": over, "show": show}
 
 
@@ -902,11 +1011,12 @@ def _table_keys(c: _Check, model: Model, saved: bool) -> None:
                 i = model.inputs[n]
                 reach[n] = max(abs(to_inner(i["type"], i[end])) for end in ("min", "max")), i["type"]
             else:
-                # A formula has no range: up to 100% or 1,000 bps is usual, or further when it starts out further. One that
-                # starts out far beyond that isn't worked out as a fraction, so its keys aren't meant as fractions either.
                 fmt, now = model.formulas[n]["format"], values[n]
                 usual = 1.0 if fmt == "percent" else 0.1
-                size = max((abs(v) for v in (now if isinstance(now, list) else [now]) if not isinstance(v, Failure)), default=0.0)
+                size = max(
+                    (abs(v) for v in (now if isinstance(now, list) else [now]) if not isinstance(v, Failure)),
+                    default=0.0,
+                )
                 reach[n] = math.inf if size >= usual * math.sqrt(SCALE[fmt]) else max(usual, size), fmt
         name = max(names, key=lambda n: reach[n][0])
         (top, kind), row = reach[name], max(keys, key=abs)
@@ -914,9 +1024,10 @@ def _table_keys(c: _Check, model: Model, saved: bool) -> None:
             continue
         told.add(table)
         meant = f"{_plain(row)}{'%' if kind == 'percent' else ' bps'}"
-        why = (f"{_plain(row)} means {_plain(shown_number(row, kind))}{'%' if kind == 'percent' else ' bps'}, more than `{name}` "
-               f"is expected to be, because keys are written as fractions; write {_plain(to_inner(kind, row))} for {meant}")  # fmt: skip
-        # Refused only when the keys fit the name far better as whole percents or bps than as the fractions they are read as.
+        why = (
+            f"{_plain(row)} means {_plain(shown_number(row, kind))}{'%' if kind == 'percent' else ' bps'}, more than `{name}` "
+            f"is expected to be, because keys are written as fractions; write {_plain(to_inner(kind, row))} for {meant}"
+        )
         if abs(row) > 1 and abs(row) >= top * math.sqrt(SCALE[kind]) and not saved:
             c.no(f"tables.{table}.keys", why)
         else:
@@ -945,20 +1056,35 @@ def normalise(raw: Any, *, saved: bool = False) -> tuple[dict[str, Any], list[st
     count = periods["count"] if periods else 0
     taken: dict[str, str] = {}
     doc["inputs"] = [
-        i for k, x in enumerate(c.items(f.get("inputs"), "inputs", MAX_INPUTS)) if (i := _input(c, x, f"inputs[{k}]", taken, count))
+        i
+        for k, x in enumerate(c.items(f.get("inputs"), "inputs", MAX_INPUTS))
+        if (i := _input(c, x, f"inputs[{k}]", taken, count))
     ]
     if tables := [
-        t for k, x in enumerate(c.items(f.get("tables"), "tables", MAX_TABLES)) if (t := _table(c, x, f"tables[{k}]", taken))
+        t
+        for k, x in enumerate(c.items(f.get("tables"), "tables", MAX_TABLES))
+        if (t := _table(c, x, f"tables[{k}]", taken))
     ]:
         doc["tables"] = tables
     doc["formulas"] = []
     for k, x in enumerate(c.items(f.get("formulas"), "formulas", MAX_FORMULAS)):
-        g = c.fields(x, f"formulas[{k}]", ("name", "label", "formula", "format", "unit", "decimals", "note", "per_period"))
-        name = c.name(g.get("name"), f"formulas[{k}]", taken, "another input or formula") if g is not None else ""
+        g = c.fields(
+            x,
+            f"formulas[{k}]",
+            ("name", "label", "formula", "format", "unit", "decimals", "note", "per_period"),
+        )
+        name = (
+            c.name(g.get("name"), f"formulas[{k}]", taken, "another input or formula")
+            if g is not None
+            else ""
+        )
         if not name:
             continue
         where = f"formulas.{name}"
-        out: dict[str, Any] = {"name": name, "label": c.text(g.get("label"), f"{where}.label", 80) or _from_name(name)}
+        out: dict[str, Any] = {
+            "name": name,
+            "label": c.text(g.get("label"), f"{where}.label", 80) or _from_name(name),
+        }
         out["formula"] = c.text(g.get("formula"), f"{where}.formula", lang.MAX_CHARS, required=True)
         if out["formula"]:
             try:
@@ -991,7 +1117,9 @@ def normalise(raw: Any, *, saved: bool = False) -> tuple[dict[str, Any], list[st
     if f.get("sensitivity") is not None and (s := _sensitivity(c, f["sensitivity"], model)):
         doc["sensitivity"] = s
     if charts := [
-        g for k, x in enumerate(c.items(f.get("charts"), "charts", MAX_CHARTS)) if (g := _chart(c, x, f"charts[{k}]", model))
+        g
+        for k, x in enumerate(c.items(f.get("charts"), "charts", MAX_CHARTS))
+        if (g := _chart(c, x, f"charts[{k}]", model))
     ]:
         doc["charts"] = charts
     if cases := _cases(c, f.get("cases"), model):
@@ -1010,25 +1138,37 @@ def normalise(raw: Any, *, saved: bool = False) -> tuple[dict[str, Any], list[st
 def _outputs(c: _Check, raw: Any, doc: dict[str, Any], model: Model) -> None:
     seen: set[str] = set()
     for k, x in enumerate(c.items(raw, "outputs", MAX_OUTPUTS)):
-        g = c.fields({"name": x} if isinstance(x, str) else x, f"outputs[{k}]",
-                     ("name", "label", "format", "unit", "decimals", "good", "bad", "headline", "note"))  # fmt: skip
+        g = c.fields(
+            {"name": x} if isinstance(x, str) else x,
+            f"outputs[{k}]",
+            ("name", "label", "format", "unit", "decimals", "good", "bad", "headline", "note"),
+        )
         if g is None:
             continue
         name = str(g.get("name"))[:40]
         where = f"outputs.{name}"
         if name not in model.formulas:
             close = difflib.get_close_matches(name, model.formulas, n=1, cutoff=0.6)
-            c.no(f"outputs[{k}]", f"`{name}` is not one of the formulas" + (f"; did you mean `{close[0]}`?" if close else ""))
+            c.no(
+                f"outputs[{k}]",
+                f"`{name}` is not one of the formulas" + (f"; did you mean `{close[0]}`?" if close else ""),
+            )
             continue
         if name in seen:
             c.no(where, "is listed twice")
             continue
         seen.add(name)
         if name in model.per_period:
-            c.no(where, f"has a value for each period; add a formula such as last({name}) or min({name}) and show that")
+            c.no(
+                where,
+                f"has a value for each period; add a formula such as last({name}) or min({name}) and show that",
+            )
             continue
         formula, is_test = model.formulas[name], model.names[name].kind == "bool"
-        out: dict[str, Any] = {"name": name, "label": c.text(g.get("label"), f"{where}.label", 80) or formula["label"]}
+        out: dict[str, Any] = {
+            "name": name,
+            "label": c.text(g.get("label"), f"{where}.label", 80) or formula["label"],
+        }
         _looks(c, g, where, out, formula)
         if is_test:
             out["format"] = "yes_no"
@@ -1085,7 +1225,10 @@ def _check_size(c: _Check, model: Model) -> None:
         runs += len(s["rows"]["values"]) * len(s["columns"]["values"])
     runs += SWEEP_POINTS * sum(1 for g in model.doc.get("charts", []) if g["over"] != "periods")
     if steps * runs > MAX_TOTAL_STEPS:
-        c.no("", "this calculator needs too many steps; use fewer periods, a smaller sensitivity table or fewer cases")
+        c.no(
+            "",
+            "this calculator needs too many steps; use fewer periods, a smaller sensitivity table or fewer cases",
+        )
 
 
 def load(doc: dict[str, Any]) -> Model:

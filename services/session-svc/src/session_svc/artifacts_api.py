@@ -52,7 +52,6 @@ VALID_CHART_TYPES = frozenset(
     {"bar", "grouped_bar", "stacked_bar", "line", "area", "waterfall", "scatter", "donut"}
 )
 
-# H5: Parity with sandbox-mcp's credential patterns (no leading \b before AKIA/ASIA so prefixed keys like kAKIA... match).
 _CREDENTIAL_RES = [
     re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----"),
     re.compile(r"(?:AKIA|ASIA)[0-9A-Z]{16}"),
@@ -60,7 +59,6 @@ _CREDENTIAL_RES = [
     re.compile(r"github_pat_[A-Za-z0-9_]{20,}"),
     re.compile(r"xox[baprs]-[0-9A-Za-z-]{10,}"),
 ]
-# Linear O(N) possessive-quantifier JWT matcher (avoids quadratic backtracking on 200 KB of repeated 'eyJ').
 _JWT_CAND_RE = re.compile(
     r"(?<![A-Za-z0-9_-])([A-Za-z0-9_-]++)(?=\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,})"
 )
@@ -189,19 +187,16 @@ def _strip_tags_stateful(text: str) -> str:
             break
         if lt > pos:
             out.append(text[pos:lt])
-        # HTML/XML comment: scan until '-->' (not stopping on bare '>' inside comment!).
         if text.startswith("<!--", lt):
             end_c = text.find("-->", lt + 4)
             if end_c == -1:
                 break
             pos = end_c + 3
             continue
-        # Only treat `<` as a tag opener when followed by an ASCII letter or `/`, `?`, `!`.
         if lt + 1 >= n or not (text[lt + 1].isalpha() or text[lt + 1] in ("/", "?", "!")):
             out.append("<")
             pos = lt + 1
             continue
-        # Element tag: track single/double quotes so `<b title=">">` doesn't terminate early.
         i = lt + 1
         quote: str | None = None
         while i < n:
@@ -246,7 +241,7 @@ def _scan_text_variants(text: str, extra_regex: str) -> str | None:
 
                 if compile_safe_regex(extra_regex, case_sensitive=False, dot_nl=True).search(v):
                     return "artifact refused: output matched platform export_deny_regex policy"
-            except Exception:  # noqa: BLE001 - fail closed on a malformed stored regex
+            except Exception:
                 return "artifact refused: malformed platform export_deny_regex"
     return None
 
@@ -264,7 +259,9 @@ def _scan_inline_dlp(conn, *texts: str) -> str | None:
     return None
 
 
-_INVISIBLE_FILLER_CHARS = frozenset({"\u2800", "\u3164", "\u115f", "\u1160", "\uffa0", "\u034f", "\ufe0e", "\ufe0f"})
+_INVISIBLE_FILLER_CHARS = frozenset(
+    {"\u2800", "\u3164", "\u115f", "\u1160", "\uffa0", "\u034f", "\ufe0e", "\ufe0f"}
+)
 
 
 def _has_visible_text(text: str) -> bool:
@@ -318,7 +315,9 @@ def _validate_flat_anchor(anchor: dict[str, Any]) -> None:
         if not isinstance(k, str) or len(k) > 64:
             raise HTTPException(400, "comment anchor keys must be strings up to 64 characters")
         if not isinstance(v, (str, int, float, bool, type(None))):
-            raise HTTPException(400, "comment anchor values must be scalar (string, number, boolean, or null)")
+            raise HTTPException(
+                400, "comment anchor values must be scalar (string, number, boolean, or null)"
+            )
         if isinstance(v, str) and len(v) > 256:
             raise HTTPException(400, "comment anchor string values must be at most 256 characters")
         if isinstance(v, float) and not math.isfinite(v):
@@ -372,18 +371,25 @@ def _validate_chart_spec(raw: str) -> str:
             continue
         series_keys.add(k)
         entry: dict[str, Any] = {"key": k, "label": str(s.get("label") or k).strip()[:80]}
-        if s.get("color") and isinstance(s["color"], str) and re.match(r"^#[0-9a-fA-F]{3,8}$", s["color"].strip()):
+        if (
+            s.get("color")
+            and isinstance(s["color"], str)
+            and re.match(r"^#[0-9a-fA-F]{3,8}$", s["color"].strip())
+        ):
             entry["color"] = s["color"].strip()
         clean_series.append(entry)
 
-    # M7: When xKey is omitted, infer the first non-series label key from row 0 instead of dropping labels!
     raw_x = obj.get("xKey") or obj.get("x_key")
     if isinstance(raw_x, str) and raw_x.strip():
         x_key = raw_x.strip()[:64]
     else:
         first_row = raw_data[0] if isinstance(raw_data[0], dict) else {}
         inferred = next(
-            (str(k).strip()[:64] for k in first_row if str(k) not in series_keys and str(k) not in ("isTotal", "is_total", "note")),
+            (
+                str(k).strip()[:64]
+                for k in first_row
+                if str(k) not in series_keys and str(k) not in ("isTotal", "is_total", "note")
+            ),
             "label",
         )
         x_key = inferred or "label"
@@ -432,7 +438,6 @@ def _validate_chart_spec(raw: str) -> str:
         "data": clean_data,
         **({"notes": notes} if notes else {}),
     }
-    # H5: ensure_ascii=False preserves non-ASCII characters so export_deny_regex matches canonical JSON too!
     return json.dumps(normalized, separators=(",", ":"), allow_nan=False, ensure_ascii=False)
 
 
@@ -446,7 +451,6 @@ def _sanitize_content(conn, render_mode: str, content: str, *metadata_fields: st
     raw_content = content
     if render_mode == "chart":
         content = _validate_chart_spec(content)
-    # H5: Scan BOTH raw input, canonical content, AND all metadata strings (title, name, description, summary).
     blocked = _scan_inline_dlp(conn, raw_content, content, *metadata_fields)
     if blocked:
         raise HTTPException(403, blocked)
@@ -511,7 +515,7 @@ class HumanArtifactVersionIn(BaseModel):
     notice: str = Field(default="", max_length=600)
     note: str = Field(default="", max_length=500)
     post_message: bool = True
-    only_if_latest: bool = False  # refuse with ``newer_version`` when somebody saved one after this
+    only_if_latest: bool = False
     source: Literal["editor", "tracked_changes"] = "editor"
 
 
@@ -521,7 +525,9 @@ class ArtifactReviseCheckIn(BaseModel):
 
 
 def _default_filename(title: str, render_mode: str) -> str:
-    ext = {"chart": ".chart.json", "html": ".html", "svg": ".svg", "mermaid": ".mmd", "markdown": ".md"}[render_mode]
+    ext = {"chart": ".chart.json", "html": ".html", "svg": ".svg", "mermaid": ".mmd", "markdown": ".md"}[
+        render_mode
+    ]
     slug = re.sub(r"[^a-zA-Z0-9._-]+", "-", title.strip()).strip("-.").lower()[:64] or "artifact"
     return slug if slug.endswith(ext) else f"{slug}{ext}"
 
@@ -599,7 +605,11 @@ def refuse_if_newer(
         409,
         {
             "code": "newer_version",
-            "message": (f"This run already saved {newest}" if own else f"Somebody saved {newest} after the one you named")
+            "message": (
+                f"This run already saved {newest}"
+                if own
+                else f"Somebody saved {newest} after the one you named"
+            )
             + ", so nothing was saved now: it would have dropped those changes. "
             + (
                 f"Call sandbox__office_inspect with artifact_id='{top['artifact_id']}', then make your change to that version "
@@ -645,7 +655,12 @@ def build_artifacts_router(db, _space_fn) -> APIRouter:
 
             rmode = effective_render_mode(art.get("render_mode"), art["kind"], art["name"])
             found = load_comments(
-                conn, space["space_id"], [art["series_id"]], min_epoch=min_ep, readers=[permitted], open_only=True
+                conn,
+                space["space_id"],
+                [art["series_id"]],
+                min_epoch=min_ep,
+                readers=[permitted],
+                open_only=True,
             )[:MAX_AGENT_COMMENTS]
             open_comments = [for_agent(c) for c in found]
             taint_lids = set(art["label_ids"] or []) | comment_labels(found)
@@ -691,7 +706,9 @@ def build_artifacts_router(db, _space_fn) -> APIRouter:
     @router.post("/v1/tasks/{task_id}/artifacts", status_code=201)
     def create_task_artifact(task_id: str, body: TaskArtifactCreateIn, _=AgentsOrCoreCaller) -> dict:
         """Create a versioned interactive artifact (chart, HTML, SVG, Mermaid, Markdown) inside the task's IFC envelope."""
-        _reject_nul(body.series_id, body.parent_artifact_id, body.title, body.name, body.description, body.summary)
+        _reject_nul(
+            body.series_id, body.parent_artifact_id, body.title, body.name, body.description, body.summary
+        )
         if not _has_visible_text(body.title):
             raise HTTPException(400, "artifact title cannot be empty")
         with db.tx() as conn:
@@ -724,7 +741,6 @@ def build_artifacts_router(db, _space_fn) -> APIRouter:
                 enforce_epoch_on_existing=False,
                 include_space_admission=True,
             )
-            # R3-6: Reload epoch permitted labels after classification (which may have newly interned a permitted label).
             ep_after = epoch_info(conn, space["space_id"], int(task["epoch"]))
             permitted_after = set(ep_after["permitted_label_ids"]) if ep_after else set()
             if not label_set_readable(lids, permitted_after):
@@ -742,7 +758,6 @@ def build_artifacts_router(db, _space_fn) -> APIRouter:
                 if not parent:
                     raise HTTPException(404, "unknown parent artifact")
             elif body.series_id:
-                # M6: Honor explicit series_id by resolving latest visible version in the same space.
                 parent = conn.execute(
                     """
                     select * from artifact
@@ -761,9 +776,12 @@ def build_artifacts_router(db, _space_fn) -> APIRouter:
             if parent is not None:
                 if parent["kind"] in ("diagram", "scenario"):
                     raise HTTPException(
-                        400, f"cannot create a {body.render_mode} artifact version in a {parent['kind']} series"
+                        400,
+                        f"cannot create a {body.render_mode} artifact version in a {parent['kind']} series",
                     )
-                if space["kind"] == "private" and (parent["epoch"] < min_ep or parent["epoch"] > task["epoch"]):
+                if space["kind"] == "private" and (
+                    parent["epoch"] < min_ep or parent["epoch"] > task["epoch"]
+                ):
                     raise HTTPException(404, "unknown parent artifact")
                 if not label_set_readable(parent["label_ids"], permitted):
                     raise HTTPException(404, "unknown parent artifact")
@@ -864,8 +882,6 @@ def build_artifacts_router(db, _space_fn) -> APIRouter:
         if body.title is not None and not body.title.strip():
             raise HTTPException(400, "artifact title cannot be empty")
 
-        # M3: Phase 1 — validate access AND durably commit parent `read_log` taint BEFORE testing surgical edits
-        # so failed find/replace calls can NEVER probe artifact content without tainting the task!
         with db.tx() as conn:
             task, space, min_ep, permitted = active_task(conn, task_id)
             blocked_pol = check_tool_policy_allowed(conn, task, space, "artifacts.revise")
@@ -908,7 +924,6 @@ def build_artifacts_router(db, _space_fn) -> APIRouter:
                     ),
                 )
 
-        # Phase 2 — apply edits, run DLP, lock series, and insert v(N+1) (re-checking task/epoch atomically).
         with db.tx() as conn:
             task, space, min_ep, permitted = active_task(conn, task_id)
             parent = conn.execute(
@@ -955,12 +970,15 @@ def build_artifacts_router(db, _space_fn) -> APIRouter:
                 enforce_epoch_on_existing=False,
                 include_space_admission=True,
             )
-            # R3-6: Reload epoch permitted labels after classification.
             ep_after = epoch_info(conn, space["space_id"], int(task["epoch"]))
             permitted_after = set(ep_after["permitted_label_ids"]) if ep_after else set()
             if not label_set_readable(lids, permitted_after):
                 raise HTTPException(403, "revised artifact taint labels exceed current room epoch")
-            rev_epoch = min(int(task["epoch"]), int(parent["epoch"])) if space["kind"] == "private" else int(task["epoch"])
+            rev_epoch = (
+                min(int(task["epoch"]), int(parent["epoch"]))
+                if space["kind"] == "private"
+                else int(task["epoch"])
+            )
             rev_epoch, lids, root_id = effective_thread_visibility(
                 conn, space, epoch=rev_epoch, label_ids=lids, task=task
             )
@@ -1054,13 +1072,20 @@ def build_artifacts_router(db, _space_fn) -> APIRouter:
                     "cannot revise an artifact created before newer members joined this private room",
                 )
             if not label_set_readable(art["label_ids"], permitted):
-                raise HTTPException(403, "artifact labels exceed what everyone in this room's current epoch may see")
+                raise HTTPException(
+                    403, "artifact labels exceed what everyone in this room's current epoch may see"
+                )
 
             open_comments: list[dict] = []
             taint_lids = set(art["label_ids"] or [])
             if body.include_open_comments:
                 found = load_comments(
-                    conn, space_id, [art["series_id"]], min_epoch=min_ep, readers=[mine, permitted], open_only=True
+                    conn,
+                    space_id,
+                    [art["series_id"]],
+                    min_epoch=min_ep,
+                    readers=[mine, permitted],
+                    open_only=True,
                 )[:MAX_AGENT_COMMENTS]
                 open_comments = [for_agent(c) for c in found]
                 taint_lids |= comment_labels(found)
@@ -1087,7 +1112,10 @@ def build_artifacts_router(db, _space_fn) -> APIRouter:
                         and int(lr["base_version"]) == int(art["version"])
                         and label_set_readable(lr["vis_labels"], permitted)
                         and label_set_readable(lr["vis_labels"], mine)
-                        and (space["kind"] != "private" or min_ep <= int(lr["vis_epoch"]) <= int(space["current_epoch"]))
+                        and (
+                            space["kind"] != "private"
+                            or min_ep <= int(lr["vis_epoch"]) <= int(space["current_epoch"])
+                        )
                         and isinstance(lr["elements"], list)
                     ):
                         doc = {**doc, "elements": lr["elements"]}
@@ -1104,7 +1132,7 @@ def build_artifacts_router(db, _space_fn) -> APIRouter:
                     }
                     if len(json.dumps(candidate, ensure_ascii=False, separators=(",", ":"))) <= 12_000:
                         diagram_scene = candidate
-                except Exception:  # noqa: BLE001 - fall back cleanly to diagrams__read
+                except Exception:
                     diagram_scene = None
             out_preflight: dict[str, Any] = {
                 "artifact_id": art["artifact_id"],
@@ -1145,10 +1173,13 @@ def build_artifacts_router(db, _space_fn) -> APIRouter:
             versions: list[dict] = []
             for r in visible_v_rows:
                 item = {k: v for k, v in dict(r).items() if k != "label_ids"}
-                item["render_mode"] = effective_render_mode(item.get("render_mode"), item["kind"], item["name"])
-                item["mime_type"] = item.get("mime_type") or infer_mime_type(item["render_mode"], item["name"])
+                item["render_mode"] = effective_render_mode(
+                    item.get("render_mode"), item["kind"], item["name"]
+                )
+                item["mime_type"] = item.get("mime_type") or infer_mime_type(
+                    item["render_mode"], item["name"]
+                )
                 item["title"] = item.get("title") or item["name"]
-                # H4: Never leak an inaccessible pre-join/unpermitted parent_artifact_id.
                 if item.get("parent_artifact_id") not in visible_ids:
                     item["parent_artifact_id"] = None
                 versions.append(item)
@@ -1214,7 +1245,8 @@ def build_artifacts_router(db, _space_fn) -> APIRouter:
                 )
             if parent["kind"] in ("diagram", "scenario"):
                 raise HTTPException(
-                    400, f"cannot upload a file version onto a {parent['kind']} series; use the {parent['kind']} editor"
+                    400,
+                    f"cannot upload a file version onto a {parent['kind']} series; use the {parent['kind']} editor",
                 )
             if body.only_if_latest and (newer := newer_version(conn, space, mem, parent, mine)):
                 raise newer

@@ -73,7 +73,9 @@ def text_blocks(content: str, *, paragraphs: bool) -> list[dict[str, Any]]:
     return blocks
 
 
-def apply_text_edits(content: str, edits: list[dict[str, Any]], *, paragraphs: bool) -> tuple[str, list[dict[str, Any]]]:
+def apply_text_edits(
+    content: str, edits: list[dict[str, Any]], *, paragraphs: bool
+) -> tuple[str, list[dict[str, Any]]]:
     """``(new content, one outcome per edit)``. An outcome is ``{status: applied | refused, reason, place, before, after}``."""
     by_ref = {b["ref"]: b for b in text_blocks(content, paragraphs=paragraphs)}
     taken: list[tuple[int, int, str]] = []
@@ -84,7 +86,13 @@ def apply_text_edits(content: str, edits: list[dict[str, Any]], *, paragraphs: b
             continue
         old, new, action = _edit_str(e, "old"), _edit_str(e, "new"), e.get("action")
         block = by_ref.get(_edit_str(e, "ref"))
-        out = {"status": "refused", "reason": GONE, "place": f"Line {block['ref'][1:]}" if block else "", "before": old, "after": new}
+        out = {
+            "status": "refused",
+            "reason": GONE,
+            "place": f"Line {block['ref'][1:]}" if block else "",
+            "before": old,
+            "after": new,
+        }
         outcomes.append(out)
         if action is not None and action not in _VALID_ACTIONS:
             out["reason"] = BAD_ACTION
@@ -101,7 +109,10 @@ def apply_text_edits(content: str, edits: list[dict[str, Any]], *, paragraphs: b
             start = end = home["end"] if home else end
             new = ("\n\n" if paragraphs else "\n") + new.strip("\n")
             out["before"] = ""
-        if any(start < t_end and t_start < end or (start == end and t_start < start < t_end) for t_start, t_end, _ in taken):
+        if any(
+            start < t_end and t_start < end or (start == end and t_start < start < t_end)
+            for t_start, t_end, _ in taken
+        ):
             out["reason"] = OVERLAP
             continue
         if not insert and content[start:end] == new:
@@ -109,16 +120,21 @@ def apply_text_edits(content: str, edits: list[dict[str, Any]], *, paragraphs: b
             continue
         taken.append((start, end, new))
         out.update(status="applied", reason="", place=f"Line {content.count(chr(10), 0, start) + 1}")
-    # From the end backwards, so places stay right; of several added at one place, the last goes in first and ends up last.
-    for _, (start, end, new) in sorted(enumerate(taken), key=lambda t: (t[1][0], t[1][1], t[0]), reverse=True):
+    for _, (start, end, new) in sorted(
+        enumerate(taken), key=lambda t: (t[1][0], t[1][1], t[0]), reverse=True
+    ):
         content = content[:start] + new + content[end:]
     return content, outcomes
 
 
-# ---------------------------------------------------------------- charts
 _CHART_FIELDS = {
-    "title": "Title", "subtitle": "Subtitle", "type": "Chart type", "yLabel": "Axis label", "valuePrefix": "Text before values",
-    "valueSuffix": "Text after values", "notes": "Notes",
+    "title": "Title",
+    "subtitle": "Subtitle",
+    "type": "Chart type",
+    "yLabel": "Axis label",
+    "valuePrefix": "Text before values",
+    "valueSuffix": "Text after values",
+    "notes": "Notes",
 }
 
 
@@ -161,7 +177,11 @@ def _parse_chart(content: str) -> tuple[dict[str, Any], list[dict[str, Any]], li
         x_key = raw_x.strip()
     else:
         inferred = next(
-            (str(k) for k in data[0] if isinstance(k, str) and k not in series_keys and k not in ("isTotal", "is_total", "note")),
+            (
+                str(k)
+                for k in data[0]
+                if isinstance(k, str) and k not in series_keys and k not in ("isTotal", "is_total", "note")
+            ),
             None,
         )
         if not inferred:
@@ -177,14 +197,24 @@ def chart_blocks(content: str) -> list[dict[str, Any]]:
     for s in series:
         label = str(s.get("label") or s["key"])
         out.append({"ref": f"series:{s['key']}:label", "place": f"Name of {label}", "text": label})
-        out.append({"ref": f"series:{s['key']}:color", "place": f"Colour of {label}", "text": str(s.get("color") or "")})
+        out.append(
+            {
+                "ref": f"series:{s['key']}:color",
+                "place": f"Colour of {label}",
+                "text": str(s.get("color") or ""),
+            }
+        )
     for i, row in enumerate(data):
         out.append({"ref": f"data:{i}:{x}", "place": f"Point {i + 1}", "text": _shown(row.get(x))})
         for s in series:
             if s["key"] != x:
                 label = str(s.get("label") or s["key"])
                 out.append(
-                    {"ref": f"data:{i}:{s['key']}", "place": f"{label}, {_shown(row.get(x))}", "text": _shown(row.get(s["key"]))}
+                    {
+                        "ref": f"data:{i}:{s['key']}",
+                        "place": f"{label}, {_shown(row.get(x))}",
+                        "text": _shown(row.get(s["key"])),
+                    }
                 )
     return out
 
@@ -250,7 +280,13 @@ def apply_chart_edits(content: str, edits: list[dict[str, Any]]) -> tuple[str, l
             continue
         ref, old, new = _edit_str(e, "ref"), _edit_str(e, "old"), _edit_str(e, "new").strip()
         at = current.get(ref)
-        out = {"status": "refused", "reason": GONE, "place": at["place"] if at else "", "before": old, "after": new}
+        out = {
+            "status": "refused",
+            "reason": GONE,
+            "place": at["place"] if at else "",
+            "before": old,
+            "after": new,
+        }
         outcomes.append(out)
         action = e.get("action")
         if action is not None and action not in _VALID_ACTIONS:
@@ -269,7 +305,11 @@ def apply_chart_edits(content: str, edits: list[dict[str, Any]]) -> tuple[str, l
                 row = json.loads(new)
             except (ValueError, RecursionError):
                 row = None
-            row = _new_point(row, x_key, [s["key"] for s in series if s["key"] != x_key]) if parts[0] == "data" else None
+            row = (
+                _new_point(row, x_key, [s["key"] for s in series if s["key"] != x_key])
+                if parts[0] == "data"
+                else None
+            )
             if row is None:
                 out["reason"] = "A new point needs a label and a plain number for its values."
                 continue

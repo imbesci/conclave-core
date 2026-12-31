@@ -21,7 +21,9 @@ def _tx():
     return db.tx()
 
 
-def _seed_user(s, pid: str, name: str, *, groups: list[str] | None = None, is_compliance: bool = False) -> None:
+def _seed_user(
+    s, pid: str, name: str, *, groups: list[str] | None = None, is_compliance: bool = False
+) -> None:
     s.post(
         "/v1/principals",
         json={
@@ -40,19 +42,19 @@ def test_audit_events_redacts_personal_and_private_tables_and_blocks_q_oracle(ap
     alice, comp = f"alice_c1_{t}", f"comp_c1_{t}"
     _seed_user(s, alice, "Alice")
     _seed_user(s, comp, "Compliance Officer", is_compliance=True)
-    s.post("/v1/roles", json={"principal_id": comp, "role": "compliance_admin", "scope_id": "*"}).raise_for_status()
+    s.post(
+        "/v1/roles", json={"principal_id": comp, "role": "compliance_admin", "scope_id": "*"}
+    ).raise_for_status()
     s.post(
         "/v1/agent-definitions",
         json={"role": f"lead_c1_{t}", "version": 1, "tools": ["room_files.*"], "description": "test"},
     ).raise_for_status()
 
-    # Alice's personal space (compliance_admin is NOT a member and must never see content).
     ps = s.post(
         "/v1/spaces",
         json={"kind": "personal", "name": f"SECRET_PERSONAL_TITLE_{t}", "created_by": alice},
     ).json()["space_id"]
 
-    # 1a. Personal question set & personal skill
     qs_secret = f"SECRET_QS_QUESTION_{t}"
     s.post(
         "/v1/question-sets",
@@ -77,7 +79,6 @@ def test_audit_events_redacts_personal_and_private_tables_and_blocks_q_oracle(ap
         },
     ).raise_for_status()
 
-    # 1b. Upload artifact (with sensitive meta) + grid + column + answer
     meta_secret = f"SECRET_ART_META_{t}"
     art = s.post(
         f"/v1/spaces/{ps}/uploads",
@@ -113,7 +114,6 @@ def test_audit_events_redacts_personal_and_private_tables_and_blocks_q_oracle(ap
         json={"actor": alice, "action": "correct", "value": ans_secret, "reason": f"SECRET_ANS_REASON_{t}"},
     ).raise_for_status()
 
-    # 1c. Artifact comment + review
     comment_secret = f"SECRET_COMMENT_BODY_{t}"
     cid = s.post(
         f"/v1/spaces/{ps}/artifacts/{art}/comments",
@@ -131,7 +131,6 @@ def test_audit_events_redacts_personal_and_private_tables_and_blocks_q_oracle(ap
         },
     ).raise_for_status()
 
-    # 1d. Verification claim and its acceptance, desk_approval, citation_report, approval, read_log, and a future table
     claim_secret = f"SECRET_CLAIM_VALUATION_{t}"
     quote_secret = f"SECRET_EVIDENCE_QUOTE_{t}"
     accept_secret = f"SECRET_ACCEPT_NOTE_{t}"
@@ -163,7 +162,11 @@ def test_audit_events_redacts_personal_and_private_tables_and_blocks_q_oracle(ap
             """insert into content_claim
                  (check_id, n, start_at, end_at, kind, text, context, verdict, method, evidence, calculations, note)
                values (%s, 1, 0, 10, 'figure', %s, 'ctx', 'unsupported', 'rule', %s, '[]', 'note')""",
-            (chk_id, claim_secret, json.dumps([{"server": "room_files", "object_ref": art, "quote": quote_secret}])),
+            (
+                chk_id,
+                claim_secret,
+                json.dumps([{"server": "room_files", "object_ref": art, "quote": quote_secret}]),
+            ),
         )
         conn.execute(
             """update content_claim set accepted_by = %s, accepted_reason = %s, accepted_at = now()
@@ -187,28 +190,31 @@ def test_audit_events_redacts_personal_and_private_tables_and_blocks_q_oracle(ap
                values (%s, %s, %s, 'actions.email_send', %s, %s, 'pending', '[]', 0)""",
             (f"apr_c1_{t}", task_id, alice, f"dig_{t}", json.dumps({"body": draft_email_secret})),
         )
-        lbl = conn.execute("select label_id from label where all_of = '{}' and any_of = '{}' limit 1").fetchone()
+        lbl = conn.execute(
+            "select label_id from label where all_of = '{}' and any_of = '{}' limit 1"
+        ).fetchone()
         if not lbl:
-            lbl = conn.execute("insert into label (all_of, any_of) values ('{}', '{}') returning label_id").fetchone()
+            lbl = conn.execute(
+                "insert into label (all_of, any_of) values ('{}', '{}') returning label_id"
+            ).fetchone()
         conn.execute(
             """insert into read_log (task_id, root_task_id, label_id, server, object_ref, evidence)
                values (%s, %s, %s, 'room_files', %s, %s)""",
             (task_id, task_id, lbl["label_id"], f"doc_{t}", json.dumps({"quote": read_ev_secret})),
         )
-        # Simulate a future audited table not yet listed in _SAFE_FIELDS: must fail closed!
         conn.execute(
             """insert into audit_event (stream, record_id, op, record)
                values ('future_private_feature', %s, 'INSERT', %s)""",
             (f"fut_{t}", json.dumps({"space_id": ps, "status": "ok", "secret_payload": future_secret})),
         )
-        # And a future unscoped table with no space_id at all: must also fail closed!
         conn.execute(
             """insert into audit_event (stream, record_id, op, record)
                values ('future_unscoped_feature', %s, 'INSERT', %s)""",
             (f"futu_{t}", json.dumps({"status": "ok", "notes": f"UNSCOPED_{future_secret}"})),
         )
-        # Stop review launch if any so shared queue stays clean
-        conn.execute("update agent_launch set status = 'cancelled' where space_id = %s and status = 'queued'", (ps,))
+        conn.execute(
+            "update agent_launch set status = 'cancelled' where space_id = %s and status = 'queued'", (ps,)
+        )
 
     audit = s.get("/v1/audit/events", params={"actor": comp, "limit": 250}).json()
     dumped = json.dumps(audit["events"])
@@ -236,12 +242,20 @@ def test_audit_events_redacts_personal_and_private_tables_and_blocks_q_oracle(ap
     leaked = [sec for sec in secrets if sec in dumped]
     assert not leaked, f"Leaked personal secrets in /v1/audit/events: {leaked}"
 
-    # Verify `?q=` cannot act as a search oracle on ANY of those secrets (including indirect & future tables)
-    for probe in (qs_secret, grid_secret, ans_secret, claim_secret, quote_secret, draft_email_secret, read_ev_secret, future_secret, f"UNSCOPED_{future_secret}"):
+    for probe in (
+        qs_secret,
+        grid_secret,
+        ans_secret,
+        claim_secret,
+        quote_secret,
+        draft_email_secret,
+        read_ev_secret,
+        future_secret,
+        f"UNSCOPED_{future_secret}",
+    ):
         hits = s.get("/v1/audit/events", params={"actor": comp, "q": probe}).json()["events"]
         assert hits == [], f"?q={probe!r} confirmed hidden content: {hits}"
 
-    # Structural metadata for the future table still appears cleanly with _redacted=True
     fut_rows = s.get("/v1/audit/events", params={"actor": comp, "record_id": f"fut_{t}"}).json()["events"]
     assert len(fut_rows) == 1
     assert fut_rows[0]["record"] == {"space_id": ps, "status": "ok", "_redacted": True}
@@ -251,15 +265,25 @@ def test_audit_events_keeps_division_rooms_fully_inspectable_for_compliance(apps
     s = apps["session"]
     t = _tag()
     gid = f"divg_{t}"
-    s.post("/v1/groups", json={"group_id": gid, "display_name": gid, "allow_release": True}).raise_for_status()
+    s.post(
+        "/v1/groups", json={"group_id": gid, "display_name": gid, "allow_release": True}
+    ).raise_for_status()
     alice, comp = f"alice_div_{t}", f"comp_div_{t}"
     _seed_user(s, alice, "Alice", groups=[gid])
     _seed_user(s, comp, "Compliance", is_compliance=True)
-    s.post("/v1/roles", json={"principal_id": comp, "role": "compliance_admin", "scope_id": "*"}).raise_for_status()
+    s.post(
+        "/v1/roles", json={"principal_id": comp, "role": "compliance_admin", "scope_id": "*"}
+    ).raise_for_status()
 
     div_space = s.post(
         "/v1/spaces",
-        json={"kind": "division", "name": f"Credit Desk {t}", "created_by": alice, "admission": [[gid]], "members": [alice]},
+        json={
+            "kind": "division",
+            "name": f"Credit Desk {t}",
+            "created_by": alice,
+            "admission": [[gid]],
+            "members": [alice],
+        },
     ).json()["space_id"]
 
     div_phrase = f"DIVISION_PUBLIC_CLAIM_{t}"
@@ -283,11 +307,14 @@ def test_audit_events_keeps_division_rooms_fully_inspectable_for_compliance(apps
             (chk_id, f"DIV_CLAIM_TEXT_{t}"),
         )
 
-    # Division messages and division content_claims stay fully visible and searchable by ?q=
-    msg_hits = s.get("/v1/audit/events", params={"actor": comp, "stream": "message", "q": div_phrase}).json()["events"]
+    msg_hits = s.get("/v1/audit/events", params={"actor": comp, "stream": "message", "q": div_phrase}).json()[
+        "events"
+    ]
     assert any(e["record_id"] == msg_id and div_phrase in json.dumps(e["record"]) for e in msg_hits)
 
     claim_hits = s.get(
         "/v1/audit/events", params={"actor": comp, "stream": "content_claim", "q": f"DIV_CLAIM_TEXT_{t}"}
     ).json()["events"]
-    assert any(e["record_id"] == chk_id and f"DIV_CLAIM_TEXT_{t}" in json.dumps(e["record"]) for e in claim_hits)
+    assert any(
+        e["record_id"] == chk_id and f"DIV_CLAIM_TEXT_{t}" in json.dumps(e["record"]) for e in claim_hits
+    )

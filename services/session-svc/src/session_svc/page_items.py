@@ -31,10 +31,8 @@ from .pages_api import (
 )
 
 MAX_VALUE_BYTES = 50_000
-# What everybody shares, and as much again for what each person keeps to themselves.
 MAX_PAGE_BYTES = 5_000_000
 MAX_ITEMS = 2_000
-# Its session is on legal hold. That is for Compliance to know, so it isn't said. One that is only closed changes nothing here.
 FROZEN = "this page is kept as it is, so nothing can be saved on it"
 
 
@@ -42,7 +40,6 @@ class SaveIn(BaseModel):
     actor: str = Field(min_length=1, max_length=120)
     key: str = Field(min_length=1, max_length=200)
     mine: bool = False
-    # Left out or null removes the item.
     value: Any = None
 
     @field_validator("key")
@@ -61,7 +58,8 @@ def _require_store(conn, page: dict[str, Any], principal_id: str) -> None:
 def _list(conn, page_id: str, viewer: str, since: int | None) -> dict[str, Any]:
     args = (page_id, viewer)
     rev = conn.execute(
-        "select coalesce(max(rev), 0)::bigint as rev from shared_page_item where page_id = %s and private_to in ('', %s)", args
+        "select coalesce(max(rev), 0)::bigint as rev from shared_page_item where page_id = %s and private_to in ('', %s)",
+        args,
     ).fetchone()["rev"]
     if since == rev:
         return {"rev": rev, "items": None}
@@ -85,14 +83,17 @@ def build_page_items_router(db: Database) -> APIRouter:
         with db.tx() as conn:
             _require_enabled(conn, viewer)
             page = _page(conn, page_id)
-            if share_id:  # what somebody checks before the page is shared goes out with it
+            if share_id:
                 share = _lock_share(conn, share_id)
                 if share["page_id"] != page_id or not can_decide_page_share(conn, share, viewer)[0]:
                     raise HTTPException(404, NOT_FOUND)
             else:
                 resolve_access(conn, page, viewer)
             _require_store(conn, page, viewer)
-            return {**_list(conn, page_id, viewer, since), "me": {"id": viewer, "name": principal_name(conn, viewer)}}
+            return {
+                **_list(conn, page_id, viewer, since),
+                "me": {"id": viewer, "name": principal_name(conn, viewer)},
+            }
 
     @router.post("/v1/pages/{page_id}/items")
     def save(page_id: str, body: SaveIn, _=EdgeOrCoreCaller) -> dict[str, Any]:
@@ -100,10 +101,13 @@ def build_page_items_router(db: Database) -> APIRouter:
         with db.tx() as conn:
             require_active_human(conn, body.actor)
             _require_enabled(conn, body.actor)
-            # The room, then the page: neither can be put on hold, taken down or shared while this is being saved.
-            space = dict(conn.execute(
-                "select s.* from space s join shared_page p using (space_id) where p.page_id = %s for share of s", (page_id,)
-            ).fetchone() or {})  # fmt: skip
+            space = dict(
+                conn.execute(
+                    "select s.* from space s join shared_page p using (space_id) where p.page_id = %s for share of s",
+                    (page_id,),
+                ).fetchone()
+                or {}
+            )
             conn.execute("select 1 from shared_page where page_id = %s for share", (page_id,))
             page = _page(conn, page_id)
             resolve_access(conn, page, body.actor)
@@ -119,17 +123,16 @@ def build_page_items_router(db: Database) -> APIRouter:
                 texts = [body.key, text]
                 if hit := _scan_inline_dlp(conn, *texts):
                     raise HTTPException(400, f"not saved: blocked by data loss prevention policy ({hit})")
-                # In its own session a page may say what the session may. Once shared, only what may be said anywhere.
                 out = conn.execute(
-                    "select 1 from shared_page_share where page_id = %s and status in ('pending', 'approved') limit 1", (page_id,)
+                    "select 1 from shared_page_share where page_id = %s and status in ('pending', 'approved') limit 1",
+                    (page_id,),
                 ).fetchone()
-                check_text_dlp_global(conn, texts=texts, actor=body.actor, allowed_space=None if out else space)
-            # One after the other for each page, so that `rev` never goes back and the limits hold.
+                check_text_dlp_global(
+                    conn, texts=texts, actor=body.actor, allowed_space=None if out else space
+                )
             conn.execute("select pg_advisory_xact_lock(hashtextextended('page_items:' || %s, 0))", (page_id,))
             owner = body.actor if body.mine else ""
             if text is not None:
-                # What was removed long ago. Only next to what is saved now, as that is what tells open pages of a change. It
-                # isn't this person who removed it, so it comes before `act_as`.
                 conn.execute(
                     """delete from shared_page_item where page_id = %s and private_to = %s and value is null
                          and updated_at < now() - interval '1 day'""",

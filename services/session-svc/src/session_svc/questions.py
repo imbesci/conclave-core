@@ -25,7 +25,17 @@ import re
 from decimal import Decimal, InvalidOperation
 from typing import Any
 
-KINDS = ("yes_no", "pick_one", "pick_several", "rank", "compare", "text", "number", "assumptions", "questionnaire")
+KINDS = (
+    "yes_no",
+    "pick_one",
+    "pick_several",
+    "rank",
+    "compare",
+    "text",
+    "number",
+    "assumptions",
+    "questionnaire",
+)
 OPTION_LIMITS = {"pick_one": (2, 8), "pick_several": (2, 12), "rank": (2, 8), "compare": (2, 4)}
 MAX_POINTS = 8
 MAX_ASSUMPTIONS = 10
@@ -36,8 +46,6 @@ MAX_DECIMALS = 6
 MAX_NUMBER = Decimal(10) ** 15
 MAX_PROBLEMS = 8
 
-# Control, direction-changing, zero-width and tag characters: they can make a card say something other than it seems to.
-# Joiners stay, since some scripts and emoji need them.
 _UNSEEN = re.compile(
     r"[\x00-\x08\x0b-\x1f\x7f-\x9f\u061c\u115f\u1160\u200b\u200e\u200f\u2028-\u202e\u2060-\u2069\u2800\u3164\ufeff\uffa0"
     r"\ud800-\udfff\U000e0000-\U000e007f]"
@@ -215,13 +223,17 @@ def _read_number(r: _Reader, spec: dict[str, Any]) -> None:
 def _read_assumptions(r: _Reader, spec: dict[str, Any]) -> None:
     items = []
     for n, entry in enumerate(r.items("assumptions", 1, MAX_ASSUMPTIONS), 1):
-        a = _Reader(entry if isinstance(entry, dict) else {"text": entry}, f"{r.where}assumption {n}: ", r.problems)
-        items.append({
-            "id": f"a{n}",
-            "text": a.text("text", 300, needed=True),
-            "value": a.text("value", 300, needed=True),
-            "source": a.text("source", 300, needed=True),
-        })
+        a = _Reader(
+            entry if isinstance(entry, dict) else {"text": entry}, f"{r.where}assumption {n}: ", r.problems
+        )
+        items.append(
+            {
+                "id": f"a{n}",
+                "text": a.text("text", 300, needed=True),
+                "value": a.text("value", 300, needed=True),
+                "source": a.text("source", 300, needed=True),
+            }
+        )
     spec["assumptions"] = items
 
 
@@ -255,7 +267,9 @@ def _read_recommendation(r: _Reader, spec: dict[str, Any]) -> None:
     else:
         ids = [_option_id(spec, label) for label in given]
         if None in ids:
-            r.wrong(f"recommended names “{given[ids.index(None)][:80]}”, which is not one of the options; use their labels")
+            r.wrong(
+                f"recommended names “{given[ids.index(None)][:80]}”, which is not one of the options; use their labels"
+            )
             return
         if kind == "rank":
             answer = {"order": ids}
@@ -266,7 +280,7 @@ def _read_recommendation(r: _Reader, spec: dict[str, Any]) -> None:
                 r.wrong("recommended can name only one option")
                 return
             answer = {"option": ids[0]}
-    if r.problems:  # judging it against a question that isn't right yet would only add noise
+    if r.problems:
         return
     try:
         spec["recommended"] = read_answer(spec, answer)
@@ -371,7 +385,14 @@ def _read_corrections(spec: dict[str, Any], given: Any) -> dict[str, Any]:
         if item.get("keep") is True:
             items.append({"id": a["id"], "keep": True})
         elif "correction" in item:
-            items.append({"id": a["id"], "correction": _their_text(item["correction"], MAX_OTHER, f"The correction of “{a['text']}”")})
+            items.append(
+                {
+                    "id": a["id"],
+                    "correction": _their_text(
+                        item["correction"], MAX_OTHER, f"The correction of “{a['text']}”"
+                    ),
+                }
+            )
         else:
             raise BadAnswer(f"Keep or correct “{a['text']}”.")
     return {"items": items}
@@ -470,14 +491,20 @@ def answer_words(spec: dict[str, Any], answer: dict[str, Any]) -> str:
         if all(i.get("keep") for i in answer["items"]):
             return "All correct"
         return "; ".join(
-            f"{a['text']}: {a['value']} is correct" if given[a["id"]].get("keep")
+            f"{a['text']}: {a['value']} is correct"
+            if given[a["id"]].get("keep")
             else f"{a['text']}: not {a['value']}, but {given[a['id']]['correction']}"
             for a in spec["assumptions"]
         )
     labels = {o["id"]: o["label"] for o in spec["options"]}
     if kind == "rank":
         return ", ".join(f"{n}. {labels[i]}" for n, i in enumerate(answer["order"], 1))
-    chosen = [labels[i] for i in (answer["options"] if kind == "pick_several" else [answer["option"]] if "option" in answer else [])]
+    chosen = [
+        labels[i]
+        for i in (
+            answer["options"] if kind == "pick_several" else [answer["option"]] if "option" in answer else []
+        )
+    ]
     if "other" in answer:
         chosen.append(f"Other: {answer['other']}")
     return ", ".join(chosen) or "None of them"
@@ -487,5 +514,9 @@ def question_turn(body: dict[str, Any]) -> str:
     """A settled card as one turn of the conversation, so that a later run doesn't ask again. '' while it is open."""
     if body.get("status") not in ("answered", "expired") or not body.get("answer_text"):
         return ""
-    who = f"{body.get('answered_by_name') or 'Someone'} answered" if body["status"] == "answered" else "Nobody answered, so I assumed"
+    who = (
+        f"{body.get('answered_by_name') or 'Someone'} answered"
+        if body["status"] == "answered"
+        else "Nobody answered, so I assumed"
+    )
     return f"I asked: {(body.get('spec') or {}).get('question') or ''}\n{who}: {body['answer_text']}"

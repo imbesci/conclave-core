@@ -218,7 +218,9 @@ def _true_latest_meta(conn, space_id: str, series_id: str) -> dict[str, Any] | N
 
 
 def _load_inline_elements(conn, artifact_id: str) -> list[dict[str, Any]]:
-    row = conn.execute("select inline_content from artifact where artifact_id = %s", (artifact_id,)).fetchone()
+    row = conn.execute(
+        "select inline_content from artifact where artifact_id = %s", (artifact_id,)
+    ).fetchone()
     if not row or not row["inline_content"]:
         return []
     doc = json.loads(row["inline_content"])
@@ -277,7 +279,11 @@ def _read_live_state_readonly(conn, true_latest_meta: dict[str, Any]) -> dict[st
         """,
         (series_id,),
     ).fetchone()
-    if row and int(row["base_version"]) == int(true_latest_meta["version"]) and row["base_artifact_id"] == true_latest_meta["artifact_id"]:
+    if (
+        row
+        and int(row["base_version"]) == int(true_latest_meta["version"])
+        and row["base_artifact_id"] == true_latest_meta["artifact_id"]
+    ):
         els = row["elements"] if isinstance(row["elements"], list) else []
         return {
             "series_id": series_id,
@@ -317,7 +323,11 @@ def _lock_or_init_live_state(conn, true_latest_meta: dict[str, Any]) -> dict[str
         """,
         (series_id,),
     ).fetchone()
-    if row and int(row["base_version"]) == int(true_latest_meta["version"]) and row["base_artifact_id"] == true_latest_meta["artifact_id"]:
+    if (
+        row
+        and int(row["base_version"]) == int(true_latest_meta["version"])
+        and row["base_artifact_id"] == true_latest_meta["artifact_id"]
+    ):
         els = row["elements"] if isinstance(row["elements"], list) else []
         return {
             "series_id": series_id,
@@ -447,10 +457,10 @@ def _insert_diagram_version(
         series_id = str(parent["series_id"])
         parent_id = str(parent["artifact_id"])
         if not series_locked:
-            # Share exact row-level lock with artifacts_api & scenarios_api (fixes H6).
             conn.execute("select artifact_id from artifact where series_id = %s for update", (series_id,))
-        # Compute max(version) across ALL kinds in this series so artifact_series_version_uq can never collide (H6).
-        top = conn.execute("select max(version) as mv from artifact where series_id = %s", (series_id,)).fetchone()
+        top = conn.execute(
+            "select max(version) as mv from artifact where series_id = %s", (series_id,)
+        ).fetchone()
         version = int(top["mv"] or int(parent["version"])) + 1
 
     title = doc["title"]
@@ -487,7 +497,6 @@ def _insert_diagram_version(
         chunks_text=dm.describe_plain_text(doc),
     )
 
-    # Atomically advance shared PostgreSQL live state to the newly committed version (H3, C1, C2).
     els_json = json.dumps(doc.get("elements") or [], ensure_ascii=False, separators=(",", ":"))
     live_row = conn.execute(
         """
@@ -688,9 +697,6 @@ def _resolve_agent_series(
     return series_id, true_latest, visible_latest
 
 
-# ------------------------------------------------------------------ Request models
-
-
 class PointerIn(BaseModel):
     x: float
     y: float
@@ -706,7 +712,9 @@ class PointerIn(BaseModel):
         except (TypeError, ValueError, OverflowError) as exc:
             raise ValueError("pointer coordinate must be a finite number") from exc
         if not math.isfinite(f) or abs(f) > MAX_POINTER_COORD:
-            raise ValueError(f"pointer coordinate must be finite within [-{int(MAX_POINTER_COORD)}, {int(MAX_POINTER_COORD)}]")
+            raise ValueError(
+                f"pointer coordinate must be finite within [-{int(MAX_POINTER_COORD)}, {int(MAX_POINTER_COORD)}]"
+            )
         return round(f, 2)
 
 
@@ -769,9 +777,15 @@ class AgentDiagramUpdateIn(BaseModel):
 
 
 def room_for_new_diagram(
-    conn, space_id: str, person: str, doc: dict[str, Any], *, label_ids: Iterable[int] = (), raw_input: Any = None,
+    conn,
+    space_id: str,
+    person: str,
+    doc: dict[str, Any],
+    *,
+    label_ids: Iterable[int] = (),
+    raw_input: Any = None,
     extra: tuple[str, ...] = (),
-) -> tuple[dict, dict, set[int], list[int]]:  # fmt: skip
+) -> tuple[dict, dict, set[int], list[int]]:
     """``(room, membership, labels they may read, the new diagram's labels)`` where ``person`` may make this one, or 4xx."""
     from .features import is_feature_enabled
 
@@ -796,15 +810,23 @@ def room_for_new_diagram(
     return space, mem, mine, lids
 
 
-def room_for_diagram_copy(conn, art: dict, space_id: str, person: str) -> tuple[dict, list[int], dict[str, Any]]:
+def room_for_diagram_copy(
+    conn, art: dict, space_id: str, person: str
+) -> tuple[dict, list[int], dict[str, Any]]:
     """``(room, labels, document)`` of a copy of one saved version, or 4xx when it can't be made there."""
     try:
         doc, _warnings = dm.normalize_document(
-            json.loads(art["inline_content"]), fallback_title=art["title"] or "Untitled diagram", strip_deleted=True
+            json.loads(art["inline_content"]),
+            fallback_title=art["title"] or "Untitled diagram",
+            strip_deleted=True,
         )
-    except dm.DiagramProblems:  # which are, is for those who can open it to see
-        raise HTTPException(422, "this diagram has problems, so it can't be copied until it is opened and corrected") from None
-    space, _mem, _mine, lids = room_for_new_diagram(conn, space_id, person, doc, label_ids=art["label_ids"] or [])
+    except dm.DiagramProblems:
+        raise HTTPException(
+            422, "this diagram has problems, so it can't be copied until it is opened and corrected"
+        ) from None
+    space, _mem, _mine, lids = room_for_new_diagram(
+        conn, space_id, person, doc, label_ids=art["label_ids"] or []
+    )
     return space, lids, doc
 
 
@@ -812,24 +834,28 @@ def copy_diagram(conn, art: dict, space_id: str, person: str, *, saved_by_name: 
     """A copy of one saved version in another room, as the person's own new diagram, without its comments."""
     space, lids, doc = room_for_diagram_copy(conn, art, space_id, person)
     return _insert_diagram_version(
-        conn, space=space, epoch=int(space["current_epoch"]), doc=doc, label_ids=lids, actor_id=person,
-        actor_name=saved_by_name, uploaded_by=person,
-    )  # fmt: skip
+        conn,
+        space=space,
+        epoch=int(space["current_epoch"]),
+        doc=doc,
+        label_ids=lids,
+        actor_id=person,
+        actor_name=saved_by_name,
+        uploaded_by=person,
+    )
 
 
 def build_diagrams_router(db: Database) -> APIRouter:
     router = APIRouter()
 
-    # ------------------------------------------------------------------ Templates
-
     @router.get("/v1/diagrams/templates")
     def get_templates(_=EdgeOrCoreCaller) -> list[dict[str, Any]]:
         return dm.list_templates()
 
-    # ------------------------------------------------------------------ Human REST routes
-
     @router.get("/v1/diagrams")
-    def list_my_diagrams(viewer: str, q: str | None = None, limit: int = 100, _=EdgeOrCoreCaller) -> list[dict[str, Any]]:
+    def list_my_diagrams(
+        viewer: str, q: str | None = None, limit: int = 100, _=EdgeOrCoreCaller
+    ) -> list[dict[str, Any]]:
         """List the latest visible version of every diagram in all open rooms ``viewer`` is in."""
         dm.validate_diagram_payload(viewer, q)
         with db.tx() as conn:
@@ -882,10 +908,10 @@ def build_diagrams_router(db: Database) -> APIRouter:
             return items[:bounded_limit]
 
     @router.post("/v1/spaces/{space_id}/diagrams", status_code=201)
-    def create_human_diagram(
-        space_id: str, body: HumanDiagramCreateIn, _=EdgeOrCoreCaller
-    ) -> dict[str, Any]:
-        dm.validate_diagram_payload(body.created_by, body.template_id, body.title, body.description, body.document)
+    def create_human_diagram(space_id: str, body: HumanDiagramCreateIn, _=EdgeOrCoreCaller) -> dict[str, Any]:
+        dm.validate_diagram_payload(
+            body.created_by, body.template_id, body.title, body.description, body.document
+        )
         if body.template_id and body.document is not None:
             raise HTTPException(400, "provide either template_id or document, not both")
 
@@ -914,9 +940,13 @@ def build_diagrams_router(db: Database) -> APIRouter:
 
         with db.tx() as conn:
             space, mem, mine, lids = room_for_new_diagram(
-                conn, space_id, body.created_by, doc, raw_input=body.document,
+                conn,
+                space_id,
+                body.created_by,
+                doc,
+                raw_input=body.document,
                 extra=(body.title or "", body.description or ""),
-            )  # fmt: skip
+            )
             actor = _principal(conn, body.created_by)
             art = _insert_diagram_version(
                 conn,
@@ -963,12 +993,10 @@ def build_diagrams_router(db: Database) -> APIRouter:
             min_ep = int(mem["joined_epoch"])
             series_id = str(parent["series_id"])
 
-            # Lock the series row set first (consistent lock ordering with live-op & artifacts_api — H6, C2).
             conn.execute("select artifact_id from artifact where series_id = %s for update", (series_id,))
             true_latest = _true_latest_meta(conn, space["space_id"], series_id) or parent
             can_see_true_latest = _can_viewer_read_row(space, min_ep, mine, true_latest)
             if not can_see_true_latest:
-                # Never allow overwriting or laundering a restricted newer version, and never leak its details (C2, M3).
                 raise _conflict_409_opaque()
 
             live_row = conn.execute(
@@ -994,8 +1022,6 @@ def build_diagrams_router(db: Database) -> APIRouter:
             div_lids = _division_upload_labels(conn, space)
 
             if body.restore_version:
-                # Explicit restore copies ONLY persisted parent content — ignores client elements/document (C2),
-                # AND preserves series labels/epoch monotonically so live peers cannot launder higher-labelled content (N1).
                 candidate = deepcopy(parent_doc)
                 doc, warnings = dm.normalize_document(
                     candidate, fallback_title=parent["title"] or "Untitled diagram", strip_deleted=True
@@ -1003,9 +1029,7 @@ def build_diagrams_router(db: Database) -> APIRouter:
                 save_note = body.note.strip() or f"Restored from v{parent['version']}"
                 _scan_diagram_dlp(conn, doc=doc, extra=(save_note,))
                 lid_set: set[int] = (
-                    set(parent["label_ids"] or [])
-                    | set(true_latest["label_ids"] or [])
-                    | set(div_lids)
+                    set(parent["label_ids"] or []) | set(true_latest["label_ids"] or []) | set(div_lids)
                 )
                 target_epoch = version_epoch(space, int(parent["epoch"]))
                 if space["kind"] == "private":
@@ -1025,8 +1049,6 @@ def build_diagrams_router(db: Database) -> APIRouter:
                     candidate["title"] = body.title.strip()
                 if body.description is not None:
                     candidate["description"] = body.description.strip()
-                # Merge with locked dirty live state when saving on top of current head so peers' edits committed
-                # during the save HTTP round-trip are preserved via LWW (including deletions via tombstones).
                 if (
                     parent["artifact_id"] == true_latest["artifact_id"]
                     and live_row is not None
@@ -1060,14 +1082,15 @@ def build_diagrams_router(db: Database) -> APIRouter:
                 }
                 _scan_diagram_dlp(conn, raw_input=raw_client, doc=doc, extra=(save_note,))
 
-                # Monotonic label & epoch derivation: union parent, true_latest (if overwriting), and live state (C2).
                 lid_set: set[int] = set(parent["label_ids"] or []) | set(div_lids)
                 target_epoch = version_epoch(space, int(parent["epoch"]))
                 if parent["artifact_id"] != true_latest["artifact_id"]:
                     lid_set.update(true_latest["label_ids"] or [])
                     if space["kind"] == "private":
                         target_epoch = min(target_epoch, int(true_latest["epoch"]))
-                if live_row is not None and (bool(live_row["dirty"]) or parent["artifact_id"] != true_latest["artifact_id"]):
+                if live_row is not None and (
+                    bool(live_row["dirty"]) or parent["artifact_id"] != true_latest["artifact_id"]
+                ):
                     lid_set.update(live_row["vis_labels"] or [])
                     if space["kind"] == "private":
                         target_epoch = min(target_epoch, int(live_row["vis_epoch"]))
@@ -1109,8 +1132,6 @@ def build_diagrams_router(db: Database) -> APIRouter:
             versions = _visible_versions(conn, space, mem, art["series_id"], mine)
             return _serialize_diagram(space, art, versions, warnings=warnings)
 
-    # ------------------------------------------------------------------ Live multiplayer collaboration routes
-
     @router.post("/v1/diagrams/{diagram_id}/live-op")
     def diagram_live_op(diagram_id: str, body: LiveDiagramOpIn, _=EdgeOrCoreCaller) -> dict[str, Any]:
         """Apply a live multiplayer cursor/presence/element delta with full membership, epoch, and DLP checks."""
@@ -1151,7 +1172,6 @@ def build_diagrams_router(db: Database) -> APIRouter:
 
             if body.op in ("join", "cursor"):
                 if not can_access_live:
-                    # Viewing an older or restricted-superseded version: do not join or publish cursors into latest room.
                     return {"ok": True, "series_id": series_id, "live": False}
                 payload: dict[str, Any] = {
                     "client_id": body.client_id,
@@ -1176,7 +1196,6 @@ def build_diagrams_router(db: Database) -> APIRouter:
                 )
                 return {"ok": True, "series_id": series_id}
 
-            # body.op == "elements": serialize against shared Postgres `diagram_live_state` (C2, H1, H2, H3, M8).
             if space.get("archived_at") is not None:
                 raise HTTPException(409, "This session is archived.")
             conn.execute("select artifact_id from artifact where series_id = %s for update", (series_id,))
@@ -1196,9 +1215,10 @@ def build_diagrams_router(db: Database) -> APIRouter:
             if len(raw_els) > dm.MAX_ELEMENTS:
                 raise HTTPException(400, f"too many elements in live update (max {dm.MAX_ELEMENTS})")
 
-            # Scan incoming raw elements BEFORE sanitization too so tombstones & unknown fields can't bypass DLP (H1).
             _scan_diagram_dlp(conn, raw_input=raw_els, context="diagram edit")
-            san = [s for idx, e in enumerate(raw_els) if (s := dm.sanitize_raw_element(e, idx=idx)) is not None]
+            san = [
+                s for idx, e in enumerate(raw_els) if (s := dm.sanitize_raw_element(e, idx=idx)) is not None
+            ]
             merged, changed, sync_back = dm.reconcile_elements_with_sync(
                 live_state["elements"],
                 san,
@@ -1214,7 +1234,6 @@ def build_diagrams_router(db: Database) -> APIRouter:
                     **({"sync_elements": sync_back} if sync_back else {}),
                 }
 
-            # Also scan merged room elements so secrets split across separate live ops are caught (H1).
             _scan_diagram_dlp(conn, elements=merged, context="diagram edit")
 
             live_corpus = dm.dlp_scan_corpus(raw_input=raw_els, elements=merged)
@@ -1291,7 +1310,6 @@ def build_diagrams_router(db: Database) -> APIRouter:
                 space, _mem, art, _mine = _require_viewer_diagram_meta(conn, diagram_id, viewer)
                 return str(art["series_id"]), str(art["artifact_id"]), space["kind"] == "private"
 
-        # Fast pre-flight auth check (uniform 404 — M2, narrow cols — H2) offloaded from the asyncio event loop.
         series_id, req_artifact_id, is_private = await asyncio.to_thread(_preflight)
 
         def _load_initial() -> tuple[bool, dict[str, Any], int, int, set[int], str]:
@@ -1307,7 +1325,6 @@ def build_diagrams_router(db: Database) -> APIRouter:
                     and (sp["kind"] != "private" or int(live_state["vis_epoch"]) >= floor)
                 )
                 if not can_live:
-                    # C1 / M10: serve ONLY persisted elements of the requested artifact with live disabled.
                     persisted_els = _load_inline_elements(conn, a["artifact_id"])
                     paused_reason = (
                         "superseded"
@@ -1376,20 +1393,22 @@ def build_diagrams_router(db: Database) -> APIRouter:
             return not (vis_labels and not label_set_readable(vis_labels, permitted))
 
         async def _gen():
-            # Subscribe INSIDE the generator BEFORE querying the Postgres snapshot (fixes M19 leak & race!).
             q, unsub = diagram_hub.subscribe(series_id)
             unwake = watch.wake(viewer, q)
             try:
                 checked_at = time.monotonic()
-                can_live, initial_snap, snap_seq, cur_min_epoch, cur_mine, _base_art = await asyncio.to_thread(
-                    _load_initial
-                )
+                (
+                    can_live,
+                    initial_snap,
+                    snap_seq,
+                    cur_min_epoch,
+                    cur_mine,
+                    _base_art,
+                ) = await asyncio.to_thread(_load_initial)
                 yield f"data: {json.dumps(initial_snap, separators=(',', ':'))}\n\n"
                 if not can_live:
                     return
 
-                # N4 / H3: Keep `snap_seq` fixed as the snapshot floor; use `seen_seqs` for exact dedup so out-of-order
-                # cross-pod events (`seq+2` arriving before `seq+1`) are NEVER dropped, and heal real gaps via Postgres resync.
                 seen_seqs: set[int] = set()
                 expected_next_seq = snap_seq + 1
                 gap_since: float | None = None
@@ -1400,7 +1419,14 @@ def build_diagrams_router(db: Database) -> APIRouter:
                 keepalive_interval = 10.0
 
                 async def _emit_resync() -> bool:
-                    nonlocal snap_seq, cur_min_epoch, cur_mine, expected_next_seq, gap_since, last_keepalive, last_check
+                    nonlocal \
+                        snap_seq, \
+                        cur_min_epoch, \
+                        cur_mine, \
+                        expected_next_seq, \
+                        gap_since, \
+                        last_keepalive, \
+                        last_check
                     began = time.monotonic()
                     try:
                         live_ok, fresh_snap, fresh_seq, cur_min_epoch, cur_mine, _ = await asyncio.to_thread(
@@ -1423,7 +1449,7 @@ def build_diagrams_router(db: Database) -> APIRouter:
 
                 _pending_terminal: dict[str, Any] | None = None
                 _pending_resync_snap: dict[str, Any] | None = None
-                unsure = False  # an event was held back for a label that may be newer than the last check
+                unsure = False
                 checked_unreadable: set[frozenset[int]] = set()
 
                 while True:
@@ -1514,14 +1540,15 @@ def build_diagrams_router(db: Database) -> APIRouter:
                             gap_since = None
 
                     if not _event_visible(ev, cur_min_epoch, cur_mine):
-                        # Re-check permissions at most once per unseen label set (or after check_interval)
-                        # if a newly interned label may have made this event visible.
                         vis_labels = ev.get("_vis_labels")
                         vis_set = frozenset(int(x) for x in vis_labels) if vis_labels else None
                         if (
                             vis_set
                             and not label_set_readable(vis_set, cur_mine)
-                            and (vis_set not in checked_unreadable or time.monotonic() - last_check >= check_interval)
+                            and (
+                                vis_set not in checked_unreadable
+                                or time.monotonic() - last_check >= check_interval
+                            )
                         ):
                             began = time.monotonic()
                             state, cur_min_epoch, cur_mine = await asyncio.to_thread(_check_access)
@@ -1540,7 +1567,6 @@ def build_diagrams_router(db: Database) -> APIRouter:
                                 checked_unreadable.add(vis_set)
                         if not _event_visible(ev, cur_min_epoch, cur_mine):
                             if ev.get("type") == "diagram_version":
-                                # L11: A newer restricted version superseded this live room — pause live sync cleanly!
                                 yield f"data: {json.dumps({'type': 'live_paused', 'series_id': series_id, 'reason': 'superseded'})}\n\n"
                                 return
                             if vis_set:
@@ -1557,8 +1583,6 @@ def build_diagrams_router(db: Database) -> APIRouter:
             media_type="text/event-stream",
             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
         )
-
-    # ------------------------------------------------------------------ Agent tool routes
 
     @router.get("/v1/tasks/{task_id}/diagrams")
     def agent_list_diagrams(task_id: str, q: str | None = None, _=AgentsOrCoreCaller) -> dict[str, Any]:
@@ -1594,12 +1618,15 @@ def build_diagrams_router(db: Database) -> APIRouter:
                     continue
                 matched_rows.append(r)
             matched_rows.sort(
-                key=lambda x: x["created_at"].isoformat() if hasattr(x["created_at"], "isoformat") else str(x["created_at"]),
+                key=lambda x: (
+                    x["created_at"].isoformat()
+                    if hasattr(x["created_at"], "isoformat")
+                    else str(x["created_at"])
+                ),
                 reverse=True,
             )
             capped = matched_rows[:50]
 
-            # Record IFC read taint for every returned diagram row (fixes M1).
             if capped:
                 log_reads(
                     conn,
@@ -1609,7 +1636,12 @@ def build_diagrams_router(db: Database) -> APIRouter:
                         (
                             r["artifact_id"],
                             list(r["label_ids"] or []),
-                            {"kind": DIAGRAM_KIND, "artifact_id": r["artifact_id"], "title": r["title"], "op": "list"},
+                            {
+                                "kind": DIAGRAM_KIND,
+                                "artifact_id": r["artifact_id"],
+                                "title": r["title"],
+                                "op": "list",
+                            },
                         )
                         for r in capped
                     ],
@@ -1630,7 +1662,9 @@ def build_diagrams_router(db: Database) -> APIRouter:
                         "edge_count": int(meta.get("edge_count") or 0),
                         "url": f"/diagrams/{r['artifact_id']}",
                         "created_at": (
-                            r["created_at"].isoformat() if hasattr(r["created_at"], "isoformat") else str(r["created_at"])
+                            r["created_at"].isoformat()
+                            if hasattr(r["created_at"], "isoformat")
+                            else str(r["created_at"])
                         ),
                     }
                 )
@@ -1670,7 +1704,6 @@ def build_diagrams_router(db: Database) -> APIRouter:
                 enforce_epoch_on_existing=False,
                 include_space_admission=False,
             )
-            # R3-6: Reload epoch permitted labels after classification (which may have newly interned a permitted label).
             ep_after = epoch_info(conn, space["space_id"], int(task["epoch"]))
             permitted_after = set(ep_after["permitted_label_ids"]) if ep_after else set()
             if not label_set_readable(lids, permitted_after):
@@ -1714,7 +1747,9 @@ def build_diagrams_router(db: Database) -> APIRouter:
         dm.validate_diagram_payload(task_id, diagram_id)
         with db.tx() as conn:
             task, space, min_ep, permitted = _require_active_task(conn, task_id, "diagrams.read")
-            series_id, true_latest, art = _resolve_agent_series(conn, diagram_id, space, task, min_ep, permitted)
+            series_id, true_latest, art = _resolve_agent_series(
+                conn, diagram_id, space, task, min_ep, permitted
+            )
             assert art is not None
 
             full_row = conn.execute(
@@ -1832,7 +1867,6 @@ def build_diagrams_router(db: Database) -> APIRouter:
                 },
             )
 
-        # Phase 1: resolve to series latest, verify clearance, and commit parent read_log taint BEFORE validating edits.
         with db.tx() as conn:
             task, space, min_ep, permitted = _require_active_task(conn, task_id, "diagrams.update")
             series_id, true_latest, visible_latest = _resolve_agent_series(
@@ -1840,7 +1874,6 @@ def build_diagrams_router(db: Database) -> APIRouter:
             )
             assert visible_latest is not None
             if true_latest["artifact_id"] != visible_latest["artifact_id"]:
-                # True latest exceeds this task's clearance or epoch: refuse without leaking details (M6, C2).
                 raise _conflict_409_opaque()
             if body.expected_version is not None and int(true_latest["version"]) != body.expected_version:
                 raise HTTPException(
@@ -1863,12 +1896,15 @@ def build_diagrams_router(db: Database) -> APIRouter:
                     (
                         true_latest["artifact_id"],
                         list(true_latest["label_ids"] or []),
-                        {"kind": DIAGRAM_KIND, "artifact_id": true_latest["artifact_id"], "title": true_latest["title"]},
+                        {
+                            "kind": DIAGRAM_KIND,
+                            "artifact_id": true_latest["artifact_id"],
+                            "title": true_latest["title"],
+                        },
                     )
                 ],
             )
 
-        # Phase 2: lock series + shared live_state atomically, apply patch, DLP scan, commit v(N+1).
         with db.tx() as conn:
             task, space, min_ep, permitted = _require_active_task(conn, task_id, "diagrams.update")
             conn.execute("select artifact_id from artifact where series_id = %s for update", (series_id,))
@@ -1909,7 +1945,12 @@ def build_diagrams_router(db: Database) -> APIRouter:
                     """,
                     (series_id,),
                 ).fetchone()
-                if lr and bool(lr["dirty"]) and lr["base_artifact_id"] == true_latest["artifact_id"] and int(lr["base_version"]) == int(true_latest["version"]):
+                if (
+                    lr
+                    and bool(lr["dirty"])
+                    and lr["base_artifact_id"] == true_latest["artifact_id"]
+                    and int(lr["base_version"]) == int(true_latest["version"])
+                ):
                     live_readable = label_set_readable(lr["vis_labels"], permitted) and (
                         space["kind"] != "private" or (min_ep <= int(lr["vis_epoch"]) <= int(task["epoch"]))
                     )
@@ -1928,7 +1969,11 @@ def build_diagrams_router(db: Database) -> APIRouter:
                                 (
                                     f"{true_latest['artifact_id']}:live",
                                     extra_live_labels,
-                                    {"kind": DIAGRAM_KIND, "artifact_id": true_latest["artifact_id"], "op": "merge_live"},
+                                    {
+                                        "kind": DIAGRAM_KIND,
+                                        "artifact_id": true_latest["artifact_id"],
+                                        "op": "merge_live",
+                                    },
                                 )
                             ],
                         )
@@ -1966,7 +2011,6 @@ def build_diagrams_router(db: Database) -> APIRouter:
                 enforce_epoch_on_existing=False,
                 include_space_admission=False,
             )
-            # R3-6: Reload epoch permitted labels after classification (which may have newly interned a permitted label).
             ep_after = epoch_info(conn, space["space_id"], int(task["epoch"]))
             permitted_after = set(ep_after["permitted_label_ids"]) if ep_after else set()
             if not label_set_readable(lids, permitted_after):

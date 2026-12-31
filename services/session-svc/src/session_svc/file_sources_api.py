@@ -39,7 +39,7 @@ class SourceIn(BaseModel):
     name: str = Field(min_length=2, max_length=60)
     tenant_id: str = Field(default="", max_length=80)
     client_id: str = Field(default="", max_length=80)
-    client_secret: str | None = Field(default=None, max_length=400)  # none keeps the one there is
+    client_secret: str | None = Field(default=None, max_length=400)
     path: str = Field(default="", max_length=400)
     allowed_groups: list[str] = Field(default_factory=list, max_length=100)
     enabled: bool = True
@@ -88,7 +88,6 @@ def _log(conn, source_id: str, op: str, **what) -> None:
 def build_file_sources_router(db: Database) -> APIRouter:
     router = APIRouter()
 
-    # ------------------------------------------------------------------ for admins
     @router.get("/v1/admin/file-sources")
     def list_all(viewer: str, _=EdgeOrCoreCaller) -> list[dict]:
         with db.tx() as conn:
@@ -108,11 +107,18 @@ def build_file_sources_router(db: Database) -> APIRouter:
         """The groups a source can be offered to."""
         with db.tx() as conn:
             require_permission(conn, viewer, "connectors.manage")
-            return conn.execute("select group_id, display_name from acg_group order by display_name, group_id").fetchall()
+            return conn.execute(
+                "select group_id, display_name from acg_group order by display_name, group_id"
+            ).fetchall()
 
     def _checked(conn, body: SourceIn) -> tuple[dict, list[str]]:
         groups = sorted({g.strip() for g in body.allowed_groups if g.strip()})
-        known = {r["group_id"] for r in conn.execute("select group_id from acg_group where group_id = any(%s)", (groups,)).fetchall()}
+        known = {
+            r["group_id"]
+            for r in conn.execute(
+                "select group_id from acg_group where group_id = any(%s)", (groups,)
+            ).fetchall()
+        }
         if set(groups) - known:
             raise HTTPException(400, f"unknown group: {', '.join(sorted(set(groups) - known))}")
         if body.kind == "folder":
@@ -120,10 +126,14 @@ def build_file_sources_router(db: Database) -> APIRouter:
             if not path.startswith("/") or "\0" in path or ".." in path.split("/"):
                 raise HTTPException(400, "give the folder's full path on the server, such as /mnt/deals")
             if not groups:
-                raise HTTPException(400, "choose which groups may browse this folder. It can't tell people apart by itself")
+                raise HTTPException(
+                    400, "choose which groups may browse this folder. It can't tell people apart by itself"
+                )
             return {"path": path.rstrip("/") or "/"}, groups
         if not _TENANT.fullmatch(body.tenant_id.strip()) or not _GUID.fullmatch(body.client_id.strip()):
-            raise HTTPException(400, "copy the directory (tenant) ID and application (client) ID from the app in Entra ID")
+            raise HTTPException(
+                400, "copy the directory (tenant) ID and application (client) ID from the app in Entra ID"
+            )
         return {"tenant_id": body.tenant_id.strip(), "client_id": body.client_id.strip()}, groups
 
     @router.post("/v1/admin/file-sources")
@@ -140,7 +150,9 @@ def build_file_sources_router(db: Database) -> APIRouter:
             settings, groups = _checked(conn, body)
             prior = None
             if source_id:
-                prior = conn.execute("select * from file_source where source_id = %s for update", (source_id,)).fetchone()
+                prior = conn.execute(
+                    "select * from file_source where source_id = %s for update", (source_id,)
+                ).fetchone()
                 if not prior:
                     raise HTTPException(404, "this file source no longer exists")
                 if prior["kind"] != body.kind:
@@ -153,7 +165,7 @@ def build_file_sources_router(db: Database) -> APIRouter:
                     sealed = _encrypt_provider_secret(f"file_source:{sid}", body.client_secret.strip())
                 elif moved or not (prior and load_secret(conn, "file_source", file_source_id=sid)):
                     raise HTTPException(400, "paste the app's client secret")
-                if moved:  # sign-ins belong to the old app
+                if moved:
                     drop_secret(conn, "file_source_user", file_source_id=sid)
             conn.execute(
                 """insert into file_source (source_id, kind, name, settings, allowed_groups, enabled, updated_by)
@@ -163,12 +175,27 @@ def build_file_sources_router(db: Database) -> APIRouter:
                      updated_by = excluded.updated_by, updated_at = now()""",
                 (sid, body.kind, body.name.strip(), json.dumps(settings), groups, body.enabled, body.actor),
             )
-            if sealed:  # after the source: the secret's row points at it
+            if sealed:
                 store_secret(
-                    conn, "file_source", file_source_id=sid, ciphertext=sealed[0], nonce=sealed[1], updated_by=body.actor
+                    conn,
+                    "file_source",
+                    file_source_id=sid,
+                    ciphertext=sealed[0],
+                    nonce=sealed[1],
+                    updated_by=body.actor,
                 )
-            _log(conn, sid, "update" if prior else "insert", actor=body.actor, name=body.name, kind=body.kind,
-                 settings=settings, allowed_groups=groups, enabled=body.enabled, new_secret=bool(body.client_secret))
+            _log(
+                conn,
+                sid,
+                "update" if prior else "insert",
+                actor=body.actor,
+                name=body.name,
+                kind=body.kind,
+                settings=settings,
+                allowed_groups=groups,
+                enabled=body.enabled,
+                new_secret=bool(body.client_secret),
+            )
         return {"source_id": sid}
 
     @router.delete("/v1/admin/file-sources/{source_id}")
@@ -179,7 +206,6 @@ def build_file_sources_router(db: Database) -> APIRouter:
             _log(conn, source_id, "delete", actor=actor)
         return {"deleted": True}
 
-    # ------------------------------------------------------------------ for the person bringing a file in
     @router.get("/v1/file-sources")
     def mine(viewer: str, _=EdgeOrCoreCaller) -> list[dict]:
         with db.tx() as conn:
@@ -207,7 +233,9 @@ def build_file_sources_router(db: Database) -> APIRouter:
                 "name": row["name"],
                 "settings": row["settings"],
                 "allowed_groups": list(row["allowed_groups"] or []),
-                "client_secret": _open(f"file_source:{source_id}", load_secret(conn, "file_source", file_source_id=source_id)),
+                "client_secret": _open(
+                    f"file_source:{source_id}", load_secret(conn, "file_source", file_source_id=source_id)
+                ),
                 "token": _open(f"file_source:{source_id}:{viewer}", signed),
             }
 
@@ -242,12 +270,16 @@ def build_file_sources_router(db: Database) -> APIRouter:
     def start_sign_in(source_id: str, body: PendingIn, _=EdgeOrCoreCaller) -> dict:
         with db.tx() as conn:
             _usable(conn, source_id, body.viewer)
-            # A sign-in on its way back from Microsoft is a short-lived token: its `state` is the key.
             conn.execute("delete from ephemeral_token where kind = 'file_source_pkce' and expires_at < now()")
             conn.execute(
                 """insert into ephemeral_token (kind, token_key, principal_id, payload, expires_at)
                    values ('file_source_pkce', %s, %s, %s, now() + make_interval(mins => %s))""",
-                (body.state, body.viewer, json.dumps({"source_id": source_id, "verifier": body.verifier}), _PENDING_MINUTES),
+                (
+                    body.state,
+                    body.viewer,
+                    json.dumps({"source_id": source_id, "verifier": body.verifier}),
+                    _PENDING_MINUTES,
+                ),
             )
         return {"ok": True}
 
@@ -262,8 +294,6 @@ def build_file_sources_router(db: Database) -> APIRouter:
                 (body.state, body.viewer),
             ).fetchone()
             if row:
-                # The token names its source without holding on to it: the source may have been deleted, switched off or
-                # taken from this person since the sign-in started. Then this is a 404, as for any use of it.
                 _usable(conn, row["source_id"], body.viewer)
         if not row:
             raise HTTPException(400, "this sign-in has run out. Start again")

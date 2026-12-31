@@ -38,11 +38,10 @@ AgentsCaller = require_caller_roles(
     "agents:conclave-agents-worker", "agents:conclave-agents-api", "core:conclave-core"
 )
 RECLAIM_SECONDS = 120
-MAX_ATTEMPTS = 3  # to start a run that Temporal refuses
-# A start that failed because something was away is tried for a day, so an outage delays runs and doesn't lose them.
+MAX_ATTEMPTS = 3
 START_WINDOW_SECONDS = 24 * 3600
 MAX_START_DELAY_SECONDS = 300
-MAX_HANDLE_ATTEMPTS = events.MAX_EVENT_ATTEMPTS  # to hand its result to the feature that asked
+MAX_HANDLE_ATTEMPTS = events.MAX_EVENT_ATTEMPTS
 MAX_SCHEMA_BYTES = 40_000
 MAX_RESULT_BYTES = 400_000
 _CLAIM_LOCK_KEY = zlib.crc32(b"conclave.launches.claim")
@@ -132,8 +131,18 @@ def enqueue_run(
               group_limit, not_before)
            values (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, now() + make_interval(secs => %s))""",
         (
-            launch_id, space_id, requested_by, role, prompt, purpose, purpose_ref, json.dumps(result_schema),
-            json.dumps(spec), group_key, group_limit, delay_seconds,
+            launch_id,
+            space_id,
+            requested_by,
+            role,
+            prompt,
+            purpose,
+            purpose_ref,
+            json.dumps(result_schema),
+            json.dumps(spec),
+            group_key,
+            group_limit,
+            delay_seconds,
         ),
     )
     return launch_id
@@ -215,8 +224,9 @@ def cancel_runs(conn, *, group_key: str | None = None, purpose_ref: str | None =
         f"update agent_launch set status = 'cancelled' where {column} = %s and status in ('queued', 'claimed', 'started') returning launch_id, purpose, purpose_ref",
         (value,),
     ).fetchall()
-    # Finalize any queued/running workflow_run rows whose launches were cancelled so workflows never wedge (M5).
-    wf_run_ids = [r["purpose_ref"] for r in cancelled_launches if r["purpose"] == "workflow" and r.get("purpose_ref")]
+    wf_run_ids = [
+        r["purpose_ref"] for r in cancelled_launches if r["purpose"] == "workflow" and r.get("purpose_ref")
+    ]
     if wf_run_ids:
         conn.execute(
             "update workflow_run set status = 'cancelled', completed_at = now() where run_id = any(%s) and status in ('queued', 'running')",
@@ -233,11 +243,18 @@ def cancel_runs(conn, *, group_key: str | None = None, purpose_ref: str | None =
 
 def _fail_launch(conn, row: dict, error: str) -> None:
     conn.execute(
-        "update agent_launch set status = 'failed', error = %s where launch_id = %s", (error[:500], row["launch_id"])
+        "update agent_launch set status = 'failed', error = %s where launch_id = %s",
+        (error[:500], row["launch_id"]),
     )
     outcome = Outcome(
-        purpose=row["purpose"], purpose_ref=row["purpose_ref"], status="failed", space_id=row["space_id"],
-        requested_by=row["requested_by"], task_id=row.get("task_id"), launch_id=row["launch_id"], error=error,
+        purpose=row["purpose"],
+        purpose_ref=row["purpose_ref"],
+        status="failed",
+        space_id=row["space_id"],
+        requested_by=row["requested_by"],
+        task_id=row.get("task_id"),
+        launch_id=row["launch_id"],
+        error=error,
     )
     try:
         with conn.transaction():
@@ -256,11 +273,19 @@ def _fail_launch(conn, row: dict, error: str) -> None:
                 "error": error[:500],
             },
         )
-        attempts, status = events.record_failure(conn, "launch-outcomes", event_id, exc, max_attempts=MAX_HANDLE_ATTEMPTS)
+        attempts, status = events.record_failure(
+            conn, "launch-outcomes", event_id, exc, max_attempts=MAX_HANDLE_ATTEMPTS
+        )
         log.exception(
             "result handler failed for launch %s (purpose=%s ref=%s task=%s space=%s, attempt %d/%d -> %s)",
-            row["launch_id"], row["purpose"], row["purpose_ref"], row.get("task_id"), row["space_id"],
-            attempts, MAX_HANDLE_ATTEMPTS, status,
+            row["launch_id"],
+            row["purpose"],
+            row["purpose_ref"],
+            row.get("task_id"),
+            row["space_id"],
+            attempts,
+            MAX_HANDLE_ATTEMPTS,
+            status,
         )
 
 
@@ -322,7 +347,6 @@ def _give_up_outcome(conn, e: dict, exc: BaseException) -> None:
             (err, e["ref_id"]),
         )
         return
-    # The launch before its task, in the same order as everywhere else.
     conn.execute("select 1 from agent_launch where task_id = %s for update", (e["ref_id"],)).fetchall()
     t = conn.execute("select * from task where task_id = %s for update", (e["ref_id"],)).fetchone()
     if not t or t["purpose"] in (None, "chat", "unstarted"):
@@ -353,7 +377,10 @@ def _give_up_outcome(conn, e: dict, exc: BaseException) -> None:
         except Exception:
             log.exception(
                 "fallback failure handler failed for task %s (purpose=%s ref=%s space=%s)",
-                t["task_id"], t["purpose"], t["purpose_ref"], t["space_id"],
+                t["task_id"],
+                t["purpose"],
+                t["purpose_ref"],
+                t["space_id"],
             )
 
 
@@ -392,14 +419,11 @@ class _RoomBusy(Exception):
 
 class ClaimIn(BaseModel):
     limit: int = Field(default=4, ge=1, le=20)
-    # False while Temporal is away: queued runs keep waiting. A question from Teams is handed out all the same,
-    # so the person who asked hears that it couldn't start.
     queued: bool = True
 
 
 class LaunchFailedIn(BaseModel):
     error: str = "could not start"
-    # Starting this very run was refused, so trying for long is of no use.
     refused: bool = False
 
 
@@ -419,8 +443,6 @@ def build_launches_router(db: Database, create_task) -> APIRouter:
         with db.tx() as conn:
             conn.execute("select pg_advisory_xact_lock(%s)", (_CLAIM_LOCK_KEY,))
             ceiling = int(os.environ.get("CONCLAVE_BACKGROUND_MAX_RUNS", "12"))
-            # Exclude tasks currently parked on an open human approval so parked workflow runs cannot
-            # exhaust the firm-wide background execution ceiling (H5).
             running = conn.execute(
                 """select count(*)::int as n from task t
                    where t.purpose <> 'chat' and t.parent_task_id is null and t.status = 'running'
@@ -428,8 +450,6 @@ def build_launches_router(db: Database, create_task) -> APIRouter:
                        select 1 from approval a where a.task_id = t.task_id and a.status = 'pending'
                      )"""
             ).fetchone()["n"]
-            # A worker that died between claiming and starting: hand out the same task again. The workflow id is
-            # derived from the task id, so starting it twice is refused by Temporal.
             stale = conn.execute(
                 """select l.* from agent_launch l join task t using (task_id)
                    where l.status = 'claimed' and t.status = 'running'
@@ -438,10 +458,12 @@ def build_launches_router(db: Database, create_task) -> APIRouter:
                 (RECLAIM_SECONDS, body.limit),
             ).fetchall()
             for row in stale:
-                conn.execute("update agent_launch set claimed_at = now() where launch_id = %s", (row["launch_id"],))
+                conn.execute(
+                    "update agent_launch set claimed_at = now() where launch_id = %s", (row["launch_id"],)
+                )
                 out.append(_run_spec(row, row["task_id"]))
             room = min(body.limit - len(out), ceiling - running) if body.queued else 0
-            busy: set[str] = set()  # rooms with no place for another workflow; theirs stay queued, in order
+            busy: set[str] = set()
             while room > 0:
                 rows = conn.execute(
                     """
@@ -492,8 +514,6 @@ def build_launches_router(db: Database, create_task) -> APIRouter:
                                     traceparent=row.get("traceparent"),
                                 )
                             if row["purpose"] == "workflow":
-                                # Verify workflow_run & enabled workflow_agent still exist so deleted/paused
-                                # workflows can NEVER claim and run as plain lead tasks (M5).
                                 wfr = conn.execute(
                                     """select r.run_id, w.enabled, w.space_id
                                        from workflow_run r join workflow_agent w using (workflow_id)
@@ -530,13 +550,14 @@ def build_launches_router(db: Database, create_task) -> APIRouter:
                                 ev_lids = [int(x) for x in (spec.get("event_label_ids") or [])]
                                 ep_row = epoch_info(conn, task["space_id"], int(task["epoch"]))
                                 if ev_lids and (
-                                    not ep_row or not label_set_readable(ev_lids, set(ep_row["permitted_label_ids"]))
+                                    not ep_row
+                                    or not label_set_readable(ev_lids, set(ep_row["permitted_label_ids"]))
                                 ):
-                                    raise HTTPException(403, "triggering event labels exceed target space epoch")
+                                    raise HTTPException(
+                                        403, "triggering event labels exceed target space epoch"
+                                    )
                                 if spec.get("untrusted") or ev_lids:
                                     taint_lids = ev_lids or [int(intern_label(conn, Label()))]
-                                    # "bus_event" is what this evidence has always been called in the read log;
-                                    # the events themselves are rows of domain_event.
                                     for idx, lid in enumerate(sorted(set(taint_lids))):
                                         conn.execute(
                                             """insert into read_log (task_id, root_task_id, label_id, server, object_ref, evidence)
@@ -546,7 +567,12 @@ def build_launches_router(db: Database, create_task) -> APIRouter:
                                                 task["root_task_id"],
                                                 lid,
                                                 row["purpose_ref"] or row["launch_id"],
-                                                json.dumps({"kind": "bus_event", "untrusted": bool(spec.get("untrusted"))})
+                                                json.dumps(
+                                                    {
+                                                        "kind": "bus_event",
+                                                        "untrusted": bool(spec.get("untrusted")),
+                                                    }
+                                                )
                                                 if idx == 0
                                                 else "{}",
                                             ),
@@ -556,10 +582,13 @@ def build_launches_router(db: Database, create_task) -> APIRouter:
                                     (task["task_id"], int(task["epoch"]), row["purpose_ref"]),
                                 )
                             elif spec.get("source_taint_label_ids"):
-                                src_lids = sorted({int(x) for x in (spec.get("source_taint_label_ids") or [])})
+                                src_lids = sorted(
+                                    {int(x) for x in (spec.get("source_taint_label_ids") or [])}
+                                )
                                 ep_row = epoch_info(conn, task["space_id"], int(task["epoch"]))
                                 if src_lids and (
-                                    not ep_row or not label_set_readable(src_lids, set(ep_row["permitted_label_ids"]))
+                                    not ep_row
+                                    or not label_set_readable(src_lids, set(ep_row["permitted_label_ids"]))
                                 ):
                                     raise HTTPException(403, "source labels exceed target space epoch")
                                 for lid in src_lids:
@@ -593,8 +622,6 @@ def build_launches_router(db: Database, create_task) -> APIRouter:
                         again = True
                         continue
                     except HTTPException as exc:
-                        # Savepoint rollback cleared transaction-local GUCs; re-bind the launch's
-                        # originating trace so failure state & audit events keep their true trace_id.
                         with with_extracted_context(parent_carrier) if parent_carrier else nullcontext():
                             if parent_carrier:
                                 set_tx_trace_context(
@@ -644,7 +671,9 @@ def build_launches_router(db: Database, create_task) -> APIRouter:
             if not row:
                 return {"ok": False}
             task = (
-                conn.execute("select status from task where task_id = %s for share", (row["task_id"],)).fetchone()
+                conn.execute(
+                    "select status from task where task_id = %s for share", (row["task_id"],)
+                ).fetchone()
                 if row["task_id"]
                 else None
             )
@@ -668,7 +697,9 @@ def build_launches_router(db: Database, create_task) -> APIRouter:
             if not row:
                 return {"ok": False, "retry": False}
             task = (
-                conn.execute("select status from task where task_id = %s for update", (row["task_id"],)).fetchone()
+                conn.execute(
+                    "select status from task where task_id = %s for update", (row["task_id"],)
+                ).fetchone()
                 if row["task_id"]
                 else None
             )
@@ -676,13 +707,12 @@ def build_launches_router(db: Database, create_task) -> APIRouter:
                 status = "cancelled" if task and task["status"] == "cancelled" else "failed"
                 conn.execute("update agent_launch set status = %s where launch_id = %s", (status, launch_id))
                 return {"ok": False, "retry": False}
-            # Off the 'chat' path nothing was delivered yet, so close the unused task quietly.
             conn.execute("update agent_launch set task_id = null where launch_id = %s", (launch_id,))
             conn.execute(
                 "update task set purpose = 'unstarted', status = 'failed', ended_at = now() where task_id = %s and status = 'running'",
                 (row["task_id"],),
             )
-            quick = body.refused or row["purpose"] == "chat"  # someone is waiting for the answer to a question
+            quick = body.refused or row["purpose"] == "chat"
             if row["too_old"] or (quick and row["attempts"] >= MAX_ATTEMPTS):
                 _fail_launch(conn, row, body.error)
                 return {"ok": True, "retry": False}
@@ -691,7 +721,7 @@ def build_launches_router(db: Database, create_task) -> APIRouter:
                           not_before = now() + make_interval(secs => %s) where launch_id = %s""",
                 (body.error[:500], min(MAX_START_DELAY_SECONDS, 15 * row["attempts"]), launch_id),
             )
-            if row["purpose"] == "workflow":  # the next claim takes only a run that is still waiting
+            if row["purpose"] == "workflow":
                 conn.execute(
                     "update workflow_run set status = 'queued', task_id = null where run_id = %s and status = 'running'",
                     (row["purpose_ref"],),
@@ -716,7 +746,9 @@ def build_launches_router(db: Database, create_task) -> APIRouter:
             error = body.error
             if error is None:
                 if not label_set_readable(labels, set(info["permitted_label_ids"]) if info else set()):
-                    log.critical("SECURITY: background task %s read labels outside its epoch; result blocked", task_id)
+                    log.critical(
+                        "SECURITY: background task %s read labels outside its epoch; result blocked", task_id
+                    )
                     error = "the result was blocked by the flow check"
                 elif len(json.dumps(body.result)) > MAX_RESULT_BYTES:
                     error = "the result was too large"
@@ -738,11 +770,18 @@ def build_launches_router(db: Database, create_task) -> APIRouter:
             )
             _close_children(conn, task_id)
             hub.clear_task(task["space_id"], task_id, task["epoch"], terminal=True, conn=conn)
-            if not error:  # failures reach the handler through the launch-outcomes job, like every other bad ending
+            if not error:
                 outcome = Outcome(
-                    purpose=task["purpose"], purpose_ref=task["purpose_ref"] or "", status="done",
-                    space_id=task["space_id"], requested_by=task["requested_by"], task_id=task_id,
-                    epoch=task["epoch"], result=body.result, label_ids=labels, usage=body.usage or {},
+                    purpose=task["purpose"],
+                    purpose_ref=task["purpose_ref"] or "",
+                    status="done",
+                    space_id=task["space_id"],
+                    requested_by=task["requested_by"],
+                    task_id=task_id,
+                    epoch=task["epoch"],
+                    result=body.result,
+                    label_ids=labels,
+                    usage=body.usage or {},
                 )
                 try:
                     with conn.transaction():
@@ -764,7 +803,11 @@ def build_launches_router(db: Database, create_task) -> APIRouter:
                             space_id=task["space_id"],
                             epoch=task["epoch"],
                             actor=task["requested_by"],
-                            payload={"status": "done", "purpose": task["purpose"], "purpose_ref": task["purpose_ref"]},
+                            payload={
+                                "status": "done",
+                                "purpose": task["purpose"],
+                                "purpose_ref": task["purpose_ref"],
+                            },
                         )
                     )
                     attempts, fail_status = events.record_failure(
@@ -772,8 +815,13 @@ def build_launches_router(db: Database, create_task) -> APIRouter:
                     )
                     log.exception(
                         "result handler failed for task %s (purpose=%s ref=%s space=%s, attempt %d/%d -> %s)",
-                        task_id, task["purpose"], task["purpose_ref"], task["space_id"],
-                        attempts, MAX_HANDLE_ATTEMPTS, fail_status,
+                        task_id,
+                        task["purpose"],
+                        task["purpose_ref"],
+                        task["space_id"],
+                        attempts,
+                        MAX_HANDLE_ATTEMPTS,
+                        fail_status,
                     )
         return {"ok": not error, "status": status, "error": error}
 

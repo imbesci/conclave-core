@@ -16,23 +16,40 @@ BY_SECTOR = {"kind": "exposure", "measures": [TOTAL], "group_by": ["sector"], "l
 
 
 def draft(rows: int = 3, **query) -> dict:
-    return draft_from({"query": {"kind": "exposure", "measures": [TOTAL], "limit": 50, **query}, "rows": [{}] * rows}, TODAY)
+    return draft_from(
+        {"query": {"kind": "exposure", "measures": [TOTAL], "limit": 50, **query}, "rows": [{}] * rows}, TODAY
+    )
 
 
 def test_the_shape_of_an_answer_picks_the_block():
-    assert (d := draft())["spec"]["block"] == "number" and d["title"] == "Exposure" and d["size"] == "s" and d["notes"] == []
+    assert (
+        (d := draft())["spec"]["block"] == "number"
+        and d["title"] == "Exposure"
+        and d["size"] == "s"
+        and d["notes"] == []
+    )
     assert (d := draft(group_by=["sector"]))["spec"]["block"] == "bar" and d["title"] == "Exposure by sector"
     assert draft(rows=30, group_by=["issuer"])["spec"]["block"] == "table"
     used = draft(measures=[TOTAL, LIMIT], ratios=[USED])
-    assert (used["spec"]["block"], used["spec"]["value"], used["spec"]["percent"]) == ("number", "utilization", ["utilization"])
-    both = draft(measures=[TOTAL, LIMIT], group_by=["sector", "rating"], sort_by=[{"field": "total_lim", "direction": "desc"}])
+    assert (used["spec"]["block"], used["spec"]["value"], used["spec"]["percent"]) == (
+        "number",
+        "utilization",
+        ["utilization"],
+    )
+    both = draft(
+        measures=[TOTAL, LIMIT],
+        group_by=["sector", "rating"],
+        sort_by=[{"field": "total_lim", "direction": "desc"}],
+    )
     assert both["spec"]["block"] == "table" and both["title"] == "Limit by sector and rating"
     assert draft(measures=[{"name": "n", "op": "count"}])["title"] == "Exposures"
 
 
 def test_dates_become_relative_and_it_says_so():
     line = draft(series_by="month", start_date="2026-06-30", end_date="2026-12-30")
-    assert line["spec"]["block"] == "line" and line["spec"]["query"]["last_days"] == 183 and line["notes"] == []
+    assert (
+        line["spec"]["block"] == "line" and line["spec"]["query"]["last_days"] == 183 and line["notes"] == []
+    )
     past = draft(series_by="month", start_date="2025-01-01", end_date="2025-12-31")
     assert past["spec"]["query"]["last_days"] == 364 and "2025-12-31" in past["notes"][0]
     assert draft(as_of="2026-12-30")["notes"] == [] and "2026-09-30" in draft(as_of="2026-09-30")["notes"][0]
@@ -45,12 +62,15 @@ def test_a_ratio_times_100_becomes_a_share():
     assert got["query"]["ratios"] == [{**USED, "name": "pct"}] and got["percent"] == ["pct"]
 
 
-@pytest.mark.parametrize("query", [
-    {"group_by": ["sector", "rating", "issuer"]},
-    {"filters": [{"field": "record_id", "op": "eq", "value": "x"}]},
-    {"measures": [TOTAL, LIMIT], "ratios": [{**USED, "multiply_by": 10_000}]},
-    {"compare_to": "2027-02-01"},
-])  # fmt: skip
+@pytest.mark.parametrize(
+    "query",
+    [
+        {"group_by": ["sector", "rating", "issuer"]},
+        {"filters": [{"field": "record_id", "op": "eq", "value": "x"}]},
+        {"measures": [TOTAL, LIMIT], "ratios": [{**USED, "multiply_by": 10_000}]},
+        {"compare_to": "2027-02-01"},
+    ],
+)
 def test_what_does_not_fit_says_why(query):
     with pytest.raises(CantKeep, match=r"^[A-Z].*\.$"):
         draft(**query)
@@ -65,25 +85,64 @@ class World:
         self.ana, self.ben = cf.principal("ana", groups=[self.credit]), cf.principal("ben")
         self.label = cf.label([self.credit])
         self.role = cf.uid("widgeter").replace("-", "_")
-        ok(self.s.post("/v1/agent-definitions", json={"role": self.role, "version": 1, "tools": ["widgets.*", "store1.query"], "description": "t"}))
+        ok(
+            self.s.post(
+                "/v1/agent-definitions",
+                json={
+                    "role": self.role,
+                    "version": 1,
+                    "tools": ["widgets.*", "store1.query"],
+                    "description": "t",
+                },
+            )
+        )
         self.own = cf.space(self.ana, kind="personal", name="Ana")
         self.shared = cf.space(self.ana, [self.ben], kind="private", name="Both")
         self.task = cf.task(self.own, self.ana, role=self.role)["task_id"]
 
-    def reads(self, task: str, query: dict | None = BY_SECTOR, ref: str = "query:exposure:1", **evidence) -> None:
-        ev = {"kind": "sql_aggregate", "title": "Exposures by sector", "plain_query": "Exposures.", "rows": [{"sector": "Energy"}], **evidence}
-        ok(self.s.post(f"/v1/tasks/{task}/reads", json={"server": "store1", "items": [
-            {"label_id": self.label, "object_ref": ref, "evidence": {**ev, **({"query": query} if query else {})}}]}))  # fmt: skip
+    def reads(
+        self, task: str, query: dict | None = BY_SECTOR, ref: str = "query:exposure:1", **evidence
+    ) -> None:
+        ev = {
+            "kind": "sql_aggregate",
+            "title": "Exposures by sector",
+            "plain_query": "Exposures.",
+            "rows": [{"sector": "Energy"}],
+            **evidence,
+        }
+        ok(
+            self.s.post(
+                f"/v1/tasks/{task}/reads",
+                json={
+                    "server": "store1",
+                    "items": [
+                        {
+                            "label_id": self.label,
+                            "object_ref": ref,
+                            "evidence": {**ev, **({"query": query} if query else {})},
+                        }
+                    ],
+                },
+            )
+        )
 
     def drafts(self, who: str, **body):
         return self.s.post("/v1/widget-drafts", json={"viewer": who, **body})
 
     def add(self, task: str | None = None, **over):
-        body = {"title": "Sectors", "block": "bar", "query": {k: v for k, v in BY_SECTOR.items() if k != "limit"}, **over}
+        body = {
+            "title": "Sectors",
+            "block": "bar",
+            "query": {k: v for k, v in BY_SECTOR.items() if k != "limit"},
+            **over,
+        }
         return self.s.post(f"/v1/tasks/{task or self.task}/widgets", json=body)
 
     def board(self, who: str | None = None) -> dict[str, dict]:
-        return {x["widget_id"]: x for x in ok(self.s.get("/v1/board", params={"viewer": who or self.ana}))["widgets"]}
+        return {
+            x["widget_id"]: x
+            for x in ok(self.s.get("/v1/board", params={"viewer": who or self.ana}))["widgets"]
+        }
 
 
 @pytest.fixture
@@ -98,7 +157,11 @@ def test_an_answers_questions_become_drafts_for_whoever_may_open_its_sources(w):
     sources = {x["object_ref"]: x.get("widget") for x in ok(w.s.get(f"/v1/tasks/{w.task}/sources"))}
     assert sources == {"query:exposure:1": True, "query:exposure:2": None, "query:exposure:3": True}
     first, third = ok(w.drafts(w.ana, task_id=w.task))["drafts"]
-    assert first["title"] == "Exposure by sector" and first["object_ref"] == "query:exposure:1" and "problem" not in first
+    assert (
+        first["title"] == "Exposure by sector"
+        and first["object_ref"] == "query:exposure:1"
+        and "problem" not in first
+    )
     assert "more than two" in third["problem"] and "spec" not in third
     body = {"actor": w.ana, **{k: first[k] for k in ("title", "spec", "size", "refresh_minutes")}}
     made = ok(w.s.post("/v1/widgets", json=body), 201)["widget_id"]
@@ -137,14 +200,20 @@ def test_an_agent_adds_and_changes_a_widget_of_who_asked(w):
     assert w.s.post(f"/v1/tasks/{w.task}/widgets/{inbox}", json={"block": "bar"}).status_code == 422
 
 
-@pytest.mark.parametrize(("change", "why"), [
-    ({"query": {**BY_SECTOR, "measures": [{"name": "t", "op": "sum", "field": "issuer"}]}}, "Choose from exposure"),
-    ({"query": {**BY_SECTOR, "group_by": ["country"]}}, "country"),
-    ({"query": {**BY_SECTOR, "sort_by": [{"field": "nope"}]}}, "nope"),
-    ({"query": {**BY_SECTOR, "ratios": [USED]}}, "utilization"),
-    ({"percent": ["nope"]}, "nope"),
-    ({"block": "line"}, "time step"),
-])  # fmt: skip
+@pytest.mark.parametrize(
+    ("change", "why"),
+    [
+        (
+            {"query": {**BY_SECTOR, "measures": [{"name": "t", "op": "sum", "field": "issuer"}]}},
+            "Choose from exposure",
+        ),
+        ({"query": {**BY_SECTOR, "group_by": ["country"]}}, "country"),
+        ({"query": {**BY_SECTOR, "sort_by": [{"field": "nope"}]}}, "nope"),
+        ({"query": {**BY_SECTOR, "ratios": [USED]}}, "utilization"),
+        ({"percent": ["nope"]}, "nope"),
+        ({"block": "line"}, "time step"),
+    ],
+)
 def test_an_agent_is_told_what_is_wrong(w, change, why):
     res = w.add(**change)
     assert res.status_code == 422 and why in str(res.json()["detail"])
@@ -171,13 +240,22 @@ def test_a_widget_written_from_restricted_reads_goes_when_the_access_does(w):
 def test_a_line_asks_for_its_newest_points(w):
     query = {"kind": "exposure", "measures": [TOTAL], "series_by": "day", "last_days": 365}
     line = ok(w.add(title="Line", block="line", query=query), 201)["widget_id"]
-    args = next(r["args"] for r in ok(w.s.post("/v1/widget-reads", json={"viewer": w.ana}))["reads"] if r["key"] == line)
+    args = next(
+        r["args"]
+        for r in ok(w.s.post("/v1/widget-reads", json={"viewer": w.ana}))["reads"]
+        if r["key"] == line
+    )
     assert args["limit"] == 200 and args["sort_by"] == [{"field": "period", "direction": "desc"}]
     assert date.fromisoformat(args["start_date"]) >= datetime.now(UTC).date() - timedelta(days=366)
 
 
 def test_only_with_the_tool_and_the_feature(w):
-    ok(w.s.post("/v1/agent-definitions", json={"role": f"{w.role}2", "version": 1, "tools": ["store1.query"], "description": "t"}))
+    ok(
+        w.s.post(
+            "/v1/agent-definitions",
+            json={"role": f"{w.role}2", "version": 1, "tools": ["store1.query"], "description": "t"},
+        )
+    )
     assert w.add(w.cf.task(w.own, w.ana, role=f"{w.role}2")["task_id"]).status_code == 403
     w.cf.sql("update feature_flag set default_enabled = false where feature_key = 'board'")
     try:

@@ -11,18 +11,30 @@ import pytest
 @pytest.mark.parametrize(
     ("expr", "tz", "after", "expected"),
     [
-        # Standard N/step semantics (M1): 5/15 fires at 5, 20, 35, 50
-        ("5/15 * * * *", "UTC", datetime(2026, 6, 1, 12, 6, tzinfo=UTC), datetime(2026, 6, 1, 12, 20, tzinfo=UTC)),
-        ("0 9/4 * * *", "UTC", datetime(2026, 6, 1, 9, 1, tzinfo=UTC), datetime(2026, 6, 1, 13, 0, tzinfo=UTC)),
-        # DST fall-back hour in America/New_York (2026-11-01 06:30Z -> must advance forward to 07:00Z, never past)
+        (
+            "5/15 * * * *",
+            "UTC",
+            datetime(2026, 6, 1, 12, 6, tzinfo=UTC),
+            datetime(2026, 6, 1, 12, 20, tzinfo=UTC),
+        ),
+        (
+            "0 9/4 * * *",
+            "UTC",
+            datetime(2026, 6, 1, 9, 1, tzinfo=UTC),
+            datetime(2026, 6, 1, 13, 0, tzinfo=UTC),
+        ),
         (
             "*/10 * * * *",
             "America/New_York",
             datetime(2026, 11, 1, 6, 30, tzinfo=UTC),
             datetime(2026, 11, 1, 7, 0, tzinfo=UTC),
         ),
-        # Leap day is valid and advances to 2028-02-29
-        ("0 0 29 2 *", "UTC", datetime(2026, 1, 1, 0, 0, tzinfo=UTC), datetime(2028, 2, 29, 0, 0, tzinfo=UTC)),
+        (
+            "0 0 29 2 *",
+            "UTC",
+            datetime(2026, 1, 1, 0, 0, tzinfo=UTC),
+            datetime(2028, 2, 29, 0, 0, tzinfo=UTC),
+        ),
     ],
 )
 def test_cron_edge_cases(expr: str, tz: str, after: datetime, expected: datetime):

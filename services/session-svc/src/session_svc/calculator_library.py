@@ -121,16 +121,17 @@ def document_digest(doc: dict[str, Any]) -> tuple[str, str]:
     return raw_json, sha
 
 
-# ---------------------------------------------------------------- built-in starter seeding
-
-
 def ensure_builtin_library_calculators(conn) -> None:
     """Idempotently seed the 4 built-in starter calculators as global library definitions (agent_discoverable=false)."""
     existing = {
         r["calc_id"]
         for r in conn.execute("select calc_id from calculator_def where is_builtin = true").fetchall()
     }
-    missing = [tpl for tpl in starter_templates.list_templates() if f"clc_builtin_{tpl['template_id']}" not in existing]
+    missing = [
+        tpl
+        for tpl in starter_templates.list_templates()
+        if f"clc_builtin_{tpl['template_id']}" not in existing
+    ]
     if not missing:
         return
     prev_actor_row = conn.execute("select current_setting('conclave.actor', true) as a").fetchone()
@@ -144,7 +145,6 @@ def ensure_builtin_library_calculators(conn) -> None:
             _raw, sha = document_digest(norm_doc)
             hl = words.headline(model)
             slug = tpl["template_id"]
-            # Skip if an admin already created an active global calculator with the same slug.
             clash = conn.execute(
                 "select 1 from calculator_def where scope = 'global' and slug = %s and status <> 'archived'",
                 (slug,),
@@ -184,9 +184,6 @@ def ensure_builtin_library_calculators(conn) -> None:
             )
     finally:
         conn.execute("select set_config('conclave.actor', %s, true)", (prev_actor,))
-
-
-# ---------------------------------------------------------------- principal access & visibility
 
 
 def require_active_human(conn, principal_id: str) -> dict[str, Any]:
@@ -299,7 +296,6 @@ def can_read_calculator(
     v_space_memberships: dict[str, tuple[str, int]] | None = None,
 ) -> bool:
     scope = calc["scope"]
-    # Zero-god-mode: personal calculators are strictly private to owner_id.
     if scope == "personal":
         return calc["owner_id"] == viewer
     if scope == "global":
@@ -324,7 +320,9 @@ def can_read_calculator(
         ).fetchone()
         if not mem:
             return False
-        return not (mem["kind"] == "private" and int(calc.get("created_epoch") or 0) < int(mem["joined_epoch"]))
+        return not (
+            mem["kind"] == "private" and int(calc.get("created_epoch") or 0) < int(mem["joined_epoch"])
+        )
     if scope == "group":
         groups = set(v_groups) if v_groups is not None else set(groups_of(conn, viewer))
         if calc["group_id"] in groups:
@@ -352,12 +350,13 @@ def can_manage_calculator(conn, calc: dict[str, Any], actor: str) -> bool:
     if scope == "group":
         return can(conn, actor, "calculators.manage")
     if scope == "space":
-        sp = conn.execute("select division_id, kind from space where space_id = %s", (calc["space_id"],)).fetchone()
+        sp = conn.execute(
+            "select division_id, kind from space where space_id = %s", (calc["space_id"],)
+        ).fetchone()
         if not sp:
             return False
         if sp["kind"] == "division" and sp.get("division_id"):
             return can(conn, actor, "calculators.manage", division_id=sp["division_id"])
-        # Drop `created_by` bypass (M1): shared space calculators require calculators.manage authority.
         return can(conn, actor, "calculators.manage")
     return False
 
@@ -404,11 +403,11 @@ def visible_library_for_task(
         div_id = space.get("division_id")
         if div_id:
             allowed_divs = {div_id}
-            d_row = conn.execute("select group_ids from division where division_id = %s", (div_id,)).fetchone()
+            d_row = conn.execute(
+                "select group_ids from division where division_id = %s", (div_id,)
+            ).fetchone()
             div_groups = set(d_row["group_ids"] or []) if d_row else set()
             if div_groups:
-                # H4: Intersect division groups across EVERY active non-service member of this space so no
-                # subgroup calculator leaks to members who only belong to the broader division admission group.
                 members = conn.execute(
                     """
                     select sm.principal_id
@@ -423,8 +422,6 @@ def visible_library_for_task(
                 common_groups = set.intersection(*grp_sets) if grp_sets else set()
                 allowed_groups = div_groups & common_groups
     else:
-        # Private room: strict intersection across all active non-service room members so no private-room
-        # agent task can leak division/group-restricted methodologies to an outsider in the room.
         members = conn.execute(
             """
             select sm.principal_id
@@ -481,19 +478,16 @@ def visible_library_for_task(
         },
     ).fetchall()
 
-    # Deduplicate by slug in scope priority order (personal > space > group > division > global).
-    # One that is required for a figure goes first, and the widest of those before the others: neither a copy with the
-    # same slug nor a room's own rule can take its place.
     seen_slugs: set[str] = set()
     out: list[dict[str, Any]] = []
-    for r in sorted(rows, key=lambda r: -VALID_SCOPES.index(r["scope"]) if r["required_for"] and r["agent_discoverable"] else 1):
+    for r in sorted(
+        rows,
+        key=lambda r: -VALID_SCOPES.index(r["scope"]) if r["required_for"] and r["agent_discoverable"] else 1,
+    ):
         if r["slug"] not in seen_slugs:
             seen_slugs.add(r["slug"])
             out.append(dict(r))
     return out
-
-
-# ---------------------------------------------------------------- golden test cases & semantic diffs
 
 
 def validate_and_run_test_cases(
@@ -509,12 +503,16 @@ def validate_and_run_test_cases(
                 422,
                 {
                     "message": "At least one passing golden test case is required before promoting to group, division, or firm-wide scope.",
-                    "problems": ["test_cases: add at least one golden test case before submitting for approval"],
+                    "problems": [
+                        "test_cases: add at least one golden test case before submitting for approval"
+                    ],
                 },
             )
         return [], {"total": 0, "passed": 0, "failed": 0, "all_passed": True, "cases": []}
     if not isinstance(raw_cases, list):
-        raise HTTPException(422, {"message": "test_cases must be a list", "problems": ["test_cases must be a list"]})
+        raise HTTPException(
+            422, {"message": "test_cases must be a list", "problems": ["test_cases must be a list"]}
+        )
     if len(raw_cases) > MAX_TEST_CASES:
         raise HTTPException(
             422,
@@ -578,13 +576,26 @@ def validate_and_run_test_cases(
                     continue
                 norm_expect[out_name] = {"value": val}
             else:
-                if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(float(val)):
-                    problems.append(f"test_cases.{name}.expect.{out_name}: expected value must be a finite number")
+                if (
+                    isinstance(val, bool)
+                    or not isinstance(val, (int, float))
+                    or not math.isfinite(float(val))
+                ):
+                    problems.append(
+                        f"test_cases.{name}.expect.{out_name}: expected value must be a finite number"
+                    )
                     continue
                 entry: dict[str, Any] = {"value": sm.tidy(float(val))}
                 if tol is not None:
-                    if isinstance(tol, bool) or not isinstance(tol, (int, float)) or float(tol) < 0 or not math.isfinite(float(tol)):
-                        problems.append(f"test_cases.{name}.expect.{out_name}.tolerance: must be a non-negative number")
+                    if (
+                        isinstance(tol, bool)
+                        or not isinstance(tol, (int, float))
+                        or float(tol) < 0
+                        or not math.isfinite(float(tol))
+                    ):
+                        problems.append(
+                            f"test_cases.{name}.expect.{out_name}.tolerance: must be a non-negative number"
+                        )
                         continue
                     max_tol = max(abs(float(val)) * 0.05, 1.0)
                     if float(tol) > max_tol:
@@ -623,8 +634,9 @@ def validate_and_run_test_cases(
                 if tol_num is not None:
                     ok = abs(actual_shown - expected_num) <= float(tol_num) + 1e-12
                 else:
-                    # Default tolerance: 1e-6 absolute or relative (handles rounding of displayed outputs).
-                    ok = lang.same_number(actual_shown, expected_num) or abs(actual_shown - expected_num) <= 1e-6 * max(1.0, abs(expected_num))
+                    ok = lang.same_number(actual_shown, expected_num) or abs(
+                        actual_shown - expected_num
+                    ) <= 1e-6 * max(1.0, abs(expected_num))
                 detail = "" if ok else f"expected {expected_num:g}, got {actual_shown:.6g}"
             if not ok:
                 case_ok = False
@@ -713,9 +725,19 @@ def summarize_calculator_diff(
     """Structured semantic diff between two normalized calculator documents & metadata (for promotion review)."""
     meta_changed: list[dict[str, Any]] = []
     if old_meta is not None and new_meta is not None:
-        for field in ("title", "description", "when_to_use", "category", "tags", "agent_discoverable", "required_for"):
+        for field in (
+            "title",
+            "description",
+            "when_to_use",
+            "category",
+            "tags",
+            "agent_discoverable",
+            "required_for",
+        ):
             if old_meta.get(field) != new_meta.get(field):
-                meta_changed.append({"field": field, "before": old_meta.get(field), "after": new_meta.get(field)})
+                meta_changed.append(
+                    {"field": field, "before": old_meta.get(field), "after": new_meta.get(field)}
+                )
 
     if not old_doc:
         return {
@@ -724,7 +746,9 @@ def summarize_calculator_diff(
             "inputs_removed": [],
             "inputs_changed": [],
             "inputs_changed_detail": [],
-            "formulas_added": [{"name": f["name"], "formula": f["formula"]} for f in new_doc.get("formulas") or []],
+            "formulas_added": [
+                {"name": f["name"], "formula": f["formula"]} for f in new_doc.get("formulas") or []
+            ],
             "formulas_removed": [],
             "formulas_changed": [],
             "outputs_added": [o["name"] for o in new_doc.get("outputs") or []],
@@ -734,7 +758,9 @@ def summarize_calculator_diff(
             "tables_removed": [],
             "tables_changed": [t["name"] for t in new_doc.get("tables") or []],
             "tables_changed_detail": [],
-            "cases_changed": [c["name"] for c in new_doc.get("cases") or [] if isinstance(c, dict) and c.get("name")],
+            "cases_changed": [
+                c["name"] for c in new_doc.get("cases") or [] if isinstance(c, dict) and c.get("name")
+            ],
             "periods_changed": bool(new_doc.get("periods")),
             "periods_before": None,
             "periods_after": new_doc.get("periods"),
@@ -753,7 +779,7 @@ def summarize_calculator_diff(
     new_c = {c["name"]: c for c in new_doc.get("cases") or [] if isinstance(c, dict) and c.get("name")}
 
     def plain(inp: dict[str, Any]) -> dict[str, Any]:
-        return {k: v for k, v in inp.items() if k != "suggested"}  # a note to ourselves, nothing to review
+        return {k: v for k, v in inp.items() if k != "suggested"}
 
     inputs_changed_detail = [
         {"name": n, "before": plain(old_in[n]), "after": plain(new_in[n])}
@@ -802,9 +828,6 @@ def summarize_calculator_diff(
     }
 
 
-# ---------------------------------------------------------------- approval policy & promotion workflow
-
-
 def validate_promotion_stages(conn, stages: list[dict[str, Any]]) -> list[dict[str, str]]:
     return validate_target_list(
         conn,
@@ -833,7 +856,6 @@ def resolve_approval_policy(conn, target_scope: str, target_division_id: str | N
     ).fetchone()
     if row:
         return dict(row)
-    # Safe fallback if table wasn't seeded yet.
     default_stages = (
         [
             {"kind": "role", "id": "platform_admin", "label": "Platform admin"},
@@ -857,7 +879,9 @@ def _stage_division_context(conn, req_row: dict[str, Any]) -> str | None:
     if req_row.get("target_division_id"):
         return str(req_row["target_division_id"])
     if req_row.get("target_space_id"):
-        sp = conn.execute("select division_id from space where space_id = %s", (req_row["target_space_id"],)).fetchone()
+        sp = conn.execute(
+            "select division_id from space where space_id = %s", (req_row["target_space_id"],)
+        ).fetchone()
         if sp and sp.get("division_id"):
             return str(sp["division_id"])
     return None
@@ -898,8 +922,6 @@ def can_decide_promotion_stage(
     req_row: dict[str, Any],
     principal_id: str,
 ) -> tuple[bool, str | None]:
-    # Separation of duties: always read allow_self_approve from the request snapshot, never the live policy,
-    # so changing the policy later cannot retroactively let a requester self-approve an in-flight promotion.
     return can_decide_staged_request(
         conn,
         req_row,
@@ -979,11 +1001,14 @@ def apply_calculator_promotion_in_tx(
         raise ValueError("unknown promotion request")
     if cur["status"] == "applied":
         return dict(cur)
-    # C1: Apply ONLY from `approved`, never from `pending`, and assert every stage is approved.
     if cur["status"] != "approved":
         raise ValueError(f"cannot apply promotion request in status {cur['status']!r}; must be 'approved'")
     stages = list(cur.get("stages") or [])
-    if not stages or int(cur.get("current_stage") or 0) != len(stages) or any(s.get("status") != "approved" for s in stages):
+    if (
+        not stages
+        or int(cur.get("current_stage") or 0) != len(stages)
+        or any(s.get("status") != "approved" for s in stages)
+    ):
         raise ValueError("cannot apply promotion request: not all approval stages are approved")
 
     if cur.get("document_snapshot") is None:
@@ -998,7 +1023,6 @@ def apply_calculator_promotion_in_tx(
 
     conn.execute("select set_config('conclave.actor', %s, true)", (actor,))
 
-    # Locate existing target calculator and enforce H1 (exact scope+scope_id match) and M7 (non-archived).
     target: dict[str, Any] | None = None
     if cur.get("target_calc_id"):
         target = conn.execute(
@@ -1040,7 +1064,6 @@ def apply_calculator_promotion_in_tx(
             ).fetchone()
         else:
             existing_at_slug = None
-        # M4: Never let a 'publish' silently overwrite a calculator that appeared while pending!
         if existing_at_slug is not None:
             if cur["request_kind"] == "publish":
                 raise ValueError(
@@ -1048,15 +1071,19 @@ def apply_calculator_promotion_in_tx(
                 )
             target = existing_at_slug
 
-    # A request that didn't name figures keeps what the calculator is required for now, which may have changed meanwhile.
     figures = cur["desired_required_for"]
     if figures is None:
         figures = list((target or {}).get("required_for") or []) if cur["desired_agent_discoverable"] else []
     if conflict := required_conflict(
-        conn, scope=cur["target_scope"], space_id=cur.get("target_space_id"), group_id=cur.get("target_group_id"),
-        division_id=cur.get("target_division_id"), slug=cur["target_slug"], figures=figures,
+        conn,
+        scope=cur["target_scope"],
+        space_id=cur.get("target_space_id"),
+        group_id=cur.get("target_group_id"),
+        division_id=cur.get("target_division_id"),
+        slug=cur["target_slug"],
+        figures=figures,
         calc_id=target["calc_id"] if target else None,
-    ):  # fmt: skip
+    ):
         raise ValueError(conflict)
 
     space_epoch = 0

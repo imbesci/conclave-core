@@ -55,7 +55,6 @@ class ScopeRef(BaseModel):
     thread_root_id: str | None = Field(default=None, max_length=200)
     root_task_id: str | None = Field(default=None, max_length=200)
     background: bool = False
-    #: Left out by sandbox servers from before subagents had sessions of their own.
     session_kind: SessionKind | None = None
     owner_task_id: str | None = Field(default=None, max_length=200)
 
@@ -83,10 +82,8 @@ class SandboxAuditIn(BaseModel):
     sandbox_id: str | None = Field(default=None, max_length=200)
     parent_session_id: str | None = Field(default=None, max_length=200)
     detail: dict[str, Any] = Field(default_factory=dict)
-    #: The sandbox's own number for the event. It sends one again when it can't tell whether we have it.
     source_event_id: int | None = Field(default=None, ge=1, le=2**63 - 1)
 
-    #: When it happened there, which can be long before we hear of it. Without it, now.
     occurred_at: AwareDatetime | None = None
 
     @field_validator("event_kind")
@@ -129,7 +126,6 @@ def task_scope(conn, task: dict, label_ids: list[int]) -> dict[str, Any]:
     info = epoch_info(conn, space["space_id"], root["epoch"])
     revoked = info is None or (info["ended"] and info["end_reason"] == "revocation")
 
-    # Every check is made in this one transaction, so an answer never mixes two states of the room.
     running = task["status"] == "running" and root["status"] == "running"
     permitted = set(info["permitted_label_ids"]) if info else set()
     allowed = running and not revoked and bool(requester.get("active", True))
@@ -142,7 +138,9 @@ def task_scope(conn, task: dict, label_ids: list[int]) -> dict[str, Any]:
             ).fetchone()
         ) and label_set_readable(label_ids, viewer_permitted(conn, root["requested_by"]))
     allowed = allowed and label_set_readable(label_ids, permitted)
-    conversation_key = _scope_key(space["space_id"], root["epoch"], thread, root["task_id"] if background else None)
+    conversation_key = _scope_key(
+        space["space_id"], root["epoch"], thread, root["task_id"] if background else None
+    )
     sub = task["parent_task_id"] is not None
     kind: SessionKind = "sub" if sub else "run" if background else "conversation"
     return {
@@ -185,7 +183,6 @@ def build_sandbox_router(db: Database) -> APIRouter:
             )
             conv_refs = [r for r in refs if r.kind == "conversation"]
 
-            # 1. Bulk-load all subagent tasks + their roots + epochs + requester is_service in 1 query.
             sub_info: dict[str, dict[str, Any]] = {}
             if sub_owner_ids:
                 for row in conn.execute(
@@ -202,7 +199,6 @@ def build_sandbox_router(db: Database) -> APIRouter:
                 ).fetchall():
                     sub_info[row["task_id"]] = row
 
-            # 2. Bulk-load run tasks in 1 query.
             run_status: dict[str, str] = {}
             if run_owner_ids:
                 for row in conn.execute(
@@ -211,7 +207,6 @@ def build_sandbox_router(db: Database) -> APIRouter:
                 ).fetchall():
                     run_status[row["task_id"]] = row["status"]
 
-            # 3. Bulk-load conversation spaces+epochs, thread root messages, and non-current active chat tasks.
             conv_epochs: dict[tuple[str, int], dict[str, Any]] = {}
             conv_threads: set[tuple[str, str]] = set()
             stale_conv_running: set[tuple[str, int, str | None]] = set()
@@ -254,10 +249,8 @@ def build_sandbox_router(db: Database) -> APIRouter:
                         (stale_spaces,),
                     ).fetchall():
                         stale_conv_running.add((row["space_id"], int(row["epoch"]), row["thread_root_id"]))
-                        # Sentinel for personal rooms (any thread_root_id counts).
                         stale_conv_running.add((row["space_id"], int(row["epoch"]), "__any__"))
 
-            # 4. Bulk-load latest sandbox.reset markers for all (space_id, thread_root_id or '') pairs in 1 query.
             reset_pairs: set[tuple[str, str]] = set()
             for r in refs:
                 if r.kind == "conversation":
@@ -390,7 +383,9 @@ def build_sandbox_router(db: Database) -> APIRouter:
                     new_id("msg"),
                     space_id,
                     vis_epoch,
-                    json.dumps({"text": "Python was started fresh · earlier variables and working files are gone"}),
+                    json.dumps(
+                        {"text": "Python was started fresh · earlier variables and working files are gone"}
+                    ),
                     vis_labels,
                     thread,
                 ),

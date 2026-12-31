@@ -31,7 +31,9 @@ def _seed_user(s, pid: str, name: str, *, groups: list[str] | None = None) -> No
 
 
 def _seed_group(s, gid: str) -> None:
-    s.post("/v1/groups", json={"group_id": gid, "display_name": gid, "allow_release": True}).raise_for_status()
+    s.post(
+        "/v1/groups", json={"group_id": gid, "display_name": gid, "allow_release": True}
+    ).raise_for_status()
 
 
 def _intern_label(p, groups: list[str]) -> int:
@@ -68,15 +70,16 @@ def test_prejoin_and_restricted_thread_replies_and_tasks_hidden_everywhere(apps)
         json={"kind": "personal", "name": "Carol", "created_by": carol},
     ).json()["space_id"]
 
-    # Epoch 1: Alice posts root M1
     m1 = s.post(
         f"/v1/spaces/{room}/messages",
         json={"author": alice, "kind": "chat", "body": {"text": f"Pre-join root {t}"}},
     ).json()["message_id"]
 
-    # Epoch 2: Carol joins (joined_epoch = 2; M1 is hidden from Carol)
     s.post(f"/v1/spaces/{room}/members", json={"principal_id": carol, "added_by": alice}).raise_for_status()
-    assert s.get(f"/v1/spaces/{room}/messages", params={"viewer": carol, "thread_root_id": m1}).status_code == 404
+    assert (
+        s.get(f"/v1/spaces/{room}/messages", params={"viewer": carol, "thread_root_id": m1}).status_code
+        == 404
+    )
 
     before_room = next(
         sp for sp in s.get("/v1/spaces", params={"principal_id": carol}).json() if sp["space_id"] == room
@@ -87,7 +90,6 @@ def test_prejoin_and_restricted_thread_replies_and_tasks_hidden_everywhere(apps)
     assert before_room["last_agent_at"] is None
     baseline_activity = before_room["last_activity_at"]
 
-    # Epoch 2: Alice replies in M1's thread (reply M2 has epoch = 2, mentions Carol!)
     reply_secret = f"SECRET_PREJOIN_THREAD_REPLY_{t}"
     m2 = s.post(
         f"/v1/spaces/{room}/messages",
@@ -99,8 +101,6 @@ def test_prejoin_and_restricted_thread_replies_and_tasks_hidden_everywhere(apps)
         },
     ).json()["message_id"]
 
-    # Epoch 2: Alice starts an active agent task T2 in M1's thread with a pending peer approval, read_log,
-    # answer M3, and content_check.
     task_id = s.post(
         "/v1/tasks",
         json={"space_id": room, "requested_by": alice, "agent_role": role, "thread_root_id": m1},
@@ -121,12 +121,20 @@ def test_prejoin_and_restricted_thread_replies_and_tasks_hidden_everywhere(apps)
     from session_svc.verification import text_digest
 
     with _tx() as conn:
-        lbl_empty = conn.execute("select label_id from label where all_of = '{}' and any_of = '{}' limit 1").fetchone()
+        lbl_empty = conn.execute(
+            "select label_id from label where all_of = '{}' and any_of = '{}' limit 1"
+        ).fetchone()
         lbl_id = lbl_empty["label_id"] if lbl_empty else _intern_label(p, [])
         conn.execute(
             """insert into read_log (task_id, root_task_id, label_id, server, object_ref, evidence)
                values (%s, %s, %s, 'store1', %s, %s)""",
-            (task_id, task_id, lbl_id, f"rec_{t}", json.dumps({"title": f"SECRET_SOURCE_{t}", "text": "ebitda 99m"})),
+            (
+                task_id,
+                task_id,
+                lbl_id,
+                f"rec_{t}",
+                json.dumps({"title": f"SECRET_SOURCE_{t}", "text": "ebitda 99m"}),
+            ),
         )
         chk_id = f"chk_pj_{t}"
         conn.execute(
@@ -145,18 +153,25 @@ def test_prejoin_and_restricted_thread_replies_and_tasks_hidden_everywhere(apps)
             """insert into approval
                  (approval_id, task_id, approver, tool, args_digest, summary, status, stages, current_stage)
                values (%s, %s, %s, 'actions.email_send', %s, '{}', 'pending', %s, 0)""",
-            (apr_id, task_id, alice, f"dig_pj_{t}", json.dumps([{"stage": 1, "role": "peer", "status": "pending"}])),
+            (
+                apr_id,
+                task_id,
+                alice,
+                f"dig_pj_{t}",
+                json.dumps([{"stage": 1, "role": "peer", "status": "pending"}]),
+            ),
         )
 
-    # (a) Direct get_message & page around
     assert s.get(f"/v1/spaces/{room}/messages/{m2}", params={"viewer": carol}).status_code == 404
     assert s.get(f"/v1/spaces/{room}/messages/{m3}", params={"viewer": carol}).status_code == 404
-    assert s.get(f"/v1/spaces/{room}/messages/page", params={"viewer": carol, "around": m2}).status_code == 404
+    assert (
+        s.get(f"/v1/spaces/{room}/messages/page", params={"viewer": carol, "around": m2}).status_code == 404
+    )
     assert s.get(f"/v1/spaces/{room}/messages/{m2}", params={"viewer": alice}).status_code == 200
 
-    # (b) share_message & request_release & pin memory
     assert (
-        s.post(f"/v1/messages/{m3}/share", json={"target_space_id": carol_ps, "shared_by": carol}).status_code == 404
+        s.post(f"/v1/messages/{m3}/share", json={"target_space_id": carol_ps, "shared_by": carol}).status_code
+        == 404
     )
     assert (
         s.post(
@@ -186,13 +201,11 @@ def test_prejoin_and_restricted_thread_replies_and_tasks_hidden_everywhere(apps)
         == 404
     )
 
-    # (c) verification endpoints (message + room summary)
     assert s.get(f"/v1/messages/{m3}/verification", params={"viewer": carol}).status_code == 404
     r_sv = s.get(f"/v1/spaces/{room}/verification", params={"viewer": carol, "message_ids": m3})
     assert r_sv.status_code == 200
     assert m3 not in (r_sv.json().get("messages") or {})
 
-    # (d) desk-approval on hidden thread answer
     assert (
         s.post(
             "/v1/desk-approvals",
@@ -201,7 +214,6 @@ def test_prejoin_and_restricted_thread_replies_and_tasks_hidden_everywhere(apps)
         == 404
     )
 
-    # (e) citations endpoint on hidden thread task & message
     assert (
         s.get(
             "/v1/citations",
@@ -224,7 +236,6 @@ def test_prejoin_and_restricted_thread_replies_and_tasks_hidden_everywhere(apps)
         == 200
     )
 
-    # (f) list_space_tasks, get_task, get_task_details
     r_tasks = s.get(f"/v1/spaces/{room}/tasks", params={"viewer": carol})
     assert r_tasks.status_code == 200
     assert all(x["task_id"] != task_id for x in r_tasks.json())
@@ -232,13 +243,11 @@ def test_prejoin_and_restricted_thread_replies_and_tasks_hidden_everywhere(apps)
     assert s.get(f"/v1/tasks/{task_id}/details", params={"viewer": carol}).status_code == 404
     assert s.get(f"/v1/tasks/{task_id}/details", params={"viewer": alice}).status_code == 200
 
-    # (g) lineage endpoint (message, task, approval)
     assert s.get("/v1/lineage", params={"viewer": carol, "message_id": m3}).status_code == 404
     assert s.get("/v1/lineage", params={"viewer": carol, "task_id": task_id}).status_code == 404
     assert s.get("/v1/lineage", params={"viewer": carol, "approval_id": apr_id}).status_code == 404
     assert s.get("/v1/lineage", params={"viewer": alice, "message_id": m3}).status_code == 200
 
-    # (h) monitor draft from hidden pre-join thread agent reply m3
     assert (
         s.post(
             f"/v1/spaces/{room}/monitor-drafts",
@@ -247,7 +256,6 @@ def test_prejoin_and_restricted_thread_replies_and_tasks_hidden_everywhere(apps)
         == 404
     )
 
-    # (i) room activity dot/counts, inbox, and peer approval visibility
     after_room = next(
         sp for sp in s.get("/v1/spaces", params={"principal_id": carol}).json() if sp["space_id"] == room
     )
@@ -271,28 +279,25 @@ def test_prejoin_and_restricted_thread_replies_and_tasks_hidden_everywhere(apps)
     carol_notifs = s.get("/v1/notifications", params={"principal_id": carol}).json()["items"]
     assert all(m3 not in (n.get("link") or "") for n in carol_notifs)
     assert all(
-        x["approval_id"] != apr_id
-        for x in s.get("/v1/approvals", params={"principal_id": carol}).json()
+        x["approval_id"] != apr_id for x in s.get("/v1/approvals", params={"principal_id": carol}).json()
     )
     assert (
-        s.post(f"/v1/approvals/{apr_id}/decide", json={"principal_id": carol, "allow": True}).status_code == 403
+        s.post(f"/v1/approvals/{apr_id}/decide", json={"principal_id": carol, "allow": True}).status_code
+        == 403
     )
 
-    # (j) live stream snapshots & SSE delivery: push_task_stream stamps effective root epoch/labels
     s.post(
         f"/v1/tasks/{task_id}/stream",
         json={"kind": "token", "seq": 1, "delta": f"SECRET_LIVE_TOKEN_{t}"},
     ).raise_for_status()
     assert not any(
-        snap.get("task_id") == task_id
-        for snap in hub.active_snapshots(room, min_epoch=2, private=True)
+        snap.get("task_id") == task_id for snap in hub.active_snapshots(room, min_epoch=2, private=True)
     )
     assert any(
         snap.get("task_id") == task_id and f"SECRET_LIVE_TOKEN_{t}" in snap.get("text", "")
         for snap in hub.active_snapshots(room, min_epoch=1, private=True)
     )
 
-    # (k) Restricted-label thread root: Carol lacks lbl_sec_t -> reply, task, and live stream all hidden
     g_sec_t = f"tsec_{t}"
     _seed_group(s, g_sec_t)
     lbl_sec_t = _intern_label(p, [g_sec_t])
@@ -322,7 +327,12 @@ def test_prejoin_and_restricted_thread_replies_and_tasks_hidden_everywhere(apps)
         json={"kind": "token", "seq": 1, "delta": f"SECRET_LABEL_LIVE_TOKEN_{t}"},
     ).raise_for_status()
 
-    assert s.get(f"/v1/spaces/{room}/messages", params={"viewer": carol, "thread_root_id": m_sec_root}).status_code == 404
+    assert (
+        s.get(
+            f"/v1/spaces/{room}/messages", params={"viewer": carol, "thread_root_id": m_sec_root}
+        ).status_code
+        == 404
+    )
     assert s.get(f"/v1/spaces/{room}/messages/{m_sec_reply}", params={"viewer": carol}).status_code == 404
     assert s.get(f"/v1/tasks/{t_sec}", params={"viewer": carol}).status_code == 404
     assert not any(
@@ -334,7 +344,6 @@ def test_prejoin_and_restricted_thread_replies_and_tasks_hidden_everywhere(apps)
         for snap in hub.active_snapshots(room, min_epoch=2, permitted={lbl_sec_t}, private=True)
     )
 
-    # Clear ephemeral hub drafts so later tests see a clean hub
     hub.clear_task(room, task_id, 2, terminal=True)
     hub.clear_task(room, t_sec, 2, terminal=True)
 
@@ -362,7 +371,6 @@ def test_live_sse_stream_filters_hidden_thread_tokens_typing_and_events(apps):
         "/v1/tasks",
         json={"space_id": room, "requested_by": alice, "agent_role": role, "thread_root_id": m1},
     ).json()["task_id"]
-    # Seed a draft BEFORE Carol connects to prove initial snapshots are also filtered.
     s.post(
         f"/v1/tasks/{task_hidden}/stream",
         json={"kind": "token", "seq": 1, "delta": f"HIDDEN_INIT_SNAP_{t}"},
@@ -375,9 +383,7 @@ def test_live_sse_stream_filters_hidden_thread_tokens_typing_and_events(apps):
 
         rt = build_realtime_router(db)
         live_ep = next(
-            r.endpoint
-            for r in rt.routes
-            if getattr(r, "path", None) == "/v1/spaces/{space_id}/live-stream"
+            r.endpoint for r in rt.routes if getattr(r, "path", None) == "/v1/spaces/{space_id}/live-stream"
         )
         carol_resp = await live_ep(room, viewer=carol)
         alice_resp = await live_ep(room, viewer=alice)
@@ -401,7 +407,6 @@ def test_live_sse_stream_filters_hidden_thread_tokens_typing_and_events(apps):
         alice_task = asyncio.create_task(_drain(alice_it, alice_events, f"VISIBLE_MARKER_{t}"))
         await asyncio.sleep(0.05)
 
-        # 1. Hidden thread live token (via REST + direct hub fallback without _vis_epoch)
         s.post(
             f"/v1/tasks/{task_hidden}/stream",
             json={"kind": "token", "seq": 2, "delta": f"HIDDEN_LIVE_DELTA_{t}"},
@@ -415,17 +420,19 @@ def test_live_sse_stream_filters_hidden_thread_tokens_typing_and_events(apps):
             delta=f"HIDDEN_DIRECT_HUB_{t}",
             thread_root_id=m1,
         )
-        # 2. Hidden thread typing indicator
         s.post(
             f"/v1/spaces/{room}/typing",
             json={"principal_id": alice, "typing": True, "thread_root_id": m1},
         ).raise_for_status()
-        # 3. Hidden thread chat reply (space_event)
         s.post(
             f"/v1/spaces/{room}/messages",
-            json={"author": alice, "kind": "chat", "body": {"text": f"HIDDEN_REPLY_{t}"}, "thread_root_id": m1},
+            json={
+                "author": alice,
+                "kind": "chat",
+                "body": {"text": f"HIDDEN_REPLY_{t}"},
+                "thread_root_id": m1,
+            },
         ).raise_for_status()
-        # 4. Visible epoch-2 sentinel stream event so both drains finish deterministically
         task_vis = s.post(
             "/v1/tasks",
             json={"space_id": room, "requested_by": alice, "agent_role": role},
@@ -446,7 +453,6 @@ def test_live_sse_stream_filters_hidden_thread_tokens_typing_and_events(apps):
     carol_dump = json.dumps(carol_events)
     alice_dump = json.dumps(alice_events)
 
-    # Alice sees the hidden thread's snapshot, live delta, and typing indicator.
     assert f"HIDDEN_INIT_SNAP_{t}" in alice_dump
     assert f"HIDDEN_LIVE_DELTA_{t}" in alice_dump
     assert any(
@@ -454,7 +460,6 @@ def test_live_sse_stream_filters_hidden_thread_tokens_typing_and_events(apps):
         for ev in alice_events
     )
 
-    # Carol sees NONE of them — not snapshot, not live delta, not direct hub push, not typing, not space_event!
     assert f"HIDDEN_INIT_SNAP_{t}" not in carol_dump
     assert f"HIDDEN_LIVE_DELTA_{t}" not in carol_dump
     assert f"HIDDEN_DIRECT_HUB_{t}" not in carol_dump

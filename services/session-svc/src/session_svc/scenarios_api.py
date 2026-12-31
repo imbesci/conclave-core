@@ -173,8 +173,9 @@ def _insert_scenario_version(
     parent_id = None
     if parent is not None:
         series_id = parent["series_id"]
-        # Serialize all concurrent saves and removals on this series in a single deterministic lock order.
-        conn.execute("select pg_advisory_xact_lock(hashtextextended(%s, 0))", (f"scenario_series:{series_id}",))
+        conn.execute(
+            "select pg_advisory_xact_lock(hashtextextended(%s, 0))", (f"scenario_series:{series_id}",)
+        )
         conn.execute(
             "select artifact_id from artifact where series_id = %s order by artifact_id for update",
             (series_id,),
@@ -197,12 +198,18 @@ def _insert_scenario_version(
                 (space["space_id"], series_id, SCENARIO_KIND, min_ep),
             ).fetchall()
             latest = next(
-                (r for r in rows if viewer_labels is None or label_set_readable(r["label_ids"], viewer_labels)),
+                (
+                    r
+                    for r in rows
+                    if viewer_labels is None or label_set_readable(r["label_ids"], viewer_labels)
+                ),
                 None,
             )
             if latest is not None and int(latest["version"]) > base_version:
                 raise conflict_409(conn, latest, id_field="scenario_id", lookup_principal=True)
-        top = conn.execute("select max(version) as v from artifact where series_id = %s", (series_id,)).fetchone()
+        top = conn.execute(
+            "select max(version) as v from artifact where series_id = %s", (series_id,)
+        ).fetchone()
         version = int(top["v"] or 1) + 1
         parent_id = parent["artifact_id"]
 
@@ -260,7 +267,8 @@ def _insert_scenario_version(
             space_id=space["space_id"],
             epoch=epoch,
             actor_id=actor_id,
-            text=message_text or (f"Created calculator: {title}" if version == 1 else f"Saved v{version} of {title}"),
+            text=message_text
+            or (f"Created calculator: {title}" if version == 1 else f"Saved v{version} of {title}"),
             card_ref=card_ref,
             label_ids=label_ids,
             thread_root_id=thread_root_id,
@@ -342,7 +350,9 @@ def _visible_versions(conn, space: dict, mem: dict, series_id: str, mine: set[in
             "parent_scenario_id": r["parent_artifact_id"] if r["parent_artifact_id"] in visible_ids else None,
             "title": r["title"],
             "saved_by": (r["meta"] or {}).get("saved_by") or r["uploaded_by"],
-            "saved_by_name": (r["meta"] or {}).get("saved_by_name") or (r["meta"] or {}).get("author_role") or "",
+            "saved_by_name": (r["meta"] or {}).get("saved_by_name")
+            or (r["meta"] or {}).get("author_role")
+            or "",
             "save_note": (r["meta"] or {}).get("save_note") or "",
             "author_role": (r["meta"] or {}).get("author_role"),
             "headline": (r["meta"] or {}).get("headline") or [],
@@ -431,9 +441,9 @@ def _serialize_scenario(
     ]
     visible_ids = {v["scenario_id"] for v in versions}
     archived = space.get("archived_at") is not None
-    origin_creator = series_origin_creators(conn, space["space_id"], [art["series_id"]], kind=SCENARIO_KIND).get(
-        art["series_id"]
-    )
+    origin_creator = series_origin_creators(
+        conn, space["space_id"], [art["series_id"]], kind=SCENARIO_KIND
+    ).get(art["series_id"])
     export_save_reason = room_save_reason(
         conn,
         space,
@@ -478,7 +488,7 @@ def _serialize_scenario(
 
 def _source_problem(item: dict[str, Any], quote: str, text: str, context: HeaderContext | None = None) -> str:
     """Why this figure can't be shown as coming from ``text`` (what was read, or the file section holding the quote)."""
-    bare = " ".join(re.sub(r'["{}\[\],]', "", quote).split())  # an agent sees a record as JSON; the log has plain lines
+    bare = " ".join(re.sub(r'["{}\[\],]', "", quote).split())
     if not any(match_quote(q, text) in ("exact", "close") for q in (quote, bare)):
         return "the quoted words aren't in it"
     if "values" in item:
@@ -492,7 +502,6 @@ def _source_problem(item: dict[str, Any], quote: str, text: str, context: Header
         "answer_type": "date" if kind == "date" else "number",
         "unit": {"percent": "%", "bps": "bps", "multiple": "x"}.get(kind, item.get("unit") or ""),
     }
-    # One figure must be in the quoted words. A list of them may stand around the quote, in the same passage.
     where = quote if len(values) == 1 else f"{quote}\n{text}"
     for v in values:
         if other := wrong_currency(v, column, where, context=context):
@@ -529,7 +538,6 @@ def _check_and_enrich_agent_sources(
             raw_src["task_id"] = root_id
             ref = EvidenceRef.model_validate(raw_src)
 
-            # Check if the citation points to an artifact directly (room file / interactive artifact).
             art_id = ref.artifact_id or (
                 ref.object_ref.split("#", 1)[0]
                 if ref.server in ("room_files", "artifacts") and ref.object_ref.startswith("art_")
@@ -543,7 +551,9 @@ def _check_and_enrich_agent_sources(
                 if (
                     not art
                     or art["space_id"] != space["space_id"]
-                    or (space["kind"] == "private" and (art["epoch"] < min_ep or art["epoch"] > task["epoch"]))
+                    or (
+                        space["kind"] == "private" and (art["epoch"] < min_ep or art["epoch"] > task["epoch"])
+                    )
                     or not label_set_readable(art["label_ids"], permitted)
                 ):
                     problems.append(
@@ -551,19 +561,24 @@ def _check_and_enrich_agent_sources(
                     )
                     continue
                 ref = ref.model_copy(update={"artifact_id": art_id})
-                place = find_quote(FileText(conn, art_id), ref.quote, ref.page, ref.sheet) if ref.quote else None
+                place = (
+                    find_quote(FileText(conn, art_id), ref.quote, ref.page, ref.sheet) if ref.quote else None
+                )
                 if place:
                     problem = _source_problem(item, ref.quote, place.source, place.table.header or None)
                 elif ref.quote and (read := source_text(conn, root_id, ref)):
                     problem = _source_problem(item, ref.quote, read)
                 else:
-                    problem = "the quoted words aren't in it" if ref.quote else "it needs the words you took it from in `quote`"
+                    problem = (
+                        "the quoted words aren't in it"
+                        if ref.quote
+                        else "it needs the words you took it from in `quote`"
+                    )
                 if problem:
                     problems.append(f"{where}: {problem}; {_FIX_SOURCE}")
                     continue
                 raw_src["artifact_id"] = art_id
                 extra_labels |= set(art["label_ids"] or [])
-                # Always record a read_log row (even when label_ids is empty) so FIDES marks untrusted reads.
                 log_reads(
                     conn,
                     task,
@@ -572,7 +587,6 @@ def _check_and_enrich_agent_sources(
                 )
                 continue
 
-            # Otherwise verify the run actually read this source in `read_log`.
             src_txt = source_text(conn, root_id, ref)
             if not src_txt:
                 exists = conn.execute(
@@ -586,7 +600,11 @@ def _check_and_enrich_agent_sources(
                     "read the source first or omit `source` to show it as an assumption"
                 )
                 continue
-            problem = _source_problem(item, ref.quote, src_txt) if ref.quote else "it needs the words you took it from in `quote`"
+            problem = (
+                _source_problem(item, ref.quote, src_txt)
+                if ref.quote
+                else "it needs the words you took it from in `quote`"
+            )
             if problem:
                 problems.append(f"{where}: {problem}; {_FIX_SOURCE}")
     return extra_labels, problems, warnings
@@ -743,9 +761,6 @@ def _reconcile_agent_update_stamps_and_sources(
     return {"inputs": inputs_to_check, "tables": tables_to_check}
 
 
-# --------------------------------------------------------------------------------------------- request models
-
-
 class HumanScenarioCreateIn(BaseModel):
     created_by: str = Field(min_length=1, max_length=120)
     template_id: str | None = Field(default=None, max_length=64)
@@ -808,7 +823,13 @@ class AgentScenarioUpdateIn(BaseModel):
 
 
 def room_for_new_calculator(
-    conn, space_id: str, person: str, doc: dict[str, Any], *, own_document: bool, label_ids: Iterable[int] = ()
+    conn,
+    space_id: str,
+    person: str,
+    doc: dict[str, Any],
+    *,
+    own_document: bool,
+    label_ids: Iterable[int] = (),
 ) -> tuple[dict, dict, set[int], list[int]]:
     """``(room, membership, labels they may read, the new calculator's labels)`` where ``person`` may make this one, or 4xx.
     ``own_document`` is one that doesn't come from an approved template, ``label_ids`` what it is itself based on."""
@@ -837,7 +858,9 @@ def room_for_new_calculator(
     return space, mem, mine, lids
 
 
-def room_for_calculator_copy(conn, art: dict, space_id: str, person: str) -> tuple[dict, list[int], dict[str, Any]]:
+def room_for_calculator_copy(
+    conn, art: dict, space_id: str, person: str
+) -> tuple[dict, list[int], dict[str, Any]]:
     """``(room, labels, document)`` of a copy of one saved version, or 4xx when it can't be made there. Its figures'
     sources belong to the room it comes from and stay behind."""
     raw = json.loads(art["inline_content"])
@@ -845,8 +868,10 @@ def room_for_calculator_copy(conn, art: dict, space_id: str, person: str) -> tup
     try:
         doc, _warnings = sm.normalise(raw, saved=True)
         sm.load(doc)
-    except sm.ScenarioProblems:  # which are, is for those who can open it to see
-        raise HTTPException(422, "this calculator has problems, so it can't be copied until it is opened and corrected") from None
+    except sm.ScenarioProblems:
+        raise HTTPException(
+            422, "this calculator has problems, so it can't be copied until it is opened and corrected"
+        ) from None
     space, _mem, _mine, lids = room_for_new_calculator(
         conn, space_id, person, doc, own_document=True, label_ids=art["label_ids"] or []
     )
@@ -862,31 +887,42 @@ def copy_calculator(conn, art: dict, space_id: str, person: str, *, saved_by_nam
     for case in doc.get("cases") or []:
         case["by"] = dict(stamp)
     return _insert_scenario_version(
-        conn, space=space, epoch=int(space["current_epoch"]), doc=doc, model=sm.load(doc), label_ids=lids,
-        actor_id=person, actor_name=saved_by_name, uploaded_by=person,
-    )  # fmt: skip
+        conn,
+        space=space,
+        epoch=int(space["current_epoch"]),
+        doc=doc,
+        model=sm.load(doc),
+        label_ids=lids,
+        actor_id=person,
+        actor_name=saved_by_name,
+        uploaded_by=person,
+    )
 
 
 def build_scenarios_router(db: Database) -> APIRouter:
     router = APIRouter()
 
-    # ------------------------------------------------------------------ templates
-
     @router.get("/v1/scenarios/templates")
     def get_templates(_=EdgeOrCoreCaller) -> list[dict[str, Any]]:
         return templates.list_templates()
 
-    # ------------------------------------------------------------------ human routes
-
     @router.get("/v1/scenarios")
-    def list_my_scenarios(viewer: str, q: str | None = None, limit: int = 100, _=EdgeOrCoreCaller) -> list[dict[str, Any]]:
+    def list_my_scenarios(
+        viewer: str, q: str | None = None, limit: int = 100, _=EdgeOrCoreCaller
+    ) -> list[dict[str, Any]]:
         """List the latest visible version of every calculator in all open rooms ``viewer`` is in."""
         with db.tx() as conn:
             from .features import is_feature_enabled
 
             rows = latest_in_own_rooms(
-                conn, viewer=viewer, kind=SCENARIO_KIND, needle=q or "", limit=max(1, min(limit, 200)),
-                room_allowed=lambda space_id: is_feature_enabled(conn, "calculators", viewer, space_id=space_id),
+                conn,
+                viewer=viewer,
+                kind=SCENARIO_KIND,
+                needle=q or "",
+                limit=max(1, min(limit, 200)),
+                room_allowed=lambda space_id: is_feature_enabled(
+                    conn, "calculators", viewer, space_id=space_id
+                ),
             )
             return [
                 _list_item(
@@ -1020,7 +1056,10 @@ def build_scenarios_router(db: Database) -> APIRouter:
                 post_message=body.post_message,
             )
             versions = _visible_versions(conn, space, mem, art["series_id"], mine)
-            return {**_serialize_scenario(conn, space, art, versions, viewer=body.created_by), "warnings": warnings}
+            return {
+                **_serialize_scenario(conn, space, art, versions, viewer=body.created_by),
+                "warnings": warnings,
+            }
 
     @router.get("/v1/scenarios/{scenario_id}")
     def get_scenario(scenario_id: str, viewer: str, _=EdgeOrCoreCaller) -> dict[str, Any]:
@@ -1043,16 +1082,15 @@ def build_scenarios_router(db: Database) -> APIRouter:
             if space.get("archived_at") is not None:
                 raise HTTPException(409, "This session is archived.")
             series_id = art["series_id"]
-            # Lock the space row FOR KEY SHARE first (matching promote/closed-room trigger order) to prevent deadlocks,
-            # then serialize against concurrent saves/updates with the series advisory + row lock.
             conn.execute("select 1 from space where space_id = %s for key share", (space["space_id"],))
-            conn.execute("select pg_advisory_xact_lock(hashtextextended(%s, 0))", (f"scenario_series:{series_id}",))
+            conn.execute(
+                "select pg_advisory_xact_lock(hashtextextended(%s, 0))", (f"scenario_series:{series_id}",)
+            )
             conn.execute(
                 "select artifact_id from artifact where series_id = %s order by artifact_id for update",
                 (series_id,),
             )
             min_ep = mem["joined_epoch"] if space["kind"] == "private" else 0
-            # Re-read the full series AFTER acquiring the lock so versions committed while waiting are included.
             all_rows = conn.execute(
                 """
                 select artifact_id, series_id, version, epoch, uploaded_by, meta, label_ids, deleted_at
@@ -1064,9 +1102,7 @@ def build_scenarios_router(db: Database) -> APIRouter:
             ).fetchall()
             active_rows = [r for r in all_rows if r["deleted_at"] is None]
             visible = [
-                r
-                for r in active_rows
-                if r["epoch"] >= min_ep and label_set_readable(r["label_ids"], mine)
+                r for r in active_rows if r["epoch"] >= min_ep and label_set_readable(r["label_ids"], mine)
             ]
             if not visible:
                 raise HTTPException(404, "calculator not found")
@@ -1078,9 +1114,7 @@ def build_scenarios_router(db: Database) -> APIRouter:
                         403, "Only the creator or a division administrator can remove this calculator."
                     )
                 if space["kind"] == "private":
-                    raise HTTPException(
-                        403, "Only the creator or room owner can remove this calculator."
-                    )
+                    raise HTTPException(403, "Only the creator or room owner can remove this calculator.")
                 raise HTTPException(403, "You cannot remove this calculator.")
 
             active_ids = [r["artifact_id"] for r in active_rows]
@@ -1093,7 +1127,6 @@ def build_scenarios_router(db: Database) -> APIRouter:
                 """,
                 (actor, active_ids),
             )
-            # Publish one live event per distinct (epoch, label_ids) bucket so every reader who saw any version updates immediately.
             buckets: dict[tuple[int, tuple[int, ...]], None] = {}
             for r in active_rows:
                 buckets[(int(r["epoch"]), tuple(sorted(r["label_ids"] or [])))] = None
@@ -1106,7 +1139,6 @@ def build_scenarios_router(db: Database) -> APIRouter:
                     vis_labels=list(vis_labels),
                     conn=conn,
                 )
-            # Report only the caller's visible version count so hidden versions are never disclosed.
             return {
                 "removed": True,
                 "scenario_id": art["artifact_id"],
@@ -1176,12 +1208,13 @@ def build_scenarios_router(db: Database) -> APIRouter:
                 viewer_labels=mine,
             )
             versions = _visible_versions(conn, space, mem, art["series_id"], mine)
-            return {**_serialize_scenario(conn, space, art, versions, viewer=body.saved_by), "warnings": warnings}
+            return {
+                **_serialize_scenario(conn, space, art, versions, viewer=body.saved_by),
+                "warnings": warnings,
+            }
 
     @router.post("/v1/scenarios/{scenario_id}/workbook-plan")
-    def build_workbook_plan(
-        scenario_id: str, body: WorkbookPlanIn, _=EdgeOrCoreCaller
-    ) -> dict[str, Any]:
+    def build_workbook_plan(scenario_id: str, body: WorkbookPlanIn, _=EdgeOrCoreCaller) -> dict[str, Any]:
         """Lay out the calculator as Excel cells with live formulas for Edge to render to .xlsx."""
         with db.tx() as conn:
             space, _mem, art, _mine = _require_viewer_scenario(conn, scenario_id, body.viewer)
@@ -1229,9 +1262,7 @@ def build_scenarios_router(db: Database) -> APIRouter:
             }
 
     @router.post("/v1/scenarios/{scenario_id}/export-excel", status_code=201)
-    def register_exported_excel(
-        scenario_id: str, body: ExportExcelIn, _=EdgeOrCoreCaller
-    ) -> dict[str, Any]:
+    def register_exported_excel(scenario_id: str, body: ExportExcelIn, _=EdgeOrCoreCaller) -> dict[str, Any]:
         """Register the Edge-generated .xlsx workbook as a room artifact inheriting the calculator's labels."""
         with db.tx() as conn:
             space, _mem, art, _mine = _require_viewer_scenario(conn, scenario_id, body.saved_by)
@@ -1239,7 +1270,9 @@ def build_scenarios_router(db: Database) -> APIRouter:
 
             require_calculators_enabled(conn, body.saved_by, space_id=space["space_id"])
             require_room_save(
-                conn, space, int(art["epoch"]),
+                conn,
+                space,
+                int(art["epoch"]),
                 detail="Someone joined this room after this calculator was created, so the Excel export can't be saved into it. Download it instead.",
             )
             title = f"{art['title'] or 'Calculator'} (Excel)"
@@ -1275,8 +1308,6 @@ def build_scenarios_router(db: Database) -> APIRouter:
             )
             return saved
 
-    # ------------------------------------------------------------------ agent routes
-
     @router.post("/v1/tasks/{task_id}/scenarios", status_code=201)
     def agent_create_scenario(
         task_id: str, body: AgentScenarioCreateIn, _=AgentsOrCoreCaller
@@ -1302,7 +1333,9 @@ def build_scenarios_router(db: Database) -> APIRouter:
                 if not match:
                     raise HTTPException(404, "discoverable library calculator not found in this space")
                 raw_doc = deepcopy(
-                    match["document"] if isinstance(match["document"], dict) else json.loads(match["document"])
+                    match["document"]
+                    if isinstance(match["document"], dict)
+                    else json.loads(match["document"])
                 )
                 template_ref = match["slug"]
                 extra_meta = {
@@ -1335,14 +1368,21 @@ def build_scenarios_router(db: Database) -> APIRouter:
                 if body.description and body.description.strip():
                     raw_doc["description"] = body.description.strip()
                 if body.defaults:
-                    known_inputs = {inp["name"] for inp in raw_doc.get("inputs") or [] if isinstance(inp, dict) and inp.get("name")}
+                    known_inputs = {
+                        inp["name"]
+                        for inp in raw_doc.get("inputs") or []
+                        if isinstance(inp, dict) and inp.get("name")
+                    }
                     unknown_keys = sorted(k for k in body.defaults if k not in known_inputs)
                     if unknown_keys:
                         raise HTTPException(
                             422,
                             {
                                 "message": f"unknown input default(s): {', '.join(unknown_keys)}",
-                                "problems": [f"defaults.{k}: unknown input for calculator '{match['slug']}'" for k in unknown_keys],
+                                "problems": [
+                                    f"defaults.{k}: unknown input for calculator '{match['slug']}'"
+                                    for k in unknown_keys
+                                ],
                             },
                         )
                     for inp in raw_doc.get("inputs") or []:
@@ -1385,7 +1425,6 @@ def build_scenarios_router(db: Database) -> APIRouter:
                 enforce_epoch_on_existing=False,
                 include_space_admission=False,
             )
-            # R3-6: Reload epoch permitted labels after classification (which may have newly interned a permitted label).
             ep_after = epoch_info(conn, space["space_id"], int(task["epoch"]))
             permitted_after = set(ep_after["permitted_label_ids"]) if ep_after else set()
             if not label_set_readable(lids, permitted_after):
@@ -1425,9 +1464,7 @@ def build_scenarios_router(db: Database) -> APIRouter:
             }
 
     @router.get("/v1/tasks/{task_id}/scenarios/{scenario_id}")
-    def agent_read_scenario(
-        task_id: str, scenario_id: str, _=AgentsOrCoreCaller
-    ) -> dict[str, Any]:
+    def agent_read_scenario(task_id: str, scenario_id: str, _=AgentsOrCoreCaller) -> dict[str, Any]:
         """Agent tool `scenarios.read`: read a visible calculator in the task's room and record taint."""
         with db.tx() as conn:
             task, space, min_ep, permitted = _require_active_task(conn, task_id, "scenarios.read")
@@ -1436,7 +1473,6 @@ def build_scenarios_router(db: Database) -> APIRouter:
                 (scenario_id, space["space_id"], SCENARIO_KIND),
             ).fetchone()
             if not art:
-                # Allow resolving by series_id to latest version if caller passed series_id.
                 art = conn.execute(
                     """
                     select * from artifact
@@ -1486,7 +1522,6 @@ def build_scenarios_router(db: Database) -> APIRouter:
         task_id: str, scenario_id: str, body: AgentScenarioUpdateIn, _=AgentsOrCoreCaller
     ) -> dict[str, Any]:
         """Agent tool `scenarios.update`: save a new version of an existing calculator, inheriting parent labels."""
-        # Phase 1: check visibility and commit parent taint before validating edits (so failed probes cannot read without taint).
         with db.tx() as conn:
             task, space, min_ep, permitted = _require_active_task(conn, task_id, "scenarios.update")
             if body.document is not None or any(
@@ -1531,7 +1566,6 @@ def build_scenarios_router(db: Database) -> APIRouter:
                 ],
             )
 
-        # Phase 2: re-check task/epoch atomically, validate, check sources/DLP, lock series, and insert v(N+1).
         with db.tx() as conn:
             task, space, min_ep, permitted = _require_active_task(conn, task_id, "scenarios.update")
             if body.document is not None or any(
@@ -1574,9 +1608,17 @@ def build_scenarios_router(db: Database) -> APIRouter:
                         candidate[field_name] = deepcopy(val)
                 if body.add_cases:
                     existing = list(candidate.get("cases") or [])
-                    by_name = {c["name"].casefold(): idx for idx, c in enumerate(existing) if isinstance(c, dict) and c.get("name")}
+                    by_name = {
+                        c["name"].casefold(): idx
+                        for idx, c in enumerate(existing)
+                        if isinstance(c, dict) and c.get("name")
+                    }
                     for c in body.add_cases:
-                        if isinstance(c, dict) and isinstance(c.get("name"), str) and c["name"].casefold() in by_name:
+                        if (
+                            isinstance(c, dict)
+                            and isinstance(c.get("name"), str)
+                            and c["name"].casefold() in by_name
+                        ):
                             existing[by_name[c["name"].casefold()]] = deepcopy(c)
                         else:
                             existing.append(deepcopy(c))
@@ -1588,7 +1630,6 @@ def build_scenarios_router(db: Database) -> APIRouter:
             except sm.ScenarioProblems as exc:
                 raise HTTPException(422, {"message": str(exc), "problems": exc.problems}) from exc
 
-            # Reconcile server-owned stamps and drop stale parent sources when figures changed; verify any new/updated sources.
             doc_to_check = _reconcile_agent_update_stamps_and_sources(doc, parent_doc)
             extra_labels, src_problems, src_warnings = _check_and_enrich_agent_sources(
                 conn, task, space, permitted, doc_to_check
@@ -1599,7 +1640,9 @@ def build_scenarios_router(db: Database) -> APIRouter:
             warnings = [*warnings, *src_warnings]
             _scan_doc_dlp(conn, doc, body.note)
             model = sm.load(doc)
-            base_lids = sorted(set(_task_taint_labels(conn, task, space)) | set(parent["label_ids"] or []) | extra_labels)
+            base_lids = sorted(
+                set(_task_taint_labels(conn, task, space)) | set(parent["label_ids"] or []) | extra_labels
+            )
             sc_texts: list[str] = [body.note] if body.note else []
             _collect_strings(doc, sc_texts)
             lids = classify_and_check_room_content(
@@ -1614,12 +1657,15 @@ def build_scenarios_router(db: Database) -> APIRouter:
                 enforce_epoch_on_existing=False,
                 include_space_admission=False,
             )
-            # R3-6: Reload epoch permitted labels after classification (which may have newly interned a permitted label).
             ep_after = epoch_info(conn, space["space_id"], int(task["epoch"]))
             permitted_after = set(ep_after["permitted_label_ids"]) if ep_after else set()
             if not label_set_readable(lids, permitted_after):
                 raise HTTPException(403, "task labels exceed current room epoch")
-            upd_epoch = min(int(task["epoch"]), int(parent["epoch"])) if space["kind"] == "private" else int(task["epoch"])
+            upd_epoch = (
+                min(int(task["epoch"]), int(parent["epoch"]))
+                if space["kind"] == "private"
+                else int(task["epoch"])
+            )
             eff_epoch, lids, root_id = effective_thread_visibility(
                 conn, space, epoch=upd_epoch, label_ids=lids, task=task
             )

@@ -38,22 +38,51 @@ from .search_sources import (
 
 log = logging.getLogger("conclave.search")
 
-# No single source may hold up the rest; a typical one takes a few milliseconds.
 SOURCE_TIMEOUT_MS = 1500
 
 KIND_NAMES = {
-    "message": "message", "messages": "message", "chat": "message",
-    "answer": "answer", "answers": "answer",
-    "file": "file", "files": "file", "doc": "file", "docs": "file", "document": "file", "documents": "file",
-    "artifact": "file", "artifacts": "file",
-    "grid": "grid", "grids": "grid", "dataroom": "grid", "datarooms": "grid",
-    "monitor": "monitor", "monitors": "monitor", "watchlist": "monitor", "watchlists": "monitor",
-    "scenario": "scenario", "scenarios": "scenario", "calculator": "scenario", "calculators": "scenario",
-    "diagram": "diagram", "diagrams": "diagram", "whiteboard": "diagram", "whiteboards": "diagram", "canvas": "diagram",
-    "note": "note", "notes": "note", "pin": "note", "pins": "note",
-    "skill": "skill", "skills": "skill",
-    "room": "room", "rooms": "room", "space": "room", "spaces": "room",
-    "person": "person", "people": "person",
+    "message": "message",
+    "messages": "message",
+    "chat": "message",
+    "answer": "answer",
+    "answers": "answer",
+    "file": "file",
+    "files": "file",
+    "doc": "file",
+    "docs": "file",
+    "document": "file",
+    "documents": "file",
+    "artifact": "file",
+    "artifacts": "file",
+    "grid": "grid",
+    "grids": "grid",
+    "dataroom": "grid",
+    "datarooms": "grid",
+    "monitor": "monitor",
+    "monitors": "monitor",
+    "watchlist": "monitor",
+    "watchlists": "monitor",
+    "scenario": "scenario",
+    "scenarios": "scenario",
+    "calculator": "scenario",
+    "calculators": "scenario",
+    "diagram": "diagram",
+    "diagrams": "diagram",
+    "whiteboard": "diagram",
+    "whiteboards": "diagram",
+    "canvas": "diagram",
+    "note": "note",
+    "notes": "note",
+    "pin": "note",
+    "pins": "note",
+    "skill": "skill",
+    "skills": "skill",
+    "room": "room",
+    "rooms": "room",
+    "space": "room",
+    "spaces": "room",
+    "person": "person",
+    "people": "person",
 }
 
 Id = Annotated[str, Field(min_length=1, max_length=120)]
@@ -117,7 +146,9 @@ class _Filters:
             if op == "type":
                 kind = KIND_NAMES.get(value.lower(), value.lower())
                 if kind not in SOURCES:
-                    self._problem(f"“{value}” isn't something to search for. Try type:file, type:answer or type:message.")
+                    self._problem(
+                        f"“{value}” isn't something to search for. Try type:file, type:answer or type:message."
+                    )
                     continue
                 typed_kinds.add(kind)
                 if value.lower().startswith("artifact"):
@@ -136,7 +167,9 @@ class _Filters:
             else:
                 span = days(value, body.tz)
                 if not span:
-                    self._problem(f"“{value}” isn't a date. Try {op}:2026-01-31, {op}:2026-01 or {op}:yesterday.")
+                    self._problem(
+                        f"“{value}” isn't a date. Try {op}:2026-01-31, {op}:2026-01 or {op}:yesterday."
+                    )
                     continue
                 if op in ("after", "on"):
                     self.after = max(filter(None, (self.after, span[0])))
@@ -178,7 +211,9 @@ class _Filters:
                 self._problem(f"No one called “{value}” shares a room with you.")
                 return
             self._narrow_authors({p["principal_id"] for p in found})
-            self._apply("from", value, found[0]["display_name"] if len(found) == 1 else f"{len(found)} people")
+            self._apply(
+                "from", value, found[0]["display_name"] if len(found) == 1 else f"{len(found)} people"
+            )
 
 
 def _item(ask: Ask, h: Hit) -> dict[str, Any]:
@@ -193,8 +228,12 @@ def _item(ask: Ask, h: Hit) -> dict[str, Any]:
         "ranges": ranges,
         "link": h.link,
         "mark": h.mark,
-        "space": {"space_id": room.space_id, "name": room.name, "kind": room.kind, "archived": room.archived} if room else None,
-        "author": {"id": h.author_id, "name": h.author_name, "agent": h.author_id == AGENT} if h.author_id else None,
+        "space": {"space_id": room.space_id, "name": room.name, "kind": room.kind, "archived": room.archived}
+        if room
+        else None,
+        "author": {"id": h.author_id, "name": h.author_name, "agent": h.author_id == AGENT}
+        if h.author_id
+        else None,
         "created_at": h.created_at,
         **h.extra,
     }
@@ -221,7 +260,6 @@ def run_search(conn, who: Viewer, body: SearchIn) -> Results:
     """The search itself, over exactly what ``who`` holds. Settings made here last until the transaction ends."""
     if body.cursor and len(body.kinds) != 1:
         raise HTTPException(400, "choose one kind to page through")
-    # Plans are made for the words at hand: the best one for a rare word is the worst one for a common word.
     conn.execute(
         """select set_config('statement_timeout', %s, true), set_config('plan_cache_mode', 'force_custom_plan', true),
                   set_config('work_mem', '32MB', true), set_config('jit', 'off', true)""",
@@ -293,7 +331,12 @@ def build_search_router(db: Database) -> APIRouter:
             }
             for source, found in out.groups
         ]
-        return {"groups": groups, "filters": out.applied, "problems": out.problems, "incomplete": out.incomplete}
+        return {
+            "groups": groups,
+            "filters": out.applied,
+            "problems": out.problems,
+            "incomplete": out.incomplete,
+        }
 
     @router.post("/v1/search/people")
     def suggest_people(viewer: str, body: PeopleIn, _=EdgeOrCoreCaller) -> list[dict]:

@@ -19,7 +19,6 @@ def test_user_preferences_defaults_patch_merge_and_isolation(apps):
     u1 = _new_user(s, "one")
     u2 = _new_user(s, "two")
 
-    # Defaults before any row exists.
     r0 = s.get(f"/v1/principals/{u1}/preferences")
     assert r0.status_code == 200, r0.text
     d0 = r0.json()
@@ -31,7 +30,6 @@ def test_user_preferences_defaults_patch_merge_and_isolation(apps):
     assert d0["default_thinking"] == ""
     assert d0["extras"] == {}
 
-    # Partial PATCH updates only specified fields and persists across reads.
     r1 = s.patch(
         f"/v1/principals/{u1}/preferences",
         json={
@@ -53,7 +51,6 @@ def test_user_preferences_defaults_patch_merge_and_isolation(apps):
     assert d1["extras"] == {"sidebar_collapsed": True, "recent_currency": "USD"}
     assert d1["updated_at"] is not None
 
-    # Second partial PATCH keeps prior fields and shallow-merges extras (null deletes a key).
     r2 = s.patch(
         f"/v1/principals/{u1}/preferences",
         json={"theme": "system", "extras": {"recent_currency": None, "table_wrap": False}},
@@ -66,7 +63,6 @@ def test_user_preferences_defaults_patch_merge_and_isolation(apps):
     assert d2["default_model"] == "google/gemini-4-neon"
     assert d2["extras"] == {"sidebar_collapsed": True, "table_wrap": False}
 
-    # Another user is completely isolated and unaffected.
     d_other = s.get(f"/v1/principals/{u2}/preferences").json()
     assert d_other["theme"] == "light"
     assert d_other["extras"] == {}
@@ -76,15 +72,17 @@ def test_user_preferences_validation_and_unknown_user(apps):
     s = apps["session"]
     u = _new_user(s, "val")
 
-    # Unknown principal rejected by require_active_principal.
     assert s.get("/v1/principals/does_not_exist_pref/preferences").status_code in (403, 404)
-    assert s.patch("/v1/principals/does_not_exist_pref/preferences", json={"theme": "dark"}).status_code in (403, 404)
+    assert s.patch("/v1/principals/does_not_exist_pref/preferences", json={"theme": "dark"}).status_code in (
+        403,
+        404,
+    )
 
-    # Invalid enum values rejected.
     assert s.patch(f"/v1/principals/{u}/preferences", json={"theme": "neon"}).status_code == 422
     assert s.patch(f"/v1/principals/{u}/preferences", json={"density": "giant"}).status_code == 422
     assert s.patch(f"/v1/principals/{u}/preferences", json={"default_thinking": "galaxy"}).status_code == 422
 
-    # Invalid extra key or nested object rejected.
     assert s.patch(f"/v1/principals/{u}/preferences", json={"extras": {"bad key!": 1}}).status_code == 400
-    assert s.patch(f"/v1/principals/{u}/preferences", json={"extras": {"nested": {"a": 1}}}).status_code == 400
+    assert (
+        s.patch(f"/v1/principals/{u}/preferences", json={"extras": {"nested": {"a": 1}}}).status_code == 400
+    )

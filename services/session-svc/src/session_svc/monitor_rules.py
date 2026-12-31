@@ -27,18 +27,29 @@ _MOODYS = [
     "Aaa", "Aa1", "Aa2", "Aa3", "A1", "A2", "A3", "Baa1", "Baa2", "Baa3", "Ba1", "Ba2", "Ba3", "B1", "B2", "B3",
     "Caa1", "Caa2", "Caa3", "Ca", "C",
 ]  # fmt: skip
-# Higher is better, on one scale for both agencies' letters.
 _RATINGS = {r: len(_SP) - i for i, r in enumerate(_SP)} | {
     r: len(_SP) - i for i, r in enumerate(_MOODYS) if r not in _SP
 }
 _CURRENCIES = {
-    "$": "USD", "US$": "USD", "USD$": "USD",
-    "€": "EUR", "£": "GBP", "¥": "JPY",
-    "C$": "CAD", "CA$": "CAD", "CAD$": "CAD",
-    "A$": "AUD", "AU$": "AUD", "AUD$": "AUD",
-    "HK$": "HKD", "HKD$": "HKD",
-    "NZ$": "NZD", "NZD$": "NZD",
-    "S$": "SGD", "SG$": "SGD", "SGD$": "SGD",
+    "$": "USD",
+    "US$": "USD",
+    "USD$": "USD",
+    "€": "EUR",
+    "£": "GBP",
+    "¥": "JPY",
+    "C$": "CAD",
+    "CA$": "CAD",
+    "CAD$": "CAD",
+    "A$": "AUD",
+    "AU$": "AUD",
+    "AUD$": "AUD",
+    "HK$": "HKD",
+    "HKD$": "HKD",
+    "NZ$": "NZD",
+    "NZD$": "NZD",
+    "S$": "SGD",
+    "SG$": "SGD",
+    "SGD$": "SGD",
 }
 _CODES = ("USD", "EUR", "GBP", "JPY", "CHF", "CAD", "AUD", "SEK", "NOK", "DKK", "SGD", "HKD", "NZD")
 _DOLLAR_PREFIXES = "|".join(re.escape(k) for k in sorted(_CURRENCIES, key=len, reverse=True) if len(k) > 1)
@@ -64,7 +75,7 @@ class Typed:
     step: Decimal = Decimal(0)
     currency: str | None = None
     text: str = ""
-    fraction: bool = False  # the source writes 0.95 for 95%; ``value`` is the 95
+    fraction: bool = False
 
     @property
     def shown(self) -> str:
@@ -75,7 +86,6 @@ class ValueProblem(ValueError):
     """Two values that can't be compared, or a limit that can't be read. The message is for people."""
 
 
-# ------------------------------------------------------------------ reading values
 def parse_date(text: str) -> date | None:
     """A date as people and records write it. Quarters and fiscal years stand for their last day."""
     t = re.sub(r"\s+", " ", (text or "").strip().rstrip(".")).casefold()
@@ -105,7 +115,11 @@ def _month_end(year: int, month: int) -> date:
 
 def is_fraction(unit: str) -> bool:
     """The unit of a source that writes 0.18 for 18%."""
-    return (unit or "").strip().strip("()").strip().casefold() in ("fraction", "fractions", "decimal fraction")
+    return (unit or "").strip().strip("()").strip().casefold() in (
+        "fraction",
+        "fractions",
+        "decimal fraction",
+    )
 
 
 def is_percent(unit: str) -> bool:
@@ -132,7 +146,9 @@ def _unit(unit: str) -> tuple[Kind | None, str | None, int]:
         return "multiple", None, 0
     currency, rest = None, u
     for sym, code in sorted(_CURRENCIES.items(), key=lambda kv: -len(kv[0])):
-        m = re.search(rf"(?<![A-Za-z]){re.escape(sym)}" if sym[0].isalpha() else re.escape(sym), rest, re.IGNORECASE)
+        m = re.search(
+            rf"(?<![A-Za-z]){re.escape(sym)}" if sym[0].isalpha() else re.escape(sym), rest, re.IGNORECASE
+        )
         if m:
             currency, rest = code, rest[: m.start()] + " " + rest[m.end() :]
             break
@@ -145,7 +161,6 @@ def _unit(unit: str) -> tuple[Kind | None, str | None, int]:
     return "amount", currency, _SCALE_WORDS.get(word, 0)
 
 
-# Words around a figure that don't change what it is: "~10%", ">=4.5x", "4.5x (pro forma)".
 _BEFORE_VALUE_RE = re.compile(
     r"^(?:~|≈|≃|>=|<=|=<|=>|≥|≤|>|<|=|c\.\s?|ca\.?\s|circa\s|approx\.?\s|approximately\s|about\s|around\s|at (?:least|most)\s)\s*",
     re.IGNORECASE,
@@ -167,11 +182,12 @@ def parse_value(text: Any, unit: str = "") -> Typed:
     if d := parse_date(raw):
         return Typed("date", Decimal(d.toordinal()), Decimal(1), text=raw)
     unit_kind, unit_currency, power = _unit(unit)
-    # Only a string that is a number and nothing else is one: "stable since 2024" is text.
     core = _AFTER_VALUE_RE.sub("", _BEFORE_VALUE_RE.sub("", raw))
     core = re.sub(r"(\d)\s*(?:bp|basis point)$", r"\1 bps", core, flags=re.IGNORECASE)
     currency = None
-    if m := re.match(rf"^(-?\(?)\s*({_DOLLAR_PREFIXES}|(?:{'|'.join(_CODES)})(?![A-Za-z]))\s*", core, re.IGNORECASE):
+    if m := re.match(
+        rf"^(-?\(?)\s*({_DOLLAR_PREFIXES}|(?:{'|'.join(_CODES)})(?![A-Za-z]))\s*", core, re.IGNORECASE
+    ):
         currency = _CURRENCIES.get(m[2].upper(), m[2].upper())
         core = m[1] + core[m.end() :]
     if m := re.search(rf"(?<![A-Za-z])\s*({'|'.join(_CODES)})$", core, re.IGNORECASE):
@@ -189,7 +205,7 @@ def parse_value(text: Any, unit: str = "") -> Typed:
     f = found[0]
     currency = currency or f.currency or None
     value, step, kind = f.value, f.step, f.kind
-    fraction = is_fraction(unit) and kind == "amount"  # "18%" is already in percent
+    fraction = is_fraction(unit) and kind == "amount"
     if kind == "amount" and not f.has_unit and not f.has_currency and currency is None and unit_kind is None:
         return Typed("number", value, step, text=raw)
     if unit_kind is not None:
@@ -201,13 +217,12 @@ def parse_value(text: Any, unit: str = "") -> Typed:
             if currency and unit_currency and currency != unit_currency:
                 raise ValueProblem(f"“{raw}” and the unit “{unit}” don't agree")
             kind = unit_kind
-            if not f.has_unit:  # "$344M" with unit "$M" is already scaled
+            if not f.has_unit:
                 value, step = value.scaleb(power), step.scaleb(power)
         currency = currency or unit_currency
     return Typed(kind, value, step, currency if kind == "amount" else None, raw, fraction)
 
 
-# A calculated fraction has many digits (0.9533333333333333): a ten-thousandth of a percent is kept, and shown.
 _FRACTION_STEP = Decimal("0.0001")
 
 
@@ -267,7 +282,6 @@ def _plain(n: Decimal, step: Decimal, *, group: bool = False) -> str:
     return text
 
 
-# ------------------------------------------------------------------ comparing values
 def comparable(a: Typed, b: Typed) -> None:
     """Raise ``ValueProblem`` unless the two are the same sort of thing. A missing currency matches any."""
     if a.kind == b.kind:
@@ -277,9 +291,14 @@ def comparable(a: Typed, b: Typed) -> None:
     if {a.kind, b.kind} == {"number", "amount"} and not (a.currency and b.currency):
         return
     names = {
-        "percent": "a percentage", "multiple": "a multiple", "amount": "an amount of money", "number": "a plain number",
-        "rating": "a rating", "date": "a date", "text": "text",
-    }  # fmt: skip
+        "percent": "a percentage",
+        "multiple": "a multiple",
+        "amount": "an amount of money",
+        "number": "a plain number",
+        "rating": "a rating",
+        "date": "a date",
+        "text": "text",
+    }
     raise ValueProblem(f"{show(a)} is {names[a.kind]} but {show(b)} is {names[b.kind]}")
 
 
@@ -297,20 +316,24 @@ def differs(a: Typed, b: Typed) -> bool:
 def adopt(limit: Typed, value: Typed) -> Typed:
     """A limit typed without a unit takes the figure's own when that can only mean one thing ("10" for headroom in %)."""
     if limit.kind == "number" and value.fraction:
-        # "0.9" was meant as the source writes it and "90" as people do; guessing wrong would alert for nothing, or never.
-        raise ValueProblem(f"the limit “{limit.text}” needs a unit, such as 90%, because the figure is {show(value)}")
+        raise ValueProblem(
+            f"the limit “{limit.text}” needs a unit, such as 90%, because the figure is {show(value)}"
+        )
     if limit.kind == "number" and value.kind in ("percent", "multiple"):
         return Typed(value.kind, limit.value, limit.step, None, limit.text)
-    if limit.kind == "number" and value.kind == "amount" and limit.value is not None and value.value is not None:
-        # "250" for a figure of $182m is almost surely 250 million; guessing wrong would alert for nothing.
+    if (
+        limit.kind == "number"
+        and value.kind == "amount"
+        and limit.value is not None
+        and value.value is not None
+    ):
         raise ValueProblem(f"the limit “{limit.text}” needs a unit, because the figure is {show(value)}")
     return limit
 
 
-# ------------------------------------------------------------------ conditions
 LEVELS = ("below", "above", "crosses")
 TYPES = (*LEVELS, "change", "becomes", "any_change", "new_document")
-DEFAULT_MARGIN = Decimal("0.02")  # of the limit
+DEFAULT_MARGIN = Decimal("0.02")
 
 
 def clean_condition(raw: dict[str, Any]) -> dict[str, Any]:
@@ -318,7 +341,11 @@ def clean_condition(raw: dict[str, Any]) -> dict[str, Any]:
     kind = raw.get("type")
     if kind not in TYPES:
         raise ValueProblem(f"a condition must be one of: {', '.join(TYPES)}")
-    out: dict[str, Any] = {"type": kind, "subject": raw.get("subject") or None, "figure": raw.get("figure") or None}
+    out: dict[str, Any] = {
+        "type": kind,
+        "subject": raw.get("subject") or None,
+        "figure": raw.get("figure") or None,
+    }
     if kind == "new_document":
         out["figure"] = None
         return out
@@ -393,7 +420,11 @@ def describe(cond: dict[str, Any], figure: str = "") -> str:
 
 def _shown_limit(text: str) -> str:
     try:
-        return show(parse_value(text)) if not text.casefold().endswith(("bps", "bp", "points", "point")) else text
+        return (
+            show(parse_value(text))
+            if not text.casefold().endswith(("bps", "bp", "points", "point"))
+            else text
+        )
     except ValueProblem:
         return text
 
@@ -408,9 +439,9 @@ class Verdict:
     """What one condition says about one new value. ``fire`` means: tell people now."""
 
     fire: bool
-    holds: bool  # true right now, for marking breaches
+    holds: bool
     state: dict[str, Any]
-    before: Typed | None = None  # what the message compares with
+    before: Typed | None = None
     limit: Typed | None = None
 
 
@@ -437,7 +468,7 @@ def evaluate(
             if was is None or side == was:
                 return Verdict(False, False, {**state, "side": side} if side else state, last, limit)
             if state.get("crossed") and abs(gap) < margin:
-                return Verdict(False, False, state, last, limit)  # hovering at the line since the last crossing
+                return Verdict(False, False, state, last, limit)
             return Verdict(True, False, {"side": side, "crossed": True}, last, limit)
         beyond = gap < 0 if kind == "below" else gap > 0
         if beyond:
@@ -499,7 +530,11 @@ def headline(figure: str, cond: dict[str, Any], now: Typed, verdict: Verdict) ->
         verb = "changed"
         if now.value is not None and before.value is not None and now.kind != "date":
             up = now.value > before.value
-            verb = ("was upgraded" if up else "was downgraded") if now.kind == "rating" else ("rose" if up else "fell")
+            verb = (
+                ("was upgraded" if up else "was downgraded")
+                if now.kind == "rating"
+                else ("rose" if up else "fell")
+            )
         elif now.kind == "date":
             verb = "moved"
         since = " since the start" if cond.get("since") == "baseline" else ""
@@ -510,7 +545,6 @@ def headline(figure: str, cond: dict[str, Any], now: Typed, verdict: Verdict) ->
     return f"{figure} is now {show(now)}{tail}"
 
 
-# ------------------------------------------------------------------ storage
 def to_row(v: Typed) -> dict[str, Any]:
     return {"kind": v.kind, "value": v.value, "step": v.step, "currency": v.currency, "shown": show(v)[:300]}
 
@@ -524,4 +558,6 @@ def from_row(row: dict[str, Any]) -> Typed | None:
     except InvalidOperation:
         return None
     fraction = bool((row.get("how") or {}).get("fraction"))
-    return Typed(row["kind"], value, Decimal(row["step"] or 0), row.get("currency"), row.get("shown") or "", fraction)
+    return Typed(
+        row["kind"], value, Decimal(row["step"] or 0), row.get("currency"), row.get("shown") or "", fraction
+    )

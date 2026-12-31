@@ -23,7 +23,7 @@ from conclave_service import EdgeOrCoreCaller
 from fastapi import APIRouter, HTTPException, Query
 from pydantic import BaseModel, Field
 
-from . import monitor_events  # noqa: F401  (registers its job)
+from . import monitor_events  # noqa: F401
 from .compliance import expire_wall_crossings
 from .config_common import check_tool_policy_allowed
 from .epochs import epoch_info
@@ -99,16 +99,19 @@ class AgentCreateIn(MonitorIn):
 def _announce(m: dict) -> dict[str, Any]:
     names = {f["id"]: f["name"] for f in m["figures"]}
     return {
-        "monitor_id": m["monitor_id"], "name": m["name"], "state": m["state"], "link": link_to(m["monitor_id"]),
+        "monitor_id": m["monitor_id"],
+        "name": m["name"],
+        "state": m["state"],
+        "link": link_to(m["monitor_id"]),
         "conditions": [describe(c, names.get(c.get("figure") or "", "")) for c in m["conditions"]],
-        "schedule": describe_schedule(m["schedule"]), "checks_per_month": checks_per_month(m["schedule"]),
-    }  # fmt: skip
+        "schedule": describe_schedule(m["schedule"]),
+        "checks_per_month": checks_per_month(m["schedule"]),
+    }
 
 
 def build_monitors_router(db: Database) -> APIRouter:
     router = APIRouter()
 
-    # -------------------------------------------------------------- people
     @router.get("/v1/monitors")
     def list_monitors(
         viewer: str,
@@ -126,7 +129,9 @@ def build_monitors_router(db: Database) -> APIRouter:
                 expire_wall_crossings(conn, principal_id=viewer)
                 permitted = viewer_permitted(conn, viewer)
                 scopes = {
-                    r["space_id"]: Viewer(viewer, r["joined_epoch"] if r["kind"] == "private" else 0, permitted)
+                    r["space_id"]: Viewer(
+                        viewer, r["joined_epoch"] if r["kind"] == "private" else 0, permitted
+                    )
                     for r in conn.execute(
                         """select s.space_id, s.kind, m.joined_epoch from space s join space_member m using (space_id)
                            where m.principal_id = %s""",
@@ -139,10 +144,12 @@ def build_monitors_router(db: Database) -> APIRouter:
                    where m.epoch >= v.min_epoch and m.label_ids <@ %s::int[]
                    order by (m.state in ('confirm', 'attention')) desc, m.created_at desc limit %s""",
                 (
-                    list(scopes), [s.min_epoch for s in scopes.values()],
-                    sorted(next(iter(scopes.values())).permitted) if scopes else [], limit + 1,
+                    list(scopes),
+                    [s.min_epoch for s in scopes.values()],
+                    sorted(next(iter(scopes.values())).permitted) if scopes else [],
+                    limit + 1,
                 ),
-            ).fetchall()  # fmt: skip
+            ).fetchall()
             return {"monitors": summaries(conn, rows[:limit], scopes), "more": len(rows) > limit}
 
     @router.post("/v1/spaces/{space_id}/monitors", status_code=201)
@@ -153,7 +160,6 @@ def build_monitors_router(db: Database) -> APIRouter:
                 raise HTTPException(409, "this conversation is archived")
             definition = clean_definition(body)
             people = clean_people(conn, space_id, body.tell_people, body.created_by)
-            # What it was written from decides who may see it: an answer some people here can't read stays that way.
             from .viewer_access import effective_thread_visibility
 
             epoch, labels, found, task_id = int(space["current_epoch"]), set(), {}, None
@@ -165,7 +171,11 @@ def build_monitors_router(db: Database) -> APIRouter:
                 epoch, labels = eff_epoch, set(eff_labels)
             if body.draft_id:
                 draft = own_draft(conn, body.draft_id, scope, space_id)
-                epoch = min(epoch, int(draft["epoch"])) if space["kind"] == "private" else int(space["current_epoch"])
+                epoch = (
+                    min(epoch, int(draft["epoch"]))
+                    if space["kind"] == "private"
+                    else int(space["current_epoch"])
+                )
                 labels = labels | set(draft["label_ids"])
                 task_id = draft["task_id"]
                 if draft["status"] == "ready" and task_id:
@@ -188,14 +198,21 @@ def build_monitors_router(db: Database) -> APIRouter:
                 include_space_admission=True,
             )
             m = create_monitor(
-                conn, space=space, definition=definition, tell_people=people, created_by=body.created_by,
-                epoch=mon_epoch, label_ids=final_labels,
+                conn,
+                space=space,
+                definition=definition,
+                tell_people=people,
+                created_by=body.created_by,
+                epoch=mon_epoch,
+                label_ids=final_labels,
                 source_message_id=body.message_id,
-            )  # fmt: skip
+            )
             if found and task_id:
                 start_from(conn, m, found, task_id=task_id, epoch=mon_epoch, labels=final_labels)
             if len(found) < len(m["subjects"]) * len(m["figures"]):
-                m = conn.execute("select * from monitor where monitor_id = %s for update", (m["monitor_id"],)).fetchone()
+                m = conn.execute(
+                    "select * from monitor where monitor_id = %s for update", (m["monitor_id"],)
+                ).fetchone()
                 start_check(conn, m, "first")
             return _fresh(conn, m["monitor_id"], scope)
 
@@ -221,7 +238,9 @@ def build_monitors_router(db: Database) -> APIRouter:
         with db.tx() as conn:
             before, _scope, space = visible_monitor(conn, monitor_id, body.actor)
             if not may_edit(before, space, body.actor):
-                raise HTTPException(403, "only the person who set this up, or the space's owner, can change it")
+                raise HTTPException(
+                    403, "only the person who set this up, or the space's owner, can change it"
+                )
             stop_check(conn, monitor_id)
             m, scope, space = _editable(conn, monitor_id, body.actor)
             definition = clean_definition(body, old=m)
@@ -239,14 +258,17 @@ def build_monitors_router(db: Database) -> APIRouter:
                 enforce_epoch_on_existing=False,
             )
             people = clean_people(conn, m["space_id"], body.tell_people, m["created_by"])
-            new_cells = {(s["id"], f["id"]) for s in definition["subjects"] for f in definition["figures"]} - {
-                (s["id"], f["id"]) for s in m["subjects"] for f in m["figures"]
-            }
+            new_cells = {
+                (s["id"], f["id"]) for s in definition["subjects"] for f in definition["figures"]
+            } - {(s["id"], f["id"]) for s in m["subjects"] for f in m["figures"]}
             was_attention = m["state"] == "attention"
             m = update_definition(conn, m, definition, people)
             if was_attention:
                 settle_monitor_attention(
-                    conn, monitor_id, f"Updated by {principal_name(conn, body.actor)}", notify_users=(body.actor,)
+                    conn,
+                    monitor_id,
+                    f"Updated by {principal_name(conn, body.actor)}",
+                    notify_users=(body.actor,),
                 )
             if set(next_labels) - set(m["label_ids"] or []):
                 m = conn.execute(
@@ -257,8 +279,10 @@ def build_monitors_router(db: Database) -> APIRouter:
                     (next_labels, monitor_id),
                 ).fetchone()
             if body.restart:
-                conn.execute("update monitor set baseline_at = now(), tripped = '{}' where monitor_id = %s", (monitor_id,))
-            # One may have started in the moment before the lock; its result would be for the old definition.
+                conn.execute(
+                    "update monitor set baseline_at = now(), tripped = '{}' where monitor_id = %s",
+                    (monitor_id,),
+                )
             conn.execute(
                 "update monitor_check set status = 'cancelled', ended_at = now() where monitor_id = %s and status = 'running'",
                 (monitor_id,),
@@ -272,7 +296,9 @@ def build_monitors_router(db: Database) -> APIRouter:
         with db.tx() as conn:
             before, _scope, space = visible_monitor(conn, monitor_id, actor)
             if not may_edit(before, space, actor):
-                raise HTTPException(403, "only the person who set this up, or the space's owner, can delete it")
+                raise HTTPException(
+                    403, "only the person who set this up, or the space's owner, can delete it"
+                )
             conn.execute("select set_config('conclave.actor', %s, true)", (actor,))
             stop_check(conn, monitor_id)
             conn.execute("delete from monitor where monitor_id = %s", (monitor_id,))
@@ -291,7 +317,9 @@ def build_monitors_router(db: Database) -> APIRouter:
             conn.execute("select set_config('conclave.actor', %s, true)", (body.actor,))
             if action == "pause":
                 if not may_edit(before, space, body.actor):
-                    raise HTTPException(403, "only the person who set this up, or the space's owner, can pause it")
+                    raise HTTPException(
+                        403, "only the person who set this up, or the space's owner, can pause it"
+                    )
                 stop_check(conn, monitor_id)
             m, scope, space = visible_monitor(conn, monitor_id, body.actor, lock=True)
             if action in ("follow", "unfollow"):
@@ -317,7 +345,10 @@ def build_monitors_router(db: Database) -> APIRouter:
                 )
                 if was_running:
                     settle_monitor_attention(
-                        conn, monitor_id, f"Paused by {principal_name(conn, body.actor)}", notify_users=(body.actor,)
+                        conn,
+                        monitor_id,
+                        f"Paused by {principal_name(conn, body.actor)}",
+                        notify_users=(body.actor,),
                     )
             elif action in ("resume", "confirm"):
                 _start(conn, m, space, body.actor, first=action == "confirm")
@@ -329,10 +360,11 @@ def build_monitors_router(db: Database) -> APIRouter:
 
     def _start(conn, m: dict, space: dict, actor: str, *, first: bool) -> None:
         if m["state"] != ("confirm" if first else "paused"):
-            raise HTTPException(409, "it is already running" if m["state"] in ("watching", "attention") else "it can't start")
+            raise HTTPException(
+                409, "it is already running" if m["state"] in ("watching", "attention") else "it can't start"
+            )
         if space.get("archived_at") is not None:
             raise HTTPException(409, "this conversation is archived")
-        # The checks now depend on whoever started it, if the person before them has gone.
         run_as = actor if owner_gone(conn, m) else m["run_as"]
         m = conn.execute(
             """update monitor set state = 'watching', state_reason = '', run_as = %s, next_check_at = %s, fail_count = 0,
@@ -357,9 +389,11 @@ def build_monitors_router(db: Database) -> APIRouter:
         if not m["figures"]:
             raise HTTPException(409, "it waits for new documents, so there is nothing to check now")
         if checking(conn, m["monitor_id"]):
-            return  # the one under way will answer
+            return
         if checks_today(conn, m["monitor_id"]) >= m["daily_limit"]:
-            raise HTTPException(429, f"it has used its {m['daily_limit']} checks for today; raise the limit to check again")
+            raise HTTPException(
+                429, f"it has used its {m['daily_limit']} checks for today; raise the limit to check again"
+            )
         start_check(conn, m, "manual")
 
     def _share(conn, m: dict, space: dict) -> None:
@@ -374,7 +408,12 @@ def build_monitors_router(db: Database) -> APIRouter:
             space=space,
             actor=None,
             texts=extract_text_values(
-                {"title": m.get("title"), "subjects": m.get("subjects"), "figures": m.get("figures"), "notes": m.get("notes")}
+                {
+                    "title": m.get("title"),
+                    "subjects": m.get("subjects"),
+                    "figures": m.get("figures"),
+                    "notes": m.get("notes"),
+                }
             ),
             existing_label_ids=m["label_ids"],
             epoch=int(space["current_epoch"]),
@@ -392,7 +431,6 @@ def build_monitors_router(db: Database) -> APIRouter:
             (space["current_epoch"], scanned, m["monitor_id"]),
         )
 
-    # -------------------------------------------------------------- the filled-in form
     @router.post("/v1/spaces/{space_id}/monitor-drafts", status_code=201)
     def draft(space_id: str, body: DraftIn, _=EdgeOrCoreCaller) -> dict:
         from .content_guard import classify_and_check_room_content
@@ -411,7 +449,9 @@ def build_monitors_router(db: Database) -> APIRouter:
                 include_space_admission=True,
             )
             return draft_out(
-                start_draft(conn, space=space, scope=scope, request=body.request.strip(), message_id=body.message_id)
+                start_draft(
+                    conn, space=space, scope=scope, request=body.request.strip(), message_id=body.message_id
+                )
             )
 
     @router.get("/v1/spaces/{space_id}/monitor-drafts/{draft_id}")
@@ -420,17 +460,22 @@ def build_monitors_router(db: Database) -> APIRouter:
             scope, _space_row = viewer_in(conn, space_id, viewer)
             return draft_out(own_draft(conn, draft_id, scope, space_id))
 
-    # -------------------------------------------------------------- agents
     def _agent_task(conn, task_id: str, tool: str) -> tuple[dict, dict, Viewer]:
         task, space, floor, permitted = active_task(conn, task_id)
         denied = check_tool_policy_allowed(conn, task, space, tool)
         if denied:
             raise HTTPException(403, denied)
-        return task, space, Viewer(task["requested_by"], floor, frozenset(permitted), max_epoch=int(task["epoch"]))
+        return (
+            task,
+            space,
+            Viewer(task["requested_by"], floor, frozenset(permitted), max_epoch=int(task["epoch"])),
+        )
 
     def _read_other_material(conn, task: dict, *, besides: tuple[str, ...] = ()) -> bool:
         """The same test approvals use: has anything in this run's context come from outside the conversation?"""
-        return task_has_untrusted_reads(conn, task["root_task_id"], exempt_history=True, exclude_servers=besides)
+        return task_has_untrusted_reads(
+            conn, task["root_task_id"], exempt_history=True, exclude_servers=besides
+        )
 
     @router.post("/v1/tasks/{task_id}/monitors", status_code=201)
     def agent_create(task_id: str, body: AgentCreateIn, _=AgentsCaller) -> dict:
@@ -442,10 +487,14 @@ def build_monitors_router(db: Database) -> APIRouter:
                 raise HTTPException(403, "only a person in the conversation can ask for a monitor")
             definition = clean_definition(body)
             people = clean_people(conn, space["space_id"], body.tell_people, task["requested_by"])
-            made = body.call_id and conn.execute(
-                "select * from monitor where source_task_id = %s and source_call = %s", (task["root_task_id"], body.call_id)
-            ).fetchone()
-            if made:  # the same call again, after a lost reply
+            made = (
+                body.call_id
+                and conn.execute(
+                    "select * from monitor where source_task_id = %s and source_call = %s",
+                    (task["root_task_id"], body.call_id),
+                ).fetchone()
+            )
+            if made:
                 return {**_announce(made), "needs_confirmation": made["state"] == "confirm"}
             from .viewer_access import effective_thread_visibility
 
@@ -454,17 +503,30 @@ def build_monitors_router(db: Database) -> APIRouter:
                 conn, space, epoch=int(task["epoch"]), label_ids=_context_label_set(conn, task), task=task
             )
             m = create_monitor(
-                conn, space=space, definition=definition, tell_people=people, created_by=task["requested_by"],
-                epoch=eff_epoch, label_ids=labels, state="confirm" if wait else "watching",
-                source_task_id=task["root_task_id"], source_call=body.call_id,
-            )  # fmt: skip
+                conn,
+                space=space,
+                definition=definition,
+                tell_people=people,
+                created_by=task["requested_by"],
+                epoch=eff_epoch,
+                label_ids=labels,
+                state="confirm" if wait else "watching",
+                source_task_id=task["root_task_id"],
+                source_call=body.call_id,
+            )
             checked = [
-                (r.subject, r.figure, confirm(conn, task["root_task_id"], r.subject, {**r.model_dump(), "status": "found"}))
+                (
+                    r.subject,
+                    r.figure,
+                    confirm(conn, task["root_task_id"], r.subject, {**r.model_dump(), "status": "found"}),
+                )
                 for r in body.readings
             ]
             found = match_readings(definition, checked)
             start_from(conn, m, found, task_id=task["root_task_id"], epoch=eff_epoch, labels=labels)
-            m = conn.execute("select * from monitor where monitor_id = %s for update", (m["monitor_id"],)).fetchone()
+            m = conn.execute(
+                "select * from monitor where monitor_id = %s for update", (m["monitor_id"],)
+            ).fetchone()
             if not wait and len(found) < len(m["subjects"]) * len(m["figures"]):
                 start_check(conn, m, "first")
             out = summaries(conn, [m], {m["space_id"]: scope})[0]
@@ -475,15 +537,19 @@ def build_monitors_router(db: Database) -> APIRouter:
                 "needs_confirmation": wait,
                 "first_readings": [
                     {
-                        "subject": names[c["subject"]], "figure": names[c["figure"]], "value": c["shown"],
+                        "subject": names[c["subject"]],
+                        "figure": names[c["figure"]],
+                        "value": c["shown"],
                         "already_true": [conditions[b] for b in c["breached"]],
                     }
                     for c in out["latest"]
                 ],
                 "readings_not_confirmed": [
-                    {"subject": s, "figure": f, "problem": x.problem} for s, f, x in checked if x.status != "value"
+                    {"subject": s, "figure": f, "problem": x.problem}
+                    for s, f, x in checked
+                    if x.status != "value"
                 ],
-            }  # fmt: skip
+            }
 
     @router.get("/v1/tasks/{task_id}/monitors")
     def agent_list(task_id: str, _=AgentsCaller) -> dict:
@@ -502,15 +568,21 @@ def build_monitors_router(db: Database) -> APIRouter:
             for m, s in zip(rows, summaries(conn, rows, {space["space_id"]: scope}), strict=True):
                 names = {x["id"]: x["name"] for x in (*m["subjects"], *m["figures"])}
                 values = [
-                    f"{names[c['subject']]}: {names[c['figure']]} {c['shown'] or 'not available'}" for c in s["latest"]
+                    f"{names[c['subject']]}: {names[c['figure']]} {c['shown'] or 'not available'}"
+                    for c in s["latest"]
                 ]
                 labels = set(m["label_ids"]) | _reading_labels(conn, m, scope)
                 seen |= labels
                 _log_read(conn, task, m, sorted(labels), values)
                 out.append(
-                    {**_announce(m), "latest": values, "breaches": s["breaches"], "needs": s["state_reason"],
-                     "last_alert": s["last_alert"]["summary"] if s["last_alert"] else ""}
-                )  # fmt: skip
+                    {
+                        **_announce(m),
+                        "latest": values,
+                        "breaches": s["breaches"],
+                        "needs": s["state_reason"],
+                        "last_alert": s["last_alert"]["summary"] if s["last_alert"] else "",
+                    }
+                )
             return {"monitors": out, "label_ids": sorted(seen)}
 
     def _reading_labels(conn, m: dict, scope: Viewer) -> set[int]:
@@ -522,7 +594,12 @@ def build_monitors_router(db: Database) -> APIRouter:
         return {lid for r in rows for lid in r["label_ids"]}
 
     def _log_read(conn, task: dict, m: dict, labels: list[int], values: list[str]) -> None:
-        evidence = {"kind": "monitor", "title": m["name"], "text": "\n".join(values)[:4000], "untrusted": True}
+        evidence = {
+            "kind": "monitor",
+            "title": m["name"],
+            "text": "\n".join(values)[:4000],
+            "untrusted": True,
+        }
         log_reads(conn, task, "monitors", [(m["monitor_id"], labels, evidence)])
 
     @router.post("/v1/tasks/{task_id}/monitors/{monitor_id}/pause")
@@ -531,7 +608,8 @@ def build_monitors_router(db: Database) -> APIRouter:
         with db.tx() as conn:
             task, space, scope = _agent_task(conn, task_id, "monitors.pause")
             m = conn.execute(
-                "select * from monitor where monitor_id = %s and space_id = %s", (monitor_id, space["space_id"])
+                "select * from monitor where monitor_id = %s and space_id = %s",
+                (monitor_id, space["space_id"]),
             ).fetchone()
             if not m or not scope.may_read(m):
                 raise HTTPException(404, "no such monitor in this conversation")
@@ -539,7 +617,8 @@ def build_monitors_router(db: Database) -> APIRouter:
                 raise HTTPException(403, "only the person who set it up, or the space's owner, can pause it")
             if task["parent_task_id"] or _read_other_material(conn, task, besides=("monitors",)):
                 raise HTTPException(
-                    403, f"this answer has read other material, so the person must pause it themselves at {link_to(monitor_id)}"
+                    403,
+                    f"this answer has read other material, so the person must pause it themselves at {link_to(monitor_id)}",
                 )
             if m["state"] in ("watching", "attention"):
                 conn.execute("select set_config('conclave.actor', %s, true)", (task["requested_by"],))

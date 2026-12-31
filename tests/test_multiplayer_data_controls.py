@@ -69,9 +69,21 @@ def mp(cf):
             },
         )
     )
-    ok(s.post("/v1/groups", json={"group_id": g_excl, "display_name": "Conflicted Desk", "allow_release": False}))
-    ok(s.post("/v1/groups", json={"group_id": g_folder_a, "display_name": "Folder A", "allow_release": False}))
-    ok(s.post("/v1/groups", json={"group_id": g_folder_b, "display_name": "Folder B", "allow_release": False}))
+    ok(
+        s.post(
+            "/v1/groups", json={"group_id": g_excl, "display_name": "Conflicted Desk", "allow_release": False}
+        )
+    )
+    ok(
+        s.post(
+            "/v1/groups", json={"group_id": g_folder_a, "display_name": "Folder A", "allow_release": False}
+        )
+    )
+    ok(
+        s.post(
+            "/v1/groups", json={"group_id": g_folder_b, "display_name": "Folder B", "allow_release": False}
+        )
+    )
 
     alice = f"mp_alice_{tag}"
     bob = f"mp_bob_{tag}"
@@ -79,12 +91,31 @@ def mp(cf):
     dave = f"mp_dave_{tag}"
     admin = f"mp_admin_{tag}"
 
-    # Alice & Bob share team + Project Titan; Carol has team ONLY (not Titan); Dave has team + g_excl.
-    ok(s.post("/v1/principals", json={"principal_id": alice, "display_name": "Alice", "groups": [g_team, g_titan, g_folder_a]}))
-    ok(s.post("/v1/principals", json={"principal_id": bob, "display_name": "Bob", "groups": [g_team, g_titan, g_folder_b]}))
+    ok(
+        s.post(
+            "/v1/principals",
+            json={"principal_id": alice, "display_name": "Alice", "groups": [g_team, g_titan, g_folder_a]},
+        )
+    )
+    ok(
+        s.post(
+            "/v1/principals",
+            json={"principal_id": bob, "display_name": "Bob", "groups": [g_team, g_titan, g_folder_b]},
+        )
+    )
     ok(s.post("/v1/principals", json={"principal_id": carol, "display_name": "Carol", "groups": [g_team]}))
-    ok(s.post("/v1/principals", json={"principal_id": dave, "display_name": "Dave", "groups": [g_team, g_titan, g_excl]}))
-    ok(s.post("/v1/principals", json={"principal_id": admin, "display_name": "Admin", "groups": [g_team, g_titan]}))
+    ok(
+        s.post(
+            "/v1/principals",
+            json={"principal_id": dave, "display_name": "Dave", "groups": [g_team, g_titan, g_excl]},
+        )
+    )
+    ok(
+        s.post(
+            "/v1/principals",
+            json={"principal_id": admin, "display_name": "Admin", "groups": [g_team, g_titan]},
+        )
+    )
     cf.role(admin, "super_admin")
 
     yield {
@@ -107,12 +138,31 @@ def mp(cf):
         "dave": dave,
         "admin": admin,
     }
-    # Clear test DLP/MIP rules on teardown so no later tests in the session are affected.
-    s.post("/v1/groups", json={"group_id": g_titan, "display_name": "Project Titan", "allow_release": False, "dlp_patterns": [], "sensitivity_labels": []})
-    s.post("/v1/groups", json={"group_id": g_apex, "display_name": "Project Apex", "allow_release": False, "dlp_patterns": [], "sensitivity_labels": []})
+    s.post(
+        "/v1/groups",
+        json={
+            "group_id": g_titan,
+            "display_name": "Project Titan",
+            "allow_release": False,
+            "dlp_patterns": [],
+            "sensitivity_labels": [],
+        },
+    )
+    s.post(
+        "/v1/groups",
+        json={
+            "group_id": g_apex,
+            "display_name": "Project Apex",
+            "allow_release": False,
+            "dlp_patterns": [],
+            "sensitivity_labels": [],
+        },
+    )
 
 
-def _upload(s, space_id: str, who: str, *, name: str = "doc.pdf", text: str = "Clean text", sha: str = "", **extra):
+def _upload(
+    s, space_id: str, who: str, *, name: str = "doc.pdf", text: str = "Clean text", sha: str = "", **extra
+):
     return s.post(
         f"/v1/spaces/{space_id}/uploads",
         json={
@@ -133,42 +183,57 @@ def test_none_of_labels_and_multi_deal_barriers_end_to_end(mp):
     alice, bob, dave, admin = mp["alice"], mp["bob"], mp["dave"], mp["admin"]
     g_team, g_excl = mp["g_team"], mp["g_excl"]
 
-    # 1. Explicit deny (none_of) label: readable by Alice & Bob (who lack g_excl), NEVER by Dave (who holds g_excl).
     lid_excl = ok(
         p.post("/v1/labels:intern", json={"all_of": [g_team], "any_of": [], "none_of": [g_excl]}), 200
     )["label_id"]
-    assert ok(p.post("/v1/flow-check", json={"label_ids": [lid_excl], "readers": [alice, bob]}), 200)["allowed"] is True
-    assert ok(p.post("/v1/flow-check", json={"label_ids": [lid_excl], "readers": [alice, dave]}), 200)["allowed"] is False
+    assert (
+        ok(p.post("/v1/flow-check", json={"label_ids": [lid_excl], "readers": [alice, bob]}), 200)["allowed"]
+        is True
+    )
+    assert (
+        ok(p.post("/v1/flow-check", json={"label_ids": [lid_excl], "readers": [alice, dave]}), 200)["allowed"]
+        is False
+    )
 
-    # Declared division audience rejects none_of labels because future joiners could hold g_excl.
     div_sp = cf.space(alice, name="Team Div", kind="division", admission=[[g_team]])
     div_ep = ok(s.get(f"/v1/spaces/{div_sp}/epochs/1"), 200)
     assert lid_excl not in div_ep["permitted_label_ids"]
 
-    # 2. Multi-deal barriers: register conflict pair (deal_x <-> deal_y) and assign Alice TWO barriers [public, deal_x]
-    #    while Bob holds [public, deal_y] -> invite blocked even though both are 'public'!
     b_x, b_y = f"deal_x_{mp['tag']}", f"deal_y_{mp['tag']}"
     ok(s.post("/v1/barriers/conflicts", json={"actor": admin, "barrier_a": b_x, "barrier_b": b_y}), 200)
     ok(
         s.post(
             "/v1/principals",
-            json={"principal_id": alice, "display_name": "Alice", "barriers": ["public", b_x], "groups": [g_team, mp["g_titan"]]},
+            json={
+                "principal_id": alice,
+                "display_name": "Alice",
+                "barriers": ["public", b_x],
+                "groups": [g_team, mp["g_titan"]],
+            },
         )
     )
     ok(
         s.post(
             "/v1/principals",
-            json={"principal_id": bob, "display_name": "Bob", "barriers": ["public", b_y], "groups": [g_team, mp["g_titan"]]},
+            json={
+                "principal_id": bob,
+                "display_name": "Bob",
+                "barriers": ["public", b_y],
+                "groups": [g_team, mp["g_titan"]],
+            },
         )
     )
     assert set(ok(s.get(f"/v1/principals/{alice}"), 200)["barriers"]) == {"public", b_x}
 
     room = cf.space(alice, name="Multi-barrier Room", kind="private")
-    chk = ok(s.post("/v1/spaces/check-invite", json={"inviter": alice, "candidate": bob, "space_id": room}), 200)
+    chk = ok(
+        s.post("/v1/spaces/check-invite", json={"inviter": alice, "candidate": bob, "space_id": room}), 200
+    )
     assert chk["allowed"] is False
-    assert s.post(f"/v1/spaces/{room}/members", json={"principal_id": bob, "added_by": alice}).status_code == 403
+    assert (
+        s.post(f"/v1/spaces/{room}/members", json={"principal_id": bob, "added_by": alice}).status_code == 403
+    )
 
-    # 3. SCIM multi-barrier PATCH removes b_y from Bob -> invite succeeds, then batch add_barrier evicts Bob!
     scim_patch = ok(
         s.patch(
             f"/scim/v2/Users/{bob}",
@@ -179,7 +244,6 @@ def test_none_of_labels_and_multi_deal_barriers_end_to_end(mp):
     assert scim_patch["urn:conclave:params:scim:schemas:extension:1.0:User"]["barriers"] == ["public"]
     ok(s.post(f"/v1/spaces/{room}/members", json={"principal_id": bob, "added_by": alice}), 200)
 
-    # Batch ACL push: add conflicting barrier b_y back to Bob -> atomically evicts Bob and rotates epoch!
     batch_res = ok(
         s.post(
             "/v1/entitlements/batch",
@@ -197,32 +261,45 @@ def test_deal_bound_private_room_admission_and_revocation_eviction(mp):
     alice, bob, carol = mp["alice"], mp["bob"], mp["carol"]
     g_titan = mp["g_titan"]
 
-    # Carol (lacks g_titan) cannot create a Titan-bound private room.
     r_bad_create = s.post(
         "/v1/spaces",
         json={"kind": "private", "name": "Titan Room", "created_by": carol, "admission": [[g_titan]]},
     )
     assert r_bad_create.status_code == 403
 
-    # Alice creates a Titan-bound private room with Bob; Carol cannot be invited (check-invite + add_member blocked).
     room = ok(
         s.post(
             "/v1/spaces",
-            json={"kind": "private", "name": "Titan Deal Room", "created_by": alice, "members": [bob], "admission": [[g_titan]]},
+            json={
+                "kind": "private",
+                "name": "Titan Deal Room",
+                "created_by": alice,
+                "members": [bob],
+                "admission": [[g_titan]],
+            },
         ),
         200,
     )["space_id"]
-    chk = ok(s.post("/v1/spaces/check-invite", json={"inviter": alice, "candidate": carol, "space_id": room}), 200)
+    chk = ok(
+        s.post("/v1/spaces/check-invite", json={"inviter": alice, "candidate": carol, "space_id": room}), 200
+    )
     assert chk["allowed"] is False
-    assert s.post(f"/v1/spaces/{room}/members", json={"principal_id": carol, "added_by": alice}).status_code == 403
+    assert (
+        s.post(f"/v1/spaces/{room}/members", json={"principal_id": carol, "added_by": alice}).status_code
+        == 403
+    )
 
-    # Human upload & chat in the deal-bound private room automatically inherit the Titan admission label!
     up = ok(_upload(s, room, alice, name="memo.pdf", text="Clean deal memo"), 201)
     assert len(up["label_ids"]) == 1
-    msg = ok(s.post(f"/v1/spaces/{room}/messages", json={"author": alice, "kind": "chat", "body": {"text": "Ready to bid"}}), 200)
+    msg = ok(
+        s.post(
+            f"/v1/spaces/{room}/messages",
+            json={"author": alice, "kind": "chat", "body": {"text": "Ready to bid"}},
+        ),
+        200,
+    )
     assert msg["label_ids"] == up["label_ids"]
 
-    # Revoking g_titan from Bob via batch ACL push immediately evicts Bob from the deal-bound private room!
     ok(
         s.post(
             "/v1/entitlements/batch",
@@ -240,46 +317,81 @@ def test_content_classification_uploads_chat_comments_memories_diagrams_and_reup
     alice, bob, carol = mp["alice"], mp["bob"], mp["carol"]
     g_titan, g_folder_a, g_folder_b = mp["g_titan"], mp["g_folder_a"], mp["g_folder_b"]
 
-    # Room AB (Alice + Bob: BOTH hold g_titan); Room AC (Alice + Carol: Carol does NOT hold g_titan).
     room_ab = cf.space(alice, name="Titan AB", kind="private", members=[bob])
     room_ac = cf.space(alice, name="General AC", kind="private", members=[carol])
 
     tc = mp["titan_code"]
-    # 1. Human chat mentioning Project Titan:
-    #    - In Room AB -> ALLOWED and auto-stamped with g_titan label!
-    #    - In Room AC -> BLOCKED 403 neutral (never mentions 'titan' or 'carol')!
     ok_chat = ok(
-        s.post(f"/v1/spaces/{room_ab}/messages", json={"author": alice, "kind": "chat", "body": {"text": f"Update on Project {tc} bid"}}),
+        s.post(
+            f"/v1/spaces/{room_ab}/messages",
+            json={"author": alice, "kind": "chat", "body": {"text": f"Update on Project {tc} bid"}},
+        ),
         200,
     )
     assert len(ok_chat["label_ids"]) == 1
     titan_lid = ok_chat["label_ids"][0]
 
     blk_chat = s.post(
-        f"/v1/spaces/{room_ac}/messages", json={"author": alice, "kind": "chat", "body": {"text": f"Update on Project {tc} bid"}}
+        f"/v1/spaces/{room_ac}/messages",
+        json={"author": alice, "kind": "chat", "body": {"text": f"Update on Project {tc} bid"}},
     )
     assert blk_chat.status_code == 403
     assert "titan" not in blk_chat.text.lower() and "carol" not in blk_chat.text.lower()
 
-    # 2. MIP sensitivity labels (by name or GUID alias):
-    #    - Mapped label allowed in AB, blocked in AC; unmapped label fails closed everywhere!
     mip_ok = ok(
-        _upload(s, room_ab, alice, name="cim.pdf", text="Clean text", sensitivity_labels=[f"guid-titan-{mp['tag']}|Confidential - {tc}"]),
+        _upload(
+            s,
+            room_ab,
+            alice,
+            name="cim.pdf",
+            text="Clean text",
+            sensitivity_labels=[f"guid-titan-{mp['tag']}|Confidential - {tc}"],
+        ),
         201,
     )
     assert titan_lid in mip_ok["label_ids"]
-    assert _upload(s, room_ac, alice, name="cim2.pdf", text="Clean text", sensitivity_labels=[f"Confidential - {tc}"]).status_code == 403
-    assert _upload(s, room_ab, alice, name="unmapped.pdf", text="Clean text", sensitivity_labels=["Top Secret Unmapped"]).status_code == 403
+    assert (
+        _upload(
+            s, room_ac, alice, name="cim2.pdf", text="Clean text", sensitivity_labels=[f"Confidential - {tc}"]
+        ).status_code
+        == 403
+    )
+    assert (
+        _upload(
+            s,
+            room_ab,
+            alice,
+            name="unmapped.pdf",
+            text="Clean text",
+            sensitivity_labels=["Top Secret Unmapped"],
+        ).status_code
+        == 403
+    )
 
-    # 3. Network-folder source_any_of_groups:
-    #    Alice holds g_folder_a, Bob holds g_folder_b, Carol holds neither -> ALLOWED in AB (any_of), BLOCKED in AC!
-    fld_ok = ok(_upload(s, room_ab, alice, name="share.pdf", text="Folder doc", source_any_of_groups=[g_folder_a, g_folder_b]), 201)
+    fld_ok = ok(
+        _upload(
+            s,
+            room_ab,
+            alice,
+            name="share.pdf",
+            text="Folder doc",
+            source_any_of_groups=[g_folder_a, g_folder_b],
+        ),
+        201,
+    )
     assert len(fld_ok["label_ids"]) == 1
-    assert _upload(s, room_ac, alice, name="share2.pdf", text="Folder doc", source_any_of_groups=[g_folder_a, g_folder_b]).status_code == 403
+    assert (
+        _upload(
+            s,
+            room_ac,
+            alice,
+            name="share2.pdf",
+            text="Folder doc",
+            source_any_of_groups=[g_folder_a, g_folder_b],
+        ).status_code
+        == 403
+    )
 
-    # 4. Async background file-text reclassification:
-    #    Upload large deferred PDF into AC (clean filename/meta) -> background reader extracts Project Titan ->
-    #    artifact & upload message are IMMEDIATELY reclassified with titan_lid and hidden from Carol!
     pending = ok(_upload(s, room_ac, alice, name="large_scan.pdf", text_pending=True), 201)
     aid_pending = pending["artifact_id"]
     claimed = ok(s.post("/v1/file-text/claim", json={}), 200)["file"]
@@ -290,40 +402,63 @@ def test_content_classification_uploads_chat_comments_memories_diagrams_and_reup
     ok(
         s.post(
             f"/v1/file-text/{aid_pending}/sections",
-            json={"claim": claimed["claim"], "from_ord": 0, "sections": [{"page": 1, "text": f"Confidential Project {tc} valuation"}]},
+            json={
+                "claim": claimed["claim"],
+                "from_ord": 0,
+                "sections": [{"page": 1, "text": f"Confidential Project {tc} valuation"}],
+            },
         ),
         200,
     )
     ok(s.post(f"/v1/file-text/{aid_pending}/finish", json={"claim": claimed["claim"]}), 200)
-    # Alice still sees it; Carol can no longer preview, read text, or see the upload message!
     assert s.get(f"/v1/spaces/{room_ac}/uploads/{aid_pending}", params={"viewer": alice}).status_code == 200
     assert s.get(f"/v1/spaces/{room_ac}/uploads/{aid_pending}", params={"viewer": carol}).status_code == 404
     carol_msgs = ok(s.get(f"/v1/spaces/{room_ac}/messages", params={"viewer": carol}), 200)
     assert all(m["message_id"] != pending["message_id"] for m in carol_msgs)
 
-    # 5. Pre-join re-upload bypass closed:
-    #    Alice uploads a Titan-labeled file (by explicit label_groups) in epoch 1 of AB -> Carol joins at epoch 2 ->
-    #    Alice tries to re-upload the EXACT same sha256 WITHOUT label_groups (or text_pending=True) -> BLOCKED 403!
     sha_secret = f"sha256:{uuid.uuid4().hex}"
-    ok(_upload(s, room_ab, alice, name="model.pdf", text="Clean numbers only", sha=sha_secret, label_groups=[g_titan]), 201)
+    ok(
+        _upload(
+            s,
+            room_ab,
+            alice,
+            name="model.pdf",
+            text="Clean numbers only",
+            sha=sha_secret,
+            label_groups=[g_titan],
+        ),
+        201,
+    )
     ok(s.post(f"/v1/spaces/{room_ab}/members", json={"principal_id": carol, "added_by": alice}), 200)
-    reup = _upload(s, room_ab, alice, name="model-copy.pdf", text="Clean numbers only", sha=sha_secret, text_pending=True)
+    reup = _upload(
+        s, room_ab, alice, name="model-copy.pdf", text="Clean numbers only", sha=sha_secret, text_pending=True
+    )
     assert reup.status_code == 403
 
-    # 6. Document comments, manual memories, and diagrams screen against group DLP rules too!
-    clean_art = ok(_upload(s, room_ac, alice, name="clean.pdf", text="General industry note"), 201)["artifact_id"]
-    assert s.post(
-        f"/v1/spaces/{room_ac}/artifacts/{clean_art}/comments",
-        json={"author": alice, "body": f"Compare this with Project {tc}"},
-    ).status_code == 403
-    assert s.post(
-        f"/v1/spaces/{room_ac}/memories",
-        json={"created_by": alice, "title": "Deal memo", "body": f"Project {tc} target price is $500M"},
-    ).status_code == 403
-    assert s.post(
-        f"/v1/spaces/{room_ac}/diagrams",
-        json={"created_by": alice, "title": f"Project {tc} Org Chart"},
-    ).status_code == 403
+    clean_art = ok(_upload(s, room_ac, alice, name="clean.pdf", text="General industry note"), 201)[
+        "artifact_id"
+    ]
+    assert (
+        s.post(
+            f"/v1/spaces/{room_ac}/artifacts/{clean_art}/comments",
+            json={"author": alice, "body": f"Compare this with Project {tc}"},
+        ).status_code
+        == 403
+    )
+    assert (
+        s.post(
+            f"/v1/spaces/{room_ac}/memories",
+            json={"created_by": alice, "title": "Deal memo", "body": f"Project {tc} target price is $500M"},
+        ).status_code
+        == 403
+    )
+    assert (
+        s.post(
+            f"/v1/spaces/{room_ac}/diagrams",
+            json={"created_by": alice, "title": f"Project {tc} Org Chart"},
+        ).status_code
+        == 403
+    )
 
 
 def test_governed_same_room_promote_for_artifact_thread_memory_grid_and_blocks(mp):
@@ -331,22 +466,41 @@ def test_governed_same_room_promote_for_artifact_thread_memory_grid_and_blocks(m
     alice, bob, carol = mp["alice"], mp["bob"], mp["carol"]
 
     room = cf.space(alice, name="Promote Room", kind="private", members=[bob])
-    # Epoch 1: create clean file, restricted Titan file, clean thread (root + reply), clean memory, and clean review grid.
-    clean_art = ok(_upload(s, room, alice, name="public_terms.pdf", text="Leverage covenant is 4.5x"), 201)["artifact_id"]
-    titan_art = ok(_upload(s, room, alice, name="titan_terms.pdf", text=f"Project {mp['titan_code']} confidential terms"), 201)["artifact_id"]
-    root_msg = ok(s.post(f"/v1/spaces/{room}/messages", json={"author": alice, "kind": "chat", "body": {"text": "Kickoff thread"}}), 200)["message_id"]
+    clean_art = ok(_upload(s, room, alice, name="public_terms.pdf", text="Leverage covenant is 4.5x"), 201)[
+        "artifact_id"
+    ]
+    titan_art = ok(
+        _upload(
+            s, room, alice, name="titan_terms.pdf", text=f"Project {mp['titan_code']} confidential terms"
+        ),
+        201,
+    )["artifact_id"]
+    root_msg = ok(
+        s.post(
+            f"/v1/spaces/{room}/messages",
+            json={"author": alice, "kind": "chat", "body": {"text": "Kickoff thread"}},
+        ),
+        200,
+    )["message_id"]
     reply_msg = ok(
         s.post(
             f"/v1/spaces/{room}/messages",
-            json={"author": bob, "kind": "chat", "thread_root_id": root_msg, "body": {"text": "Agreed on 4.5x"}},
+            json={
+                "author": bob,
+                "kind": "chat",
+                "thread_root_id": root_msg,
+                "body": {"text": "Agreed on 4.5x"},
+            },
         ),
         200,
     )["message_id"]
     clean_mem = ok(
-        s.post(f"/v1/spaces/{room}/memories", json={"created_by": alice, "title": "Covenant", "body": "Leverage cap 4.5x"}),
+        s.post(
+            f"/v1/spaces/{room}/memories",
+            json={"created_by": alice, "title": "Covenant", "body": "Leverage cap 4.5x"},
+        ),
         200,
     )["memory_id"]
-    # Create a review grid over clean_art and seed an agent answer so we test append-only grid_answer promotion too!
     grid = ok(
         s.post(
             f"/v1/spaces/{room}/grids",
@@ -364,7 +518,6 @@ def test_governed_same_room_promote_for_artifact_thread_memory_grid_and_blocks(m
     grid_rows = ok(s.get(f"/v1/grids/{grid_id}/rows", params={"viewer": alice}), 200)["rows"]
     row_id = grid_rows[0]["row_id"]
     col_id = grid_meta["columns"][0]["column_id"]
-    # Add a human correction answer in epoch 1 (appends an immutable grid_answer row).
     ok(
         s.post(
             f"/v1/grids/{grid_id}/cells/{row_id}/{col_id}",
@@ -373,46 +526,72 @@ def test_governed_same_room_promote_for_artifact_thread_memory_grid_and_blocks(m
         200,
     )
 
-    # Epoch 2: Carol (lacks g_titan) joins -> ALL epoch-1 items are initially invisible to Carol!
     ok(s.post(f"/v1/spaces/{room}/members", json={"principal_id": carol, "added_by": alice}), 200)
     assert s.get(f"/v1/spaces/{room}/uploads/{clean_art}", params={"viewer": carol}).status_code == 404
     assert s.get(f"/v1/spaces/{room}/messages/{root_msg}", params={"viewer": carol}).status_code == 404
     assert s.get(f"/v1/grids/{grid_id}", params={"viewer": carol}).status_code == 404
     assert ok(s.get(f"/v1/spaces/{room}/memories", params={"viewer": carol}), 200) == []
 
-    # 1. Promoting Titan-labeled artifact MUST be blocked with neutral 403!
-    blk = s.post(f"/v1/spaces/{room}/promote", json={"actor": alice, "kind": "artifact", "item_id": titan_art})
+    blk = s.post(
+        f"/v1/spaces/{room}/promote", json={"actor": alice, "kind": "artifact", "item_id": titan_art}
+    )
     assert blk.status_code == 403
     assert blk.json()["detail"]["error"] == "promote_blocked"
     assert "titan" not in blk.text.lower() and "carol" not in blk.text.lower()
     assert s.get(f"/v1/spaces/{room}/uploads/{titan_art}", params={"viewer": carol}).status_code == 404
 
-    # 2. Promoting clean artifact, thread, memory, and grid ALL succeed & become visible to Carol!
-    p_art = ok(s.post(f"/v1/spaces/{room}/promote", json={"actor": alice, "kind": "artifact", "item_id": clean_art}), 200)
+    p_art = ok(
+        s.post(f"/v1/spaces/{room}/promote", json={"actor": alice, "kind": "artifact", "item_id": clean_art}),
+        200,
+    )
     assert p_art["promoted"] is True and p_art["epoch"] == 2
     assert s.get(f"/v1/spaces/{room}/uploads/{clean_art}", params={"viewer": carol}).status_code == 200
-    # Idempotent second call reports already_current=True
-    assert ok(s.post(f"/v1/spaces/{room}/promote", json={"actor": alice, "kind": "artifact", "item_id": clean_art}), 200)["already_current"] is True
+    assert (
+        ok(
+            s.post(
+                f"/v1/spaces/{room}/promote", json={"actor": alice, "kind": "artifact", "item_id": clean_art}
+            ),
+            200,
+        )["already_current"]
+        is True
+    )
 
-    # Promoting a reply directly before its root returns 409; promoting the thread promotes both root & reply!
-    assert s.post(f"/v1/spaces/{room}/promote", json={"actor": alice, "kind": "message", "item_id": reply_msg}).status_code == 409
-    p_thr = ok(s.post(f"/v1/spaces/{room}/promote", json={"actor": alice, "kind": "thread", "item_id": root_msg}), 200)
+    assert (
+        s.post(
+            f"/v1/spaces/{room}/promote", json={"actor": alice, "kind": "message", "item_id": reply_msg}
+        ).status_code
+        == 409
+    )
+    p_thr = ok(
+        s.post(f"/v1/spaces/{room}/promote", json={"actor": alice, "kind": "thread", "item_id": root_msg}),
+        200,
+    )
     assert p_thr["promoted"] is True and p_thr["promoted_count"] >= 2
     assert s.get(f"/v1/spaces/{room}/messages/{root_msg}", params={"viewer": carol}).status_code == 200
     assert s.get(f"/v1/spaces/{room}/messages/{reply_msg}", params={"viewer": carol}).status_code == 200
 
-    p_mem = ok(s.post(f"/v1/spaces/{room}/promote", json={"actor": alice, "kind": "memory", "item_id": clean_mem}), 200)
+    p_mem = ok(
+        s.post(f"/v1/spaces/{room}/promote", json={"actor": alice, "kind": "memory", "item_id": clean_mem}),
+        200,
+    )
     assert p_mem["promoted"] is True
-    assert any(m["memory_id"] == clean_mem for m in ok(s.get(f"/v1/spaces/{room}/memories", params={"viewer": carol}), 200))
+    assert any(
+        m["memory_id"] == clean_mem
+        for m in ok(s.get(f"/v1/spaces/{room}/memories", params={"viewer": carol}), 200)
+    )
 
-    p_grid = ok(s.post(f"/v1/spaces/{room}/promote", json={"actor": alice, "kind": "grid", "item_id": grid_id}), 200)
+    p_grid = ok(
+        s.post(f"/v1/spaces/{room}/promote", json={"actor": alice, "kind": "grid", "item_id": grid_id}), 200
+    )
     assert p_grid["promoted"] is True
     ok(s.get(f"/v1/grids/{grid_id}", params={"viewer": carol}), 200)
     carol_rows = ok(s.get(f"/v1/grids/{grid_id}/rows", params={"viewer": carol}), 200)["rows"]
     assert carol_rows[0]["cells"][col_id]["text"] == "4.5x max"
 
-    # WORM audit trail recorded all promotions!
-    audits = cf.sql("select record_id from audit_event where stream = 'room_promote' and record_id = any(%s)", [clean_art, root_msg, clean_mem, grid_id])
+    audits = cf.sql(
+        "select record_id from audit_event where stream = 'room_promote' and record_id = any(%s)",
+        [clean_art, root_msg, clean_mem, grid_id],
+    )
     assert {r["record_id"] for r in audits} == {clean_art, root_msg, clean_mem, grid_id}
 
 
@@ -428,8 +607,16 @@ def test_custom_mcp_connector_label_groups_and_shared_room_user_oauth_controls(m
                 "role": "lead",
                 "version": 0,
                 "tools": [
-                    "store1.*", "docs.*", "crm.*", "actions.*", "sandbox.*",
-                    "artifacts.*", "memory.*", "history.*", "room_files.*", "skills.*",
+                    "store1.*",
+                    "docs.*",
+                    "crm.*",
+                    "actions.*",
+                    "sandbox.*",
+                    "artifacts.*",
+                    "memory.*",
+                    "history.*",
+                    "room_files.*",
+                    "skills.*",
                 ],
                 "description": "lead",
             },
@@ -439,7 +626,6 @@ def test_custom_mcp_connector_label_groups_and_shared_room_user_oauth_controls(m
     room_ac = cf.space(alice, name="MCP AC", kind="private", members=[carol])
     div_sp = cf.space(alice, name="MCP Div", kind="division", admission=[[g_team]])
 
-    # 1. bearer_secret connector with label_groups=[g_titan]:
     srv_titan = f"erp_{mp['tag']}"
     ok(
         s.post(
@@ -456,29 +642,59 @@ def test_custom_mcp_connector_label_groups_and_shared_room_user_oauth_controls(m
         ),
         200,
     )
-    ok(s.put(f"/v1/connectors/{srv_titan}/secret", json={"actor": admin, "token": "titan-erp-bearer-secret-9999"}), 200)
+    ok(
+        s.put(
+            f"/v1/connectors/{srv_titan}/secret",
+            json={"actor": admin, "token": "titan-erp-bearer-secret-9999"},
+        ),
+        200,
+    )
     try:
-        # Allowed in room_ab (both hold g_titan); excluded from scope in room_ac (Carol lacks g_titan)!
         t_ab = cf.task(room_ab, alice)
         t_ac = cf.task(room_ac, alice)
         assert f"{srv_titan}.*" in t_ab["scope"]
         assert f"{srv_titan}.*" not in t_ac["scope"]
-        assert b.post("/v1/task-tokens", json={"task_id": t_ab["task_id"], "tool": f"{srv_titan}.list"}).status_code == 200
-        # Secret fetch with task_id enforces connector label_groups against task epoch!
-        assert ok(s.get(f"/v1/internal/connector-secrets/{srv_titan}", params={"task_id": t_ab["task_id"]}), 200)["configured"] is True
-        sec_ac = ok(s.get(f"/v1/internal/connector-secrets/{srv_titan}", params={"task_id": t_ac["task_id"]}), 200)
+        assert (
+            b.post(
+                "/v1/task-tokens", json={"task_id": t_ab["task_id"], "tool": f"{srv_titan}.list"}
+            ).status_code
+            == 200
+        )
+        assert (
+            ok(
+                s.get(f"/v1/internal/connector-secrets/{srv_titan}", params={"task_id": t_ab["task_id"]}), 200
+            )["configured"]
+            is True
+        )
+        sec_ac = ok(
+            s.get(f"/v1/internal/connector-secrets/{srv_titan}", params={"task_id": t_ac["task_id"]}), 200
+        )
         assert sec_ac["configured"] is False and sec_ac["blocked_reason"] == "connector_label_not_permitted"
-        # Recording a read on srv_titan automatically stamps g_titan label!
-        ok(s.post(f"/v1/tasks/{t_ab['task_id']}/reads", json={"server": srv_titan, "items": [{"object_ref": "inv-1"}]}), 200)
+        ok(
+            s.post(
+                f"/v1/tasks/{t_ab['task_id']}/reads",
+                json={"server": srv_titan, "items": [{"object_ref": "inv-1"}]},
+            ),
+            200,
+        )
         t_ab_labels = ok(s.get(f"/v1/tasks/{t_ab['task_id']}/label-set"), 200)["label_ids"]
-        assert ok(mp["p"].post("/v1/flow-check", json={"label_ids": t_ab_labels, "readers": [carol]}), 200)["allowed"] is False
-        assert ok(mp["p"].post("/v1/flow-check", json={"label_ids": t_ab_labels, "readers": [alice, bob]}), 200)["allowed"] is True
+        assert (
+            ok(mp["p"].post("/v1/flow-check", json={"label_ids": t_ab_labels, "readers": [carol]}), 200)[
+                "allowed"
+            ]
+            is False
+        )
+        assert (
+            ok(mp["p"].post("/v1/flow-check", json={"label_ids": t_ab_labels, "readers": [alice, bob]}), 200)[
+                "allowed"
+            ]
+            is True
+        )
         ok(s.post(f"/v1/tasks/{t_ab['task_id']}/status", json={"status": "cancelled"}), 200)
         ok(s.post(f"/v1/tasks/{t_ac['task_id']}/status", json={"status": "cancelled"}), 200)
     finally:
         s.delete(f"/v1/connectors/{srv_titan}", params={"actor": admin})
 
-    # 2. user_oauth with allow_shared_room_reads=True (requires read_only + explicit read_only_tools — P2-C1):
     srv_oauth = f"oauth_{mp['tag']}"
     assert (
         s.post(
@@ -513,44 +729,97 @@ def test_custom_mcp_connector_label_groups_and_shared_room_user_oauth_controls(m
         200,
     )
     try:
-        ok(s.put(f"/v1/connectors/{srv_oauth}/user-secret", json={"actor": alice, "token": "alice-oauth-tok-1234567890"}), 200)
-
-        # (a) Division space is ALWAYS blocked even when allow_shared_room_reads=True!
-        t_div = cf.task(div_sp, alice)
-        res_div = ok(
-            s.get(f"/v1/internal/connector-user-secrets/{srv_oauth}", params={"task_id": t_div["task_id"], "principal_id": alice}),
+        ok(
+            s.put(
+                f"/v1/connectors/{srv_oauth}/user-secret",
+                json={"actor": alice, "token": "alice-oauth-tok-1234567890"},
+            ),
             200,
         )
-        assert res_div["configured"] is False and res_div["blocked_reason"] == "shared_room_oauth_requires_private_room"
-        assert b.post("/v1/task-tokens", json={"task_id": t_div["task_id"], "tool": f"{srv_oauth}.list"}).status_code == 403
+
+        t_div = cf.task(div_sp, alice)
+        res_div = ok(
+            s.get(
+                f"/v1/internal/connector-user-secrets/{srv_oauth}",
+                params={"task_id": t_div["task_id"], "principal_id": alice},
+            ),
+            200,
+        )
+        assert (
+            res_div["configured"] is False
+            and res_div["blocked_reason"] == "shared_room_oauth_requires_private_room"
+        )
+        assert (
+            b.post(
+                "/v1/task-tokens", json={"task_id": t_div["task_id"], "tool": f"{srv_oauth}.list"}
+            ).status_code
+            == 403
+        )
         ok(s.post(f"/v1/tasks/{t_div['task_id']}/status", json={"status": "cancelled"}), 200)
 
-        # (b) Private room AB: blocked while Bob hasn't connected his token!
         t_priv = cf.task(room_ab, alice)
         res_one = ok(
-            s.get(f"/v1/internal/connector-user-secrets/{srv_oauth}", params={"task_id": t_priv["task_id"], "principal_id": alice}),
+            s.get(
+                f"/v1/internal/connector-user-secrets/{srv_oauth}",
+                params={"task_id": t_priv["task_id"], "principal_id": alice},
+            ),
             200,
         )
         assert res_one["configured"] is False and res_one["blocked_reason"] == "all_members_must_connect"
-        assert b.post("/v1/task-tokens", json={"task_id": t_priv["task_id"], "tool": f"{srv_oauth}.list"}).status_code == 403
+        assert (
+            b.post(
+                "/v1/task-tokens", json={"task_id": t_priv["task_id"], "tool": f"{srv_oauth}.list"}
+            ).status_code
+            == 403
+        )
 
-        # (c) Bob connects valid token -> succeeds & returns tokens_by_member for BOTH Alice and Bob!
-        ok(s.put(f"/v1/connectors/{srv_oauth}/user-secret", json={"actor": bob, "token": "bob-oauth-tok-0987654321"}), 200)
+        ok(
+            s.put(
+                f"/v1/connectors/{srv_oauth}/user-secret",
+                json={"actor": bob, "token": "bob-oauth-tok-0987654321"},
+            ),
+            200,
+        )
         res_both = ok(
-            s.get(f"/v1/internal/connector-user-secrets/{srv_oauth}", params={"task_id": t_priv["task_id"], "principal_id": alice}),
+            s.get(
+                f"/v1/internal/connector-user-secrets/{srv_oauth}",
+                params={"task_id": t_priv["task_id"], "principal_id": alice},
+            ),
             200,
         )
         assert res_both["configured"] is True
-        assert res_both["tokens_by_member"] == {alice: "alice-oauth-tok-1234567890", bob: "bob-oauth-tok-0987654321"}
-        assert b.post("/v1/task-tokens", json={"task_id": t_priv["task_id"], "tool": f"{srv_oauth}.list"}).status_code == 200
+        assert res_both["tokens_by_member"] == {
+            alice: "alice-oauth-tok-1234567890",
+            bob: "bob-oauth-tok-0987654321",
+        }
+        assert (
+            b.post(
+                "/v1/task-tokens", json={"task_id": t_priv["task_id"], "tool": f"{srv_oauth}.list"}
+            ).status_code
+            == 200
+        )
 
-        # (d) Recording a read on srv_oauth in private room AB stamps any_of=[user:alice, user:bob] -> blocked for Carol!
-        ok(s.post(f"/v1/tasks/{t_priv['task_id']}/reads", json={"server": srv_oauth, "items": [{"object_ref": "mail-1"}]}), 200)
+        ok(
+            s.post(
+                f"/v1/tasks/{t_priv['task_id']}/reads",
+                json={"server": srv_oauth, "items": [{"object_ref": "mail-1"}]},
+            ),
+            200,
+        )
         oauth_lids = ok(s.get(f"/v1/tasks/{t_priv['task_id']}/label-set"), 200)["label_ids"]
-        assert ok(mp["p"].post("/v1/flow-check", json={"label_ids": oauth_lids, "readers": [alice, bob]}), 200)["allowed"] is True
-        assert ok(mp["p"].post("/v1/flow-check", json={"label_ids": oauth_lids, "readers": [carol]}), 200)["allowed"] is False
+        assert (
+            ok(mp["p"].post("/v1/flow-check", json={"label_ids": oauth_lids, "readers": [alice, bob]}), 200)[
+                "allowed"
+            ]
+            is True
+        )
+        assert (
+            ok(mp["p"].post("/v1/flow-check", json={"label_ids": oauth_lids, "readers": [carol]}), 200)[
+                "allowed"
+            ]
+            is False
+        )
 
-        # (e) If Bob's token expires -> blocked immediately!
         expired_at = (datetime.now(UTC) - timedelta(minutes=2)).isoformat()
         ok(
             s.put(
@@ -560,7 +829,10 @@ def test_custom_mcp_connector_label_groups_and_shared_room_user_oauth_controls(m
             200,
         )
         res_exp = ok(
-            s.get(f"/v1/internal/connector-user-secrets/{srv_oauth}", params={"task_id": t_priv["task_id"], "principal_id": alice}),
+            s.get(
+                f"/v1/internal/connector-user-secrets/{srv_oauth}",
+                params={"task_id": t_priv["task_id"], "principal_id": alice},
+            ),
             200,
         )
         assert res_exp["configured"] is False and res_exp["blocked_reason"] == "all_members_must_connect"
@@ -576,24 +848,71 @@ def test_audit_regressions_barriers_sync_none_of_and_probing(mp):
     g_team, g_titan, g_excl = mp["g_team"], mp["g_titan"], mp["g_excl"]
     tag = mp["tag"]
 
-    # P1-C1 & P1-H9: Creating with scalar barrier 'private' then adding 'deal_a' keeps BOTH, and removing 'private' works!
     p_wall = f"mp_wall_{tag}"
-    ok(s.post("/v1/principals", json={"principal_id": p_wall, "display_name": "Wall User", "barrier": "private", "groups": [g_team]}))
-    ok(s.post("/v1/entitlements/batch", json={"events": [{"principal_id": p_wall, "barrier": f"deal_a_{tag}", "op": "add_barrier"}]}), 200)
+    ok(
+        s.post(
+            "/v1/principals",
+            json={
+                "principal_id": p_wall,
+                "display_name": "Wall User",
+                "barrier": "private",
+                "groups": [g_team],
+            },
+        )
+    )
+    ok(
+        s.post(
+            "/v1/entitlements/batch",
+            json={"events": [{"principal_id": p_wall, "barrier": f"deal_a_{tag}", "op": "add_barrier"}]},
+        ),
+        200,
+    )
     assert set(ok(s.get(f"/v1/principals/{p_wall}"), 200)["barriers"]) == {"private", f"deal_a_{tag}"}
-    # Still blocked from joining a public-barrier room!
     p_pub = f"mp_pub_{tag}"
-    ok(s.post("/v1/principals", json={"principal_id": p_pub, "display_name": "Public User", "barrier": "public", "groups": [g_team]}))
+    ok(
+        s.post(
+            "/v1/principals",
+            json={
+                "principal_id": p_pub,
+                "display_name": "Public User",
+                "barrier": "public",
+                "groups": [g_team],
+            },
+        )
+    )
     pub_room = cf.space(p_pub, name="Public Wall Check", kind="private")
-    assert s.post(f"/v1/spaces/{pub_room}/members", json={"principal_id": p_wall, "added_by": p_pub}).status_code == 403
-    # Removing 'private' actually removes it!
-    ok(s.post("/v1/entitlements/batch", json={"events": [{"principal_id": p_wall, "barrier": "private", "op": "remove_barrier"}]}), 200)
+    assert (
+        s.post(f"/v1/spaces/{pub_room}/members", json={"principal_id": p_wall, "added_by": p_pub}).status_code
+        == 403
+    )
+    ok(
+        s.post(
+            "/v1/entitlements/batch",
+            json={"events": [{"principal_id": p_wall, "barrier": "private", "op": "remove_barrier"}]},
+        ),
+        200,
+    )
     assert set(ok(s.get(f"/v1/principals/{p_wall}"), 200)["barriers"]) == {f"deal_a_{tag}"}
 
-    # P1-C2: Entra sync and SCIM PUT/PATCH NEVER wipe acl_push deal barriers; SCIM PATCH add/remove are accurate!
     p_sync = f"mp_sync_{tag}"
-    ok(s.post("/v1/principals", json={"principal_id": p_sync, "display_name": "Sync User", "barrier": "private", "groups": [g_team]}))
-    ok(s.post("/v1/entitlements/batch", json={"events": [{"principal_id": p_sync, "barrier": f"zdeal_{tag}", "op": "add_barrier"}]}), 200)
+    ok(
+        s.post(
+            "/v1/principals",
+            json={
+                "principal_id": p_sync,
+                "display_name": "Sync User",
+                "barrier": "private",
+                "groups": [g_team],
+            },
+        )
+    )
+    ok(
+        s.post(
+            "/v1/entitlements/batch",
+            json={"events": [{"principal_id": p_sync, "barrier": f"zdeal_{tag}", "op": "add_barrier"}]},
+        ),
+        200,
+    )
     assert set(ok(s.get(f"/v1/principals/{p_sync}"), 200)["barriers"]) == {"private", f"zdeal_{tag}"}
     ok(
         s.post(
@@ -611,7 +930,6 @@ def test_audit_regressions_barriers_sync_none_of_and_probing(mp):
         200,
     )
     assert set(ok(s.get(f"/v1/principals/{p_sync}"), 200)["barriers"]) == {"private", f"zdeal_{tag}"}
-    # SCIM PATCH add adds without wiping; SCIM PATCH remove removes ONLY the named barrier!
     ok(
         s.patch(
             f"/scim/v2/Users/{p_sync}",
@@ -619,7 +937,11 @@ def test_audit_regressions_barriers_sync_none_of_and_probing(mp):
         ),
         200,
     )
-    assert set(ok(s.get(f"/v1/principals/{p_sync}"), 200)["barriers"]) == {"private", f"zdeal_{tag}", f"scim_x_{tag}"}
+    assert set(ok(s.get(f"/v1/principals/{p_sync}"), 200)["barriers"]) == {
+        "private",
+        f"zdeal_{tag}",
+        f"scim_x_{tag}",
+    }
     ok(
         s.patch(
             f"/scim/v2/Users/{p_sync}",
@@ -629,16 +951,15 @@ def test_audit_regressions_barriers_sync_none_of_and_probing(mp):
     )
     assert set(ok(s.get(f"/v1/principals/{p_sync}"), 200)["barriers"]) == {"private", f"zdeal_{tag}"}
 
-    # P1-M: Self-conflicting barriers on the same person are rejected 409!
-    assert (
-        s.post(
-            "/v1/principals",
-            json={"principal_id": f"mp_selfc_{tag}", "display_name": "Self Conflict", "barriers": ["public", "private"]},
-        ).status_code
-        in (400, 409)
-    )
+    assert s.post(
+        "/v1/principals",
+        json={
+            "principal_id": f"mp_selfc_{tag}",
+            "display_name": "Self Conflict",
+            "barriers": ["public", "private"],
+        },
+    ).status_code in (400, 409)
 
-    # P1-M: Repeated batch no-ops do NOT bump room epoch or cancel running tasks!
     ok(
         s.post(
             "/v1/agent-definitions",
@@ -646,8 +967,16 @@ def test_audit_regressions_barriers_sync_none_of_and_probing(mp):
                 "role": "lead",
                 "version": 0,
                 "tools": [
-                    "store1.*", "docs.*", "crm.*", "actions.*", "sandbox.*",
-                    "artifacts.*", "memory.*", "history.*", "room_files.*", "skills.*",
+                    "store1.*",
+                    "docs.*",
+                    "crm.*",
+                    "actions.*",
+                    "sandbox.*",
+                    "artifacts.*",
+                    "memory.*",
+                    "history.*",
+                    "room_files.*",
+                    "skills.*",
                 ],
                 "description": "lead",
             },
@@ -672,8 +1001,9 @@ def test_audit_regressions_barriers_sync_none_of_and_probing(mp):
     assert ok(s.get(f"/v1/tasks/{t_noop['task_id']}"), 200)["status"] == "running"
     ok(s.post(f"/v1/tasks/{t_noop['task_id']}/status", json={"status": "cancelled"}), 200)
 
-    # P1-H7: Gaining a none_of excluded group triggers revocation and cancels running tasks!
-    lid_excl = ok(p.post("/v1/labels:intern", json={"all_of": [g_team], "any_of": [], "none_of": [g_excl]}), 200)["label_id"]
+    lid_excl = ok(
+        p.post("/v1/labels:intern", json={"all_of": [g_team], "any_of": [], "none_of": [g_excl]}), 200
+    )["label_id"]
     assert lid_excl > 0
     excl_room = cf.space(alice, name="Excl Revoke Room", kind="private", members=[bob])
     t_excl = cf.task(excl_room, alice)
@@ -681,17 +1011,24 @@ def test_audit_regressions_barriers_sync_none_of_and_probing(mp):
     assert ok(s.get(f"/v1/tasks/{t_excl['task_id']}"), 200)["status"] == "cancelled"
     ok(s.post("/v1/entitlements/events", json={"principal_id": bob, "group_id": g_excl, "op": "remove"}), 200)
 
-    # P1-H5 & L1 & P1-H8: Non-compliance Carol cannot probe g_titan via [[g_team], [g_titan]];
-    # unknown and unheld admission groups return identical neutral 403 responses;
-    # strict private room rejects multi-alt admission; strict division still accepts clean uploads!
     r_unheld = s.post(
         "/v1/spaces",
-        json={"kind": "private", "name": "Probe Room", "created_by": carol, "admission": [[g_team], [g_titan]]},
+        json={
+            "kind": "private",
+            "name": "Probe Room",
+            "created_by": carol,
+            "admission": [[g_team], [g_titan]],
+        },
     )
     assert r_unheld.status_code == 403
     r_unk = s.post(
         "/v1/spaces",
-        json={"kind": "private", "name": "Unk Room", "created_by": alice, "admission": [["nonexistent_secret_grp_xyz"]]},
+        json={
+            "kind": "private",
+            "name": "Unk Room",
+            "created_by": alice,
+            "admission": [["nonexistent_secret_grp_xyz"]],
+        },
     )
     assert r_unk.status_code == 403 and "nonexistent_secret_grp_xyz" not in r_unk.text
     assert r_unk.json() == r_unheld.json()
@@ -723,11 +1060,33 @@ def test_audit_regressions_barriers_sync_none_of_and_probing(mp):
     )["space_id"]
     ok(_upload(s, strict_div, alice, name="clean_div.pdf", text="Clean division upload"), 201)
 
-    # P1-H10: Division creation reads full barriers_of()!
     div_id = f"div_mb_{tag}"
-    ok(s.post("/v1/divisions", json={"actor": admin, "division_id": div_id, "display_name": "MultiB Div", "group_ids": [g_team]}), 200)
-    ok(s.post("/v1/principals", json={"principal_id": admin, "display_name": "Admin", "barriers": ["public", f"deal_q_{tag}"], "groups": [g_team]}), 200)
-    div_sp = ok(s.post(f"/v1/divisions/{div_id}/spaces", json={"actor": admin, "name": "MultiB Desk", "admission": [[g_team]]}), 200)
+    ok(
+        s.post(
+            "/v1/divisions",
+            json={"actor": admin, "division_id": div_id, "display_name": "MultiB Div", "group_ids": [g_team]},
+        ),
+        200,
+    )
+    ok(
+        s.post(
+            "/v1/principals",
+            json={
+                "principal_id": admin,
+                "display_name": "Admin",
+                "barriers": ["public", f"deal_q_{tag}"],
+                "groups": [g_team],
+            },
+        ),
+        200,
+    )
+    div_sp = ok(
+        s.post(
+            f"/v1/divisions/{div_id}/spaces",
+            json={"actor": admin, "name": "MultiB Desk", "admission": [[g_team]]},
+        ),
+        200,
+    )
     div_row = cf.sql("select barriers from space where space_id = %s", div_sp["space_id"])[0]
     assert set(div_row["barriers"]) == {"public", f"deal_q_{tag}"}
 
@@ -745,8 +1104,16 @@ def test_audit_regressions_prompt_taint_share_answer_steer_and_secondary_writes(
                 "role": "lead",
                 "version": 0,
                 "tools": [
-                    "store1.*", "docs.*", "crm.*", "actions.*", "sandbox.*",
-                    "artifacts.*", "memory.*", "history.*", "room_files.*", "skills.*",
+                    "store1.*",
+                    "docs.*",
+                    "crm.*",
+                    "actions.*",
+                    "sandbox.*",
+                    "artifacts.*",
+                    "memory.*",
+                    "history.*",
+                    "room_files.*",
+                    "skills.*",
                 ],
                 "description": "lead",
             },
@@ -755,50 +1122,78 @@ def test_audit_regressions_prompt_taint_share_answer_steer_and_secondary_writes(
     room_ab = cf.space(alice, name="Prompt AB", kind="private", members=[bob])
     room_ac = cf.space(alice, name="Prompt AC", kind="private", members=[carol])
 
-    # P2-H1: Restricted prompt passed to POST /v1/tasks is blocked BEFORE task creation in Room AC!
     assert (
         s.post(
             "/v1/tasks",
-            json={"space_id": room_ac, "requested_by": alice, "agent_role": "lead", "prompt": f"Analyze Project {tc}"},
+            json={
+                "space_id": room_ac,
+                "requested_by": alice,
+                "agent_role": "lead",
+                "prompt": f"Analyze Project {tc}",
+            },
         ).status_code
         == 403
     )
 
-    # P1-C3: Prompt in Room AB taints read_log -> delivered answer carries g_titan -> share_answer to Room AC blocked 403!
     t_ab = ok(
         s.post(
             "/v1/tasks",
-            json={"space_id": room_ab, "requested_by": alice, "agent_role": "lead", "prompt": f"Analyze Project {tc}"},
+            json={
+                "space_id": room_ab,
+                "requested_by": alice,
+                "agent_role": "lead",
+                "prompt": f"Analyze Project {tc}",
+            },
         ),
         200,
     )
-    delivered = ok(s.post(f"/v1/tasks/{t_ab['task_id']}/deliver", json={"body": {"text": "Clean summary with no keywords"}}), 200)
+    delivered = ok(
+        s.post(
+            f"/v1/tasks/{t_ab['task_id']}/deliver", json={"body": {"text": "Clean summary with no keywords"}}
+        ),
+        200,
+    )
     assert len(delivered["label_ids"]) >= 1
     assert (
-        s.post(f"/v1/messages/{delivered['message_id']}/share", json={"shared_by": alice, "target_space_id": room_ac}).status_code
+        s.post(
+            f"/v1/messages/{delivered['message_id']}/share",
+            json={"shared_by": alice, "target_space_id": room_ac},
+        ).status_code
         == 403
     )
 
-    # P2-H3: Live steer screening blocks Titan text in Room AC and taints read_log in Room AB!
     t_ac = cf.task(room_ac, alice)
-    assert s.post(f"/v1/tasks/{t_ac['task_id']}/steer:screen", json={"author": alice, "text": f"Focus on Project {tc}"}).status_code == 403
+    assert (
+        s.post(
+            f"/v1/tasks/{t_ac['task_id']}/steer:screen",
+            json={"author": alice, "text": f"Focus on Project {tc}"},
+        ).status_code
+        == 403
+    )
     t_ab2 = cf.task(room_ab, alice)
-    st_ok = ok(s.post(f"/v1/tasks/{t_ab2['task_id']}/steer:screen", json={"author": alice, "text": f"Focus on Project {tc}"}), 200)
+    st_ok = ok(
+        s.post(
+            f"/v1/tasks/{t_ab2['task_id']}/steer:screen",
+            json={"author": alice, "text": f"Focus on Project {tc}"},
+        ),
+        200,
+    )
     assert len(st_ok["label_ids"]) >= 1
     assert len(ok(s.get(f"/v1/tasks/{t_ab2['task_id']}/label-set"), 200)["label_ids"]) >= 1
     ok(s.post(f"/v1/tasks/{t_ac['task_id']}/status", json={"status": "cancelled"}), 200)
     ok(s.post(f"/v1/tasks/{t_ab2['task_id']}/status", json={"status": "cancelled"}), 200)
 
-    # P2-M1: Unicode zero-width + fullwidth + Cyrillic homoglyph evasion still caught!
     evasion_zw = f"Pr\u200boject {tc}"
-    evasion_cyr = f"Pr\u043eject {tc}"  # Cyrillic small 'о'
+    evasion_cyr = f"Pr\u043eject {tc}"
     for tricky in (evasion_zw, evasion_cyr):
         assert (
-            s.post(f"/v1/spaces/{room_ac}/messages", json={"author": alice, "kind": "chat", "body": {"text": tricky}}).status_code
+            s.post(
+                f"/v1/spaces/{room_ac}/messages",
+                json={"author": alice, "kind": "chat", "body": {"text": tricky}},
+            ).status_code
             == 403
         )
 
-    # P2-M2 / R3-4: Unsupported backtracking regex syntax (backreference / lookaround) rejected 400 by RE2 on POST /v1/groups!
     for bad_re in (r"(a+)\1", r"(?=foo)foo"):
         assert (
             s.post(
@@ -808,13 +1203,22 @@ def test_audit_regressions_prompt_taint_share_answer_steer_and_secondary_writes(
             == 400
         )
 
-    # P2-H11: Reseeding POST /v1/groups without dlp_patterns preserves existing rules!
-    ok(s.post("/v1/groups", json={"group_id": g_titan, "display_name": "Titan Reseeded", "allow_release": False}), 200)
+    ok(
+        s.post(
+            "/v1/groups", json={"group_id": g_titan, "display_name": "Titan Reseeded", "allow_release": False}
+        ),
+        200,
+    )
     grp_row = next(g for g in ok(s.get("/v1/groups"), 200) if g["group_id"] == g_titan)
     assert len(grp_row["dlp_patterns"]) >= 1 and len(grp_row["sensitivity_labels"]) >= 1
 
-    # P2-H4: Secondary human text writes block Titan DLP text (room create, grid title, question set, monitor draft, global skill)!
-    assert s.post("/v1/spaces", json={"kind": "private", "name": f"Project {tc} Room", "created_by": alice, "members": [carol]}).status_code == 403
+    assert (
+        s.post(
+            "/v1/spaces",
+            json={"kind": "private", "name": f"Project {tc} Room", "created_by": alice, "members": [carol]},
+        ).status_code
+        == 403
+    )
     assert (
         s.post(
             f"/v1/spaces/{room_ac}/grids",
@@ -874,8 +1278,16 @@ def test_audit_regressions_promote_hardening_citations_diagrams_and_deferred_qua
                 "role": "lead",
                 "version": 0,
                 "tools": [
-                    "store1.*", "docs.*", "crm.*", "actions.*", "sandbox.*",
-                    "artifacts.*", "memory.*", "history.*", "room_files.*", "skills.*",
+                    "store1.*",
+                    "docs.*",
+                    "crm.*",
+                    "actions.*",
+                    "sandbox.*",
+                    "artifacts.*",
+                    "memory.*",
+                    "history.*",
+                    "room_files.*",
+                    "skills.*",
                 ],
                 "description": "lead",
             },
@@ -883,14 +1295,27 @@ def test_audit_regressions_promote_hardening_citations_diagrams_and_deferred_qua
     )
     room = cf.space(alice, name="Promote Harden", kind="private", members=[bob])
 
-    # P1-C4: Diagram with unsaved restricted live edits CANNOT be promoted to Carol!
     diag = ok(
         s.post(
             f"/v1/spaces/{room}/diagrams",
             json={
                 "created_by": alice,
                 "title": "Clean Org Chart",
-                "scene": {"type": "excalidraw", "version": 2, "elements": [{"id": "n1", "type": "rectangle", "x": 0, "y": 0, "width": 100, "height": 50, "text": "Clean"}]},
+                "scene": {
+                    "type": "excalidraw",
+                    "version": 2,
+                    "elements": [
+                        {
+                            "id": "n1",
+                            "type": "rectangle",
+                            "x": 0,
+                            "y": 0,
+                            "width": 100,
+                            "height": 50,
+                            "text": "Clean",
+                        }
+                    ],
+                },
             },
         ),
         201,
@@ -903,20 +1328,27 @@ def test_audit_regressions_promote_hardening_citations_diagrams_and_deferred_qua
                 "client_id": "cli_1",
                 "op": "elements",
                 "base_version": 1,
-                "elements": [{"id": "n1", "type": "text", "x": 0, "y": 0, "width": 100, "height": 50, "text": f"Secret Project {tc} bid"}],
+                "elements": [
+                    {
+                        "id": "n1",
+                        "type": "text",
+                        "x": 0,
+                        "y": 0,
+                        "width": 100,
+                        "height": 50,
+                        "text": f"Secret Project {tc} bid",
+                    }
+                ],
             },
         ),
         200,
     )
 
-    # P1-H4: Unread pending file CANNOT be promoted!
     pending_pre = ok(_upload(s, room, alice, name="still_waiting.pdf", text_pending=True), 201)
 
-    # P1-H1: File with >200 chunks where chunk 220 has Titan text CANNOT be promoted!
     many_chunks = [{"page": i + 1, "text": f"Clean page {i + 1}"} for i in range(219)]
     many_chunks.append({"page": 220, "text": f"Hidden Project {tc} valuation in chunk 220"})
     big_doc = ok(_upload(s, room, alice, name="big_220.pdf", text="Clean page 1"), 201)
-    # Seed chunk 220 directly as if background reader extracted it before DLP rule existed
     cf.sql(
         "insert into space_file_chunk (chunk_id, artifact_id, space_id, epoch, ord, page, heading, text) values (%s, %s, %s, 1, 220, 220, '', %s)",
         f"chk_220_{mp['tag']}",
@@ -925,7 +1357,6 @@ def test_audit_regressions_promote_hardening_citations_diagrams_and_deferred_qua
         f"Hidden Project {tc} valuation in chunk 220",
     )
 
-    # P1-H2: Source file + agent answer citing it; promoting answer alone must NOT reveal source passage to Carol!
     src_file = ok(_upload(s, room, alice, name="salary_source.pdf", text="Executive salary is 50M USD."), 201)
     t_cite = cf.task(room, alice)
     ok(
@@ -933,40 +1364,72 @@ def test_audit_regressions_promote_hardening_citations_diagrams_and_deferred_qua
             f"/v1/tasks/{t_cite['task_id']}/reads",
             json={
                 "server": "room_files",
-                "items": [{"object_ref": src_file["artifact_id"], "evidence": {"kind": "passage", "quote": "Executive salary is 50M USD."}}],
+                "items": [
+                    {
+                        "object_ref": src_file["artifact_id"],
+                        "evidence": {"kind": "passage", "quote": "Executive salary is 50M USD."},
+                    }
+                ],
             },
         ),
         200,
     )
-    ans_cite = ok(s.post(f"/v1/tasks/{t_cite['task_id']}/deliver", json={"body": {"text": "Summary complete."}}), 200)
+    ans_cite = ok(
+        s.post(f"/v1/tasks/{t_cite['task_id']}/deliver", json={"body": {"text": "Summary complete."}}), 200
+    )
 
-    # Invite Carol (epoch advances)
     ok(s.post(f"/v1/spaces/{room}/members", json={"principal_id": carol, "added_by": alice}), 200)
 
-    # P1-C4: Diagram promote with dirty Titan live state -> 403!
-    assert s.post(f"/v1/spaces/{room}/promote", json={"actor": alice, "kind": "artifact", "item_id": diag["artifact_id"]}).status_code == 403
-    # P1-H4: Unread pending file promote -> 409!
-    assert s.post(f"/v1/spaces/{room}/promote", json={"actor": alice, "kind": "artifact", "item_id": pending_pre["artifact_id"]}).status_code == 409
-    # P1-H1: 220-chunk file with Titan in chunk 220 -> 403!
-    assert s.post(f"/v1/spaces/{room}/promote", json={"actor": alice, "kind": "artifact", "item_id": big_doc["artifact_id"]}).status_code == 403
-    # P1-H2: Promote answer -> Carol sees answer, but /v1/citations hides unpromoted source file's quote (404)!
-    ok(s.post(f"/v1/spaces/{room}/promote", json={"actor": alice, "kind": "message", "item_id": ans_cite["message_id"]}), 200)
+    assert (
+        s.post(
+            f"/v1/spaces/{room}/promote",
+            json={"actor": alice, "kind": "artifact", "item_id": diag["artifact_id"]},
+        ).status_code
+        == 403
+    )
+    assert (
+        s.post(
+            f"/v1/spaces/{room}/promote",
+            json={"actor": alice, "kind": "artifact", "item_id": pending_pre["artifact_id"]},
+        ).status_code
+        == 409
+    )
+    assert (
+        s.post(
+            f"/v1/spaces/{room}/promote",
+            json={"actor": alice, "kind": "artifact", "item_id": big_doc["artifact_id"]},
+        ).status_code
+        == 403
+    )
+    ok(
+        s.post(
+            f"/v1/spaces/{room}/promote",
+            json={"actor": alice, "kind": "message", "item_id": ans_cite["message_id"]},
+        ),
+        200,
+    )
     r_cite = s.get(
         "/v1/citations",
-        params={"task_id": t_cite["task_id"], "server": "room_files", "object_ref": src_file["artifact_id"], "viewer": carol},
+        params={
+            "task_id": t_cite["task_id"],
+            "server": "room_files",
+            "object_ref": src_file["artifact_id"],
+            "viewer": carol,
+        },
     )
     assert r_cite.status_code == 404 or "Executive salary is 50M USD" not in r_cite.text
 
-    # P2-H5: Deferred upload in Room with Carol is invisible to Carol & sandbox until classification finishes!
     q_up = ok(_upload(s, room, alice, name="deferred_secret.pdf", text_pending=True), 201)
     q_aid = q_up["artifact_id"]
     assert s.get(f"/v1/spaces/{room}/uploads/{q_aid}", params={"viewer": carol}).status_code == 404
     assert s.get(f"/v1/artifacts/{q_aid}", params={"viewer": carol}).status_code == 404
-    assert all(a["artifact_id"] != q_aid for a in ok(s.get(f"/v1/spaces/{room}/artifacts", params={"viewer": carol}), 200))
+    assert all(
+        a["artifact_id"] != q_aid
+        for a in ok(s.get(f"/v1/spaces/{room}/artifacts", params={"viewer": carol}), 200)
+    )
     t_sbx = cf.task(room, alice)
     assert s.get(f"/v1/artifacts/{q_aid}", params={"task_id": t_sbx["task_id"]}).status_code == 404
     ok(s.post(f"/v1/tasks/{t_sbx['task_id']}/status", json={"status": "cancelled"}), 200)
-    # Uploader Alice CAN still see her pending file!
     assert s.get(f"/v1/spaces/{room}/uploads/{q_aid}", params={"viewer": alice}).status_code == 200
 
 
@@ -983,8 +1446,16 @@ def test_audit_regressions_versions_mip_reupload_hash_and_connectors(mp):
                 "role": "lead",
                 "version": 0,
                 "tools": [
-                    "store1.*", "docs.*", "crm.*", "actions.*", "sandbox.*",
-                    "artifacts.*", "memory.*", "history.*", "room_files.*", "skills.*",
+                    "store1.*",
+                    "docs.*",
+                    "crm.*",
+                    "actions.*",
+                    "sandbox.*",
+                    "artifacts.*",
+                    "memory.*",
+                    "history.*",
+                    "room_files.*",
+                    "skills.*",
                 ],
                 "description": "lead",
             },
@@ -993,7 +1464,6 @@ def test_audit_regressions_versions_mip_reupload_hash_and_connectors(mp):
     room_ab = cf.space(alice, name="Ver AB", kind="private", members=[bob])
     room_ac = cf.space(alice, name="Ver AC", kind="private", members=[carol])
 
-    # P2-C2: Uploading a new artifact version with Titan text or unmapped MIP label into Room AC is BLOCKED 403!
     base_up = ok(_upload(s, room_ac, alice, name="memo.docx", text="Clean draft v1"), 201)
     assert (
         s.post(
@@ -1011,27 +1481,52 @@ def test_audit_regressions_versions_mip_reupload_hash_and_connectors(mp):
         == 403
     )
 
-    # P2-M6: Re-uploading identical normalized extracted text (>= 64 chars) with a DIFFERENT binary hash into Room AC is BLOCKED 403!
     body_txt = (
         f"Confidential financial projections for target company Alpha Corp {mp['tag']} "
         "with EBITDA 125M USD and leverage covenant 4.25x for Q4 closing."
     )
-    ok(_upload(s, room_ab, alice, name="orig.pdf", text=body_txt, label_groups=[g_titan], sha=f"orig_sha_{mp['tag']}"), 201)
+    ok(
+        _upload(
+            s,
+            room_ab,
+            alice,
+            name="orig.pdf",
+            text=body_txt,
+            label_groups=[g_titan],
+            sha=f"orig_sha_{mp['tag']}",
+        ),
+        201,
+    )
     assert (
-        _upload(s, room_ac, alice, name="reprinted.pdf", text=body_txt, sha=f"diff_sha_{mp['tag']}").status_code
+        _upload(
+            s, room_ac, alice, name="reprinted.pdf", text=body_txt, sha=f"diff_sha_{mp['tag']}"
+        ).status_code
         == 403
     )
 
-    # P2-M8 & P2-M9: Unrestricted MIP label allowed; UNREADABLE_MIP_SENTINEL fails closed 403!
     ok(
         s.post(
             "/v1/config/platform",
-            json={"actor": admin, "reason": "allow General MIP", "unrestricted_sensitivity_labels": ["General"]},
+            json={
+                "actor": admin,
+                "reason": "allow General MIP",
+                "unrestricted_sensitivity_labels": ["General"],
+            },
         ),
         200,
     )
     try:
-        ok(_upload(s, room_ac, alice, name="general.pdf", text="Normal memo", sensitivity_labels=["guid-gen|General"]), 201)
+        ok(
+            _upload(
+                s,
+                room_ac,
+                alice,
+                name="general.pdf",
+                text="Normal memo",
+                sensitivity_labels=["guid-gen|General"],
+            ),
+            201,
+        )
         assert (
             _upload(
                 s,
@@ -1052,13 +1547,17 @@ def test_audit_regressions_versions_mip_reupload_hash_and_connectors(mp):
             200,
         )
 
-    # P2-C4 & P2-M11 & P2-M12: Unclassified non-OAuth connector rejected 400; omitting label_groups preserves it;
-    # connector-secrets requires task_id; deleted connector returns 403 on record_reads!
     srv_c = f"cls_{mp['tag']}"
     assert (
         s.post(
             "/v1/connectors",
-            json={"actor": admin, "server_id": srv_c, "display_name": "Unclassified", "url": "https://cls.example/mcp", "auth_type": "bearer_secret"},
+            json={
+                "actor": admin,
+                "server_id": srv_c,
+                "display_name": "Unclassified",
+                "url": "https://cls.example/mcp",
+                "auth_type": "bearer_secret",
+            },
         ).status_code
         == 400
     )
@@ -1077,24 +1576,32 @@ def test_audit_regressions_versions_mip_reupload_hash_and_connectors(mp):
         ),
         200,
     )
-    # Re-saving without label_groups preserves [g_titan]!
     resaved = ok(
         s.post(
             "/v1/connectors",
-            json={"actor": admin, "server_id": srv_c, "display_name": "Classified v2", "url": "https://cls.example/mcp", "auth_type": "bearer_secret", "enabled": True},
+            json={
+                "actor": admin,
+                "server_id": srv_c,
+                "display_name": "Classified v2",
+                "url": "https://cls.example/mcp",
+                "auth_type": "bearer_secret",
+                "enabled": True,
+            },
         ),
         200,
     )
     assert resaved["label_groups"] == [g_titan]
-    # Missing task_id on internal connector secret endpoint rejected 422!
     assert s.get(f"/v1/internal/connector-secrets/{srv_c}").status_code == 422
-    # Mid-run deletion blocks record_reads 403!
     t_del = cf.task(room_ab, alice)
     ok(s.delete(f"/v1/connectors/{srv_c}", params={"actor": admin}), 200)
-    assert s.post(f"/v1/tasks/{t_del['task_id']}/reads", json={"server": srv_c, "items": [{"object_ref": "x"}]}).status_code == 403
+    assert (
+        s.post(
+            f"/v1/tasks/{t_del['task_id']}/reads", json={"server": srv_c, "items": [{"object_ref": "x"}]}
+        ).status_code
+        == 403
+    )
     ok(s.post(f"/v1/tasks/{t_del['task_id']}/status", json={"status": "cancelled"}), 200)
 
-    # P2-C1: Broker enforces read_only_tools allowlist on shared OAuth connectors!
     srv_ro = f"ro_{mp['tag']}"
     ok(
         s.post(
@@ -1114,17 +1621,42 @@ def test_audit_regressions_versions_mip_reupload_hash_and_connectors(mp):
         200,
     )
     try:
-        ok(s.put(f"/v1/connectors/{srv_ro}/user-secret", json={"actor": alice, "token": "alice-ro-tok-1234567890"}), 200)
-        ok(s.put(f"/v1/connectors/{srv_ro}/user-secret", json={"actor": bob, "token": "bob-ro-tok-1234567890"}), 200)
+        ok(
+            s.put(
+                f"/v1/connectors/{srv_ro}/user-secret",
+                json={"actor": alice, "token": "alice-ro-tok-1234567890"},
+            ),
+            200,
+        )
+        ok(
+            s.put(
+                f"/v1/connectors/{srv_ro}/user-secret", json={"actor": bob, "token": "bob-ro-tok-1234567890"}
+            ),
+            200,
+        )
         t_ro = cf.task(room_ab, alice)
-        assert b.post("/v1/task-tokens", json={"task_id": t_ro["task_id"], "tool": f"{srv_ro}.search"}).status_code == 200
-        assert b.post("/v1/task-tokens", json={"task_id": t_ro["task_id"], "tool": f"{srv_ro}.delete_mail"}).status_code == 403
+        assert (
+            b.post(
+                "/v1/task-tokens", json={"task_id": t_ro["task_id"], "tool": f"{srv_ro}.search"}
+            ).status_code
+            == 200
+        )
+        assert (
+            b.post(
+                "/v1/task-tokens", json={"task_id": t_ro["task_id"], "tool": f"{srv_ro}.delete_mail"}
+            ).status_code
+            == 403
+        )
         ok(s.post(f"/v1/tasks/{t_ro['task_id']}/status", json={"status": "cancelled"}), 200)
     finally:
         s.delete(f"/v1/connectors/{srv_ro}", params={"actor": admin})
 
-    # P2-M13: Unknown none_of group rejected 400 by policy-svc!
-    assert p.post("/v1/labels:intern", json={"all_of": [g_titan], "any_of": [], "none_of": ["bogus_excl_group"]}).status_code == 400
+    assert (
+        p.post(
+            "/v1/labels:intern", json={"all_of": [g_titan], "any_of": [], "none_of": ["bogus_excl_group"]}
+        ).status_code
+        == 400
+    )
 
 
 def test_round2_audit_blockers_barriers_settle_citations_and_fork(mp):
@@ -1133,10 +1665,14 @@ def test_round2_audit_blockers_barriers_settle_citations_and_fork(mp):
     alice, bob, carol, admin = mp["alice"], mp["bob"], mp["carol"], mp["admin"]
     g_team, g_titan, tc, tag = mp["g_team"], mp["g_titan"], mp["titan_code"], mp["tag"]
 
-    # B1: Entra & ACL push assert the SAME barrier -> Entra switches desk -> ACL push wall STILL preserved!
     b1_user = f"b1u_{tag}"
     b1_deal = f"b1_deal_{tag}"
-    ok(s.post("/v1/principals", json={"principal_id": b1_user, "display_name": "B1 User", "groups": [g_team]}), 200)
+    ok(
+        s.post(
+            "/v1/principals", json={"principal_id": b1_user, "display_name": "B1 User", "groups": [g_team]}
+        ),
+        200,
+    )
     ok(
         s.post(
             "/v1/auth/entra-sync",
@@ -1152,7 +1688,12 @@ def test_round2_audit_blockers_barriers_settle_citations_and_fork(mp):
         ),
         200,
     )
-    ok(s.post("/v1/entitlements/events", json={"principal_id": b1_user, "barrier": b1_deal, "op": "add_barrier"}), 200)
+    ok(
+        s.post(
+            "/v1/entitlements/events", json={"principal_id": b1_user, "barrier": b1_deal, "op": "add_barrier"}
+        ),
+        200,
+    )
     ok(
         s.post(
             "/v1/auth/entra-sync",
@@ -1168,14 +1709,24 @@ def test_round2_audit_blockers_barriers_settle_citations_and_fork(mp):
         ),
         200,
     )
-    b1_rows = {r["barrier"] for r in cf.sql("select barrier from principal_barrier where principal_id = %s", b1_user)}
+    b1_rows = {
+        r["barrier"] for r in cf.sql("select barrier from principal_barrier where principal_id = %s", b1_user)
+    }
     assert b1_deal in b1_rows and "public" in b1_rows
 
-    # B1 + M1 (SCIM): SCIM PUT [] and SCIM PATCH remove MUST NOT delete acl_push barriers!
     scim_u = f"scim_r2_{tag}"
     scim_deal = f"scim_deal_{tag}"
-    ok(s.post("/scim/v2/Users", json={"userName": scim_u, "displayName": "SCIM R2", "barrier": scim_deal}), 201)
-    ok(s.post("/v1/entitlements/events", json={"principal_id": scim_u, "barrier": scim_deal, "op": "add_barrier"}), 200)
+    ok(
+        s.post("/scim/v2/Users", json={"userName": scim_u, "displayName": "SCIM R2", "barrier": scim_deal}),
+        201,
+    )
+    ok(
+        s.post(
+            "/v1/entitlements/events",
+            json={"principal_id": scim_u, "barrier": scim_deal, "op": "add_barrier"},
+        ),
+        200,
+    )
     ok(
         s.patch(
             f"/scim/v2/Users/{scim_u}",
@@ -1183,13 +1734,27 @@ def test_round2_audit_blockers_barriers_settle_citations_and_fork(mp):
         ),
         200,
     )
-    assert scim_deal in {r["barrier"] for r in cf.sql("select barrier from principal_barrier where principal_id = %s", scim_u)}
-    ok(s.put(f"/scim/v2/Users/{scim_u}", json={"userName": scim_u, "displayName": "SCIM R2", "barriers": []}), 200)
-    assert scim_deal in {r["barrier"] for r in cf.sql("select barrier from principal_barrier where principal_id = %s", scim_u)}
+    assert scim_deal in {
+        r["barrier"] for r in cf.sql("select barrier from principal_barrier where principal_id = %s", scim_u)
+    }
+    ok(
+        s.put(
+            f"/scim/v2/Users/{scim_u}", json={"userName": scim_u, "displayName": "SCIM R2", "barriers": []}
+        ),
+        200,
+    )
+    assert scim_deal in {
+        r["barrier"] for r in cf.sql("select barrier from principal_barrier where principal_id = %s", scim_u)
+    }
 
-    # B2: Legacy 'manual' barrier allows Entra desk transition public -> private without 409!
     b2_u = f"b2u_{tag}"
-    ok(s.post("/v1/principals", json={"principal_id": b2_u, "display_name": "B2 User", "barrier": "public", "groups": [g_team]}), 200)
+    ok(
+        s.post(
+            "/v1/principals",
+            json={"principal_id": b2_u, "display_name": "B2 User", "barrier": "public", "groups": [g_team]},
+        ),
+        200,
+    )
     ok(
         s.post(
             "/v1/auth/entra-sync",
@@ -1205,12 +1770,16 @@ def test_round2_audit_blockers_barriers_settle_citations_and_fork(mp):
         ),
         200,
     )
-    assert {r["barrier"] for r in cf.sql("select barrier from principal_barrier where principal_id = %s", b2_u)} == {"private"}
+    assert {
+        r["barrier"] for r in cf.sql("select barrier from principal_barrier where principal_id = %s", b2_u)
+    } == {"private"}
 
-    # M4: Declaring a new conflict reports existing dual-holders and does NOT break their unchanged Entra sync!
     m4_u = f"m4u_{tag}"
     c_a, c_b = f"conf_a_{tag}", f"conf_b_{tag}"
-    ok(s.post("/v1/principals", json={"principal_id": m4_u, "display_name": "M4 User", "groups": [g_team]}), 200)
+    ok(
+        s.post("/v1/principals", json={"principal_id": m4_u, "display_name": "M4 User", "groups": [g_team]}),
+        200,
+    )
     ok(
         s.post(
             "/v1/auth/entra-sync",
@@ -1226,7 +1795,10 @@ def test_round2_audit_blockers_barriers_settle_citations_and_fork(mp):
         ),
         200,
     )
-    ok(s.post("/v1/entitlements/events", json={"principal_id": m4_u, "barrier": c_b, "op": "add_barrier"}), 200)
+    ok(
+        s.post("/v1/entitlements/events", json={"principal_id": m4_u, "barrier": c_b, "op": "add_barrier"}),
+        200,
+    )
     conf_res = ok(
         s.post("/v1/barriers/conflicts", json={"actor": admin, "barrier_a": c_a, "barrier_b": c_b}),
         200,
@@ -1248,13 +1820,11 @@ def test_round2_audit_blockers_barriers_settle_citations_and_fork(mp):
         200,
     )
 
-    # B3: settle_entitlements rejects bare string with TypeError!
     from session_svc.epochs import settle_entitlements
 
     with pytest.raises(TypeError), cf.tx() as conn:
-        settle_entitlements(conn, alice)  # type: ignore[arg-type]
+        settle_entitlements(conn, alice)
 
-    # B4: Citations MUST NOT leak pre-join memories, chat messages, or grids after promoting ONLY the answer!
     ok(
         s.post(
             "/v1/agent-definitions",
@@ -1262,16 +1832,33 @@ def test_round2_audit_blockers_barriers_settle_citations_and_fork(mp):
                 "role": "lead",
                 "version": 0,
                 "tools": [
-                    "store1.*", "docs.*", "crm.*", "actions.*", "sandbox.*",
-                    "artifacts.*", "memory.*", "history.*", "room_files.*", "skills.*",
+                    "store1.*",
+                    "docs.*",
+                    "crm.*",
+                    "actions.*",
+                    "sandbox.*",
+                    "artifacts.*",
+                    "memory.*",
+                    "history.*",
+                    "room_files.*",
+                    "skills.*",
                 ],
                 "description": "lead",
             },
         )
     )
     cit_room = cf.space(alice, name="Cit B4 Room", kind="private", members=[bob])
-    pre_msg = ok(s.post(f"/v1/spaces/{cit_room}/messages", json={"author": alice, "kind": "chat", "body": {"text": "PRE-JOIN-CHAT-SECRET"}}), 200)
-    pre_mem = ok(s.post(f"/v1/spaces/{cit_room}/memories", json={"created_by": alice, "body": "PRE-JOIN-MEM-SECRET"}), 200)
+    pre_msg = ok(
+        s.post(
+            f"/v1/spaces/{cit_room}/messages",
+            json={"author": alice, "kind": "chat", "body": {"text": "PRE-JOIN-CHAT-SECRET"}},
+        ),
+        200,
+    )
+    pre_mem = ok(
+        s.post(f"/v1/spaces/{cit_room}/memories", json={"created_by": alice, "body": "PRE-JOIN-MEM-SECRET"}),
+        200,
+    )
     pre_grid = ok(
         s.post(
             f"/v1/spaces/{cit_room}/grids",
@@ -1290,16 +1877,33 @@ def test_round2_audit_blockers_barriers_settle_citations_and_fork(mp):
            values (%s, %s, %s, 'memory', %s, %s::jsonb),
                   (%s, %s, %s, 'conclave', %s, %s::jsonb),
                   (%s, %s, %s, 'grids', %s, %s::jsonb)""",
-        t_cit["task_id"], t_cit["task_id"], mp["p"].post("/v1/labels:intern", json={"all_of": [], "any_of": []}).json()["label_id"],
-        pre_mem["memory_id"], json.dumps({"kind": "memory", "text": "PRE-JOIN-MEM-SECRET"}),
-        t_cit["task_id"], t_cit["task_id"], mp["p"].post("/v1/labels:intern", json={"all_of": [], "any_of": []}).json()["label_id"],
-        pre_msg["message_id"], json.dumps({"kind": "passage", "text": "PRE-JOIN-CHAT-SECRET", "from_space": cit_room}),
-        t_cit["task_id"], t_cit["task_id"], mp["p"].post("/v1/labels:intern", json={"all_of": [], "any_of": []}).json()["label_id"],
-        f"{pre_grid['grid_id']}#abcd1234", json.dumps({"kind": "passage", "text": "PRE-JOIN-GRID-SECRET"}),
+        t_cit["task_id"],
+        t_cit["task_id"],
+        mp["p"].post("/v1/labels:intern", json={"all_of": [], "any_of": []}).json()["label_id"],
+        pre_mem["memory_id"],
+        json.dumps({"kind": "memory", "text": "PRE-JOIN-MEM-SECRET"}),
+        t_cit["task_id"],
+        t_cit["task_id"],
+        mp["p"].post("/v1/labels:intern", json={"all_of": [], "any_of": []}).json()["label_id"],
+        pre_msg["message_id"],
+        json.dumps({"kind": "passage", "text": "PRE-JOIN-CHAT-SECRET", "from_space": cit_room}),
+        t_cit["task_id"],
+        t_cit["task_id"],
+        mp["p"].post("/v1/labels:intern", json={"all_of": [], "any_of": []}).json()["label_id"],
+        f"{pre_grid['grid_id']}#abcd1234",
+        json.dumps({"kind": "passage", "text": "PRE-JOIN-GRID-SECRET"}),
     )
-    ans_cit = ok(s.post(f"/v1/tasks/{t_cit['task_id']}/deliver", json={"body": {"text": "Clean summary"}}), 200)
+    ans_cit = ok(
+        s.post(f"/v1/tasks/{t_cit['task_id']}/deliver", json={"body": {"text": "Clean summary"}}), 200
+    )
     ok(s.post(f"/v1/spaces/{cit_room}/members", json={"principal_id": carol, "added_by": alice}), 200)
-    ok(s.post(f"/v1/spaces/{cit_room}/promote", json={"actor": alice, "kind": "message", "item_id": ans_cit["message_id"]}), 200)
+    ok(
+        s.post(
+            f"/v1/spaces/{cit_room}/promote",
+            json={"actor": alice, "kind": "message", "item_id": ans_cit["message_id"]},
+        ),
+        200,
+    )
     for srv_name, ref_val in (
         ("memory", pre_mem["memory_id"]),
         ("conclave", pre_msg["message_id"]),
@@ -1308,16 +1912,28 @@ def test_round2_audit_blockers_barriers_settle_citations_and_fork(mp):
         assert (
             s.get(
                 "/v1/citations",
-                params={"server": srv_name, "object_ref": ref_val, "viewer": carol, "message_id": ans_cit["message_id"]},
+                params={
+                    "server": srv_name,
+                    "object_ref": ref_val,
+                    "viewer": carol,
+                    "message_id": ans_cit["message_id"],
+                },
             ).status_code
             == 404
         )
 
-    # B5 / N1: Forking a room MUST NOT copy pending or failed artifacts as ready!
     fork_room = cf.space(alice, name="Fork Quarantine", kind="private", members=[carol])
-    pend_up = ok(_upload(s, fork_room, alice, name="pending.pdf", text="Pending scan", text_pending=True), 201)
+    pend_up = ok(
+        _upload(s, fork_room, alice, name="pending.pdf", text="Pending scan", text_pending=True), 201
+    )
     assert s.get(f"/v1/artifacts/{pend_up['artifact_id']}", params={"viewer": carol}).status_code == 404
-    carol_msg = ok(s.post(f"/v1/spaces/{fork_room}/messages", json={"author": carol, "kind": "chat", "body": {"text": "Fork here"}}), 200)
+    carol_msg = ok(
+        s.post(
+            f"/v1/spaces/{fork_room}/messages",
+            json={"author": carol, "kind": "chat", "body": {"text": "Fork here"}},
+        ),
+        200,
+    )
     forked = ok(
         s.post(
             f"/v1/spaces/{fork_room}/fork",
@@ -1325,44 +1941,96 @@ def test_round2_audit_blockers_barriers_settle_citations_and_fork(mp):
         ),
         201,
     )
-    forked_arts = cf.sql("select artifact_id, name, classification_state from artifact where space_id = %s", forked["space_id"])
+    forked_arts = cf.sql(
+        "select artifact_id, name, classification_state from artifact where space_id = %s", forked["space_id"]
+    )
     assert not any(a["name"] == "pending.pdf" for a in forked_arts)
 
-    # M3: Inherited strict division blocks multi-alt private room; tightening division with existing multi-alt room returns 409!
     div_st = f"div_st_{tag}"
-    ok(s.post("/v1/divisions", json={"actor": admin, "division_id": div_st, "display_name": "Strict Div", "group_ids": [g_team], "label_mode": "strict"}), 200)
+    ok(
+        s.post(
+            "/v1/divisions",
+            json={
+                "actor": admin,
+                "division_id": div_st,
+                "display_name": "Strict Div",
+                "group_ids": [g_team],
+                "label_mode": "strict",
+            },
+        ),
+        200,
+    )
     assert (
         s.post(
             "/v1/spaces",
-            json={"kind": "private", "name": "Inh Strict", "created_by": alice, "division_id": div_st, "admission": [[g_team], [g_titan]]},
+            json={
+                "kind": "private",
+                "name": "Inh Strict",
+                "created_by": alice,
+                "division_id": div_st,
+                "admission": [[g_team], [g_titan]],
+            },
         ).status_code
         == 400
     )
     div_flex = f"div_fl_{tag}"
-    ok(s.post("/v1/divisions", json={"actor": admin, "division_id": div_flex, "display_name": "Flex Div", "group_ids": [g_team], "label_mode": "per_person"}), 200)
+    ok(
+        s.post(
+            "/v1/divisions",
+            json={
+                "actor": admin,
+                "division_id": div_flex,
+                "display_name": "Flex Div",
+                "group_ids": [g_team],
+                "label_mode": "per_person",
+            },
+        ),
+        200,
+    )
     ok(
         s.post(
             "/v1/spaces",
-            json={"kind": "private", "name": "Multi Flex", "created_by": alice, "division_id": div_flex, "admission": [[g_team], [g_titan]]},
+            json={
+                "kind": "private",
+                "name": "Multi Flex",
+                "created_by": alice,
+                "division_id": div_flex,
+                "admission": [[g_team], [g_titan]],
+            },
         ),
         200,
     )
     assert (
         s.post(
             "/v1/divisions",
-            json={"actor": admin, "division_id": div_flex, "display_name": "Flex Div", "group_ids": [g_team], "label_mode": "strict"},
+            json={
+                "actor": admin,
+                "division_id": div_flex,
+                "display_name": "Flex Div",
+                "group_ids": [g_team],
+                "label_mode": "strict",
+            },
         ).status_code
         == 409
     )
 
-    # M5 + L2: Subagent artifact respects verification='required' (409), and unread agent binary blocked (409)!
     ver_room = cf.space(alice, name="Subagent Verify Room", kind="private", members=[bob])
-    ok(s.put(f"/v1/spaces/{ver_room}/verification-setting", json={"principal_id": alice, "mode": "required"}), 200)
+    ok(
+        s.put(
+            f"/v1/spaces/{ver_room}/verification-setting", json={"principal_id": alice, "mode": "required"}
+        ),
+        200,
+    )
     t_root = cf.task(ver_room, alice)
     t_child = ok(
         s.post(
             "/v1/tasks",
-            json={"space_id": ver_room, "requested_by": alice, "agent_role": "lead", "parent_task_id": t_root["task_id"]},
+            json={
+                "space_id": ver_room,
+                "requested_by": alice,
+                "agent_role": "lead",
+                "parent_task_id": t_root["task_id"],
+            },
         ),
         200,
     )
@@ -1394,16 +2062,41 @@ def test_round2_audit_blockers_barriers_settle_citations_and_fork(mp):
         ),
         200,
     )
-    ok(s.post(f"/v1/tasks/{t_root['task_id']}/deliver", json={"body": {"text": "Unverified root answer"}}), 200)
+    ok(
+        s.post(f"/v1/tasks/{t_root['task_id']}/deliver", json={"body": {"text": "Unverified root answer"}}),
+        200,
+    )
     ok(s.post(f"/v1/spaces/{ver_room}/members", json={"principal_id": carol, "added_by": alice}), 200)
-    assert s.post(f"/v1/spaces/{ver_room}/promote", json={"actor": alice, "kind": "artifact", "item_id": sub_art["artifact_id"]}).status_code == 409
-    assert s.post(f"/v1/spaces/{ver_room}/promote", json={"actor": alice, "kind": "artifact", "item_id": sub_bin["artifact_id"]}).status_code == 409
-    # Turn verification off: inline subagent artifact promotes 200, while unread binary STILL blocked 409 (L2)!
+    assert (
+        s.post(
+            f"/v1/spaces/{ver_room}/promote",
+            json={"actor": alice, "kind": "artifact", "item_id": sub_art["artifact_id"]},
+        ).status_code
+        == 409
+    )
+    assert (
+        s.post(
+            f"/v1/spaces/{ver_room}/promote",
+            json={"actor": alice, "kind": "artifact", "item_id": sub_bin["artifact_id"]},
+        ).status_code
+        == 409
+    )
     ok(s.put(f"/v1/spaces/{ver_room}/verification-setting", json={"principal_id": alice, "mode": "off"}), 200)
-    ok(s.post(f"/v1/spaces/{ver_room}/promote", json={"actor": alice, "kind": "artifact", "item_id": sub_art["artifact_id"]}), 200)
-    assert s.post(f"/v1/spaces/{ver_room}/promote", json={"actor": alice, "kind": "artifact", "item_id": sub_bin["artifact_id"]}).status_code == 409
+    ok(
+        s.post(
+            f"/v1/spaces/{ver_room}/promote",
+            json={"actor": alice, "kind": "artifact", "item_id": sub_art["artifact_id"]},
+        ),
+        200,
+    )
+    assert (
+        s.post(
+            f"/v1/spaces/{ver_room}/promote",
+            json={"actor": alice, "kind": "artifact", "item_id": sub_bin["artifact_id"]},
+        ).status_code
+        == 409
+    )
 
-    # N2: Review instruction & workflow manual input are DLP-screened!
     room_ac = cf.space(alice, name="N2 AC", kind="private", members=[carol])
     clean_doc = ok(
         s.post(
@@ -1460,7 +2153,6 @@ def test_round2_audit_blockers_barriers_settle_citations_and_fork(mp):
         == 403
     )
 
-    # N4: POST /v1/groups permission check works for admin (barriers.manage) and blocks non-admin Carol 403!
     ok(
         s.post(
             "/v1/groups",
@@ -1486,8 +2178,6 @@ def test_round2_audit_dlp_regex_uploads_broker_jwt_and_reupload(mp):
     room_ab = cf.space(alice, name="R2 DLP AB", kind="private", members=[bob])
     room_ac = cf.space(alice, name="R2 DLP AC", kind="private", members=[carol])
 
-    # N10 / R3-4: Google RE2 accepts everyday AND previously-catastrophic patterns safely in O(n) linear time,
-    # rejects unsupported backtracking operators (\1, lookaround), and scans 16 KB messages in well under 1s!
     import time
 
     g_re = f"re_test_{tag}"
@@ -1514,23 +2204,37 @@ def test_round2_audit_dlp_regex_uploads_broker_jwt_and_reupload(mp):
             200,
         )
         t0 = time.monotonic()
-        # Non-matching 16 KB adversarial payload forces RE2 to scan the entire input in O(n) time without hanging.
         big_msg = ("Project " + "q" * 200 + " Zzzz " + "a" * 200 + " ") * 40
-        assert s.post(f"/v1/spaces/{room_ac}/messages", json={"author": alice, "kind": "chat", "body": {"text": big_msg}}).status_code == 200
+        assert (
+            s.post(
+                f"/v1/spaces/{room_ac}/messages",
+                json={"author": alice, "kind": "chat", "body": {"text": big_msg}},
+            ).status_code
+            == 200
+        )
         assert time.monotonic() - t0 < 2.0
         for bad_pat in (r"(a+)\1", r"(?=foo)foo", r"[unclosed"):
             assert (
                 s.post(
                     "/v1/groups",
-                    json={"actor": admin, "group_id": g_re, "display_name": "Regex Bad", "dlp_patterns": [bad_pat]},
+                    json={
+                        "actor": admin,
+                        "group_id": g_re,
+                        "display_name": "Regex Bad",
+                        "dlp_patterns": [bad_pat],
+                    },
                 ).status_code
                 == 400
             )
     finally:
-        # Clean up test group patterns so they don't interfere with other tests.
-        ok(s.post("/v1/groups", json={"actor": admin, "group_id": g_re, "display_name": "Regex Test", "dlp_patterns": []}), 200)
+        ok(
+            s.post(
+                "/v1/groups",
+                json={"actor": admin, "group_id": g_re, "display_name": "Regex Test", "dlp_patterns": []},
+            ),
+            200,
+        )
 
-    # N9: Cyrillic, Greek, and en-dash patterns work AND invisible chars + combining marks are stripped!
     g_intl = f"intl_{tag}"
     ok(
         s.post(
@@ -1548,7 +2252,10 @@ def test_round2_audit_dlp_regex_uploads_broker_jwt_and_reupload(mp):
     try:
         for exact_txt in ("Проект Титан", "Σίγμα", "Deal–Seven"):
             assert (
-                s.post(f"/v1/spaces/{room_ac}/messages", json={"author": alice, "kind": "chat", "body": {"text": exact_txt}}).status_code
+                s.post(
+                    f"/v1/spaces/{room_ac}/messages",
+                    json={"author": alice, "kind": "chat", "body": {"text": exact_txt}},
+                ).status_code
                 == 403
             )
         for evade_txt in (
@@ -1560,13 +2267,21 @@ def test_round2_audit_dlp_regex_uploads_broker_jwt_and_reupload(mp):
             f"P\u0301roject {tc}",
         ):
             assert (
-                s.post(f"/v1/spaces/{room_ac}/messages", json={"author": alice, "kind": "chat", "body": {"text": evade_txt}}).status_code
+                s.post(
+                    f"/v1/spaces/{room_ac}/messages",
+                    json={"author": alice, "kind": "chat", "body": {"text": evade_txt}},
+                ).status_code
                 == 403
             )
     finally:
-        ok(s.post("/v1/groups", json={"actor": admin, "group_id": g_intl, "display_name": "Intl Deal", "dlp_patterns": []}), 200)
+        ok(
+            s.post(
+                "/v1/groups",
+                json={"actor": admin, "group_id": g_intl, "display_name": "Intl Deal", "dlp_patterns": []},
+            ),
+            200,
+        )
 
-    # L3: Dict key containing deal codename is blocked (403); nesting past depth 16 is rejected (400)!
     assert (
         s.post(
             f"/v1/spaces/{room_ac}/messages",
@@ -1578,12 +2293,13 @@ def test_round2_audit_dlp_regex_uploads_broker_jwt_and_reupload(mp):
     for _ in range(18):
         deep = {"nest": deep}
     assert (
-        s.post(f"/v1/spaces/{room_ac}/messages", json={"author": alice, "kind": "chat", "body": {"text": "hi", "d": deep}}).status_code
+        s.post(
+            f"/v1/spaces/{room_ac}/messages",
+            json={"author": alice, "kind": "chat", "body": {"text": "hi", "d": deep}},
+        ).status_code
         == 400
     )
 
-    # N6 + N7: Inline upload with meta.no_text=True is quarantined (Carol gets 404);
-    # non-uploader Carol cannot call read-again on Alice's ready file (403)!
     img_only = ok(
         s.post(
             f"/v1/spaces/{room_ac}/uploads",
@@ -1609,7 +2325,6 @@ def test_round2_audit_dlp_regex_uploads_broker_jwt_and_reupload(mp):
         == 403
     )
 
-    # N8: Background upload in strict multi-alternative division finishes classification_state='ready'!
     strict_div = ok(
         s.post(
             "/v1/spaces",
@@ -1625,7 +2340,6 @@ def test_round2_audit_dlp_regex_uploads_broker_jwt_and_reupload(mp):
         200,
     )["space_id"]
     bg_up = ok(_upload(s, strict_div, alice, name="bg_div.pdf", text="", text_pending=True), 201)
-    # Claim and finish this specific file directly via file-text endpoints.
     claim = None
     for _ in range(20):
         claimed = ok(s.post("/v1/file-text/claim", json={}), 200)["file"]
@@ -1634,20 +2348,40 @@ def test_round2_audit_dlp_regex_uploads_broker_jwt_and_reupload(mp):
         if claimed["artifact_id"] == bg_up["artifact_id"]:
             claim = claimed["claim"]
             break
-        ok(s.post(f"/v1/file-text/{claimed['artifact_id']}/fail", json={"claim": claimed["claim"], "error": "skip", "retry": True}), 200)
+        ok(
+            s.post(
+                f"/v1/file-text/{claimed['artifact_id']}/fail",
+                json={"claim": claimed["claim"], "error": "skip", "retry": True},
+            ),
+            200,
+        )
     assert claim is not None
     ok(
         s.post(
             f"/v1/file-text/{bg_up['artifact_id']}/sections",
-            json={"claim": claim, "from_ord": 0, "pages_read": 1, "sections": [{"page": 1, "heading": "H", "text": "Clean division text"}]},
+            json={
+                "claim": claim,
+                "from_ord": 0,
+                "pages_read": 1,
+                "sections": [{"page": 1, "heading": "H", "text": "Clean division text"}],
+            },
         ),
         200,
     )
-    ok(s.post(f"/v1/file-text/{bg_up['artifact_id']}/finish", json={"claim": claim, "page_count": 1, "meta": {}}), 200)
-    assert cf.sql("select classification_state from artifact where artifact_id = %s", bg_up["artifact_id"])[0]["classification_state"] == "ready"
+    ok(
+        s.post(
+            f"/v1/file-text/{bg_up['artifact_id']}/finish", json={"claim": claim, "page_count": 1, "meta": {}}
+        ),
+        200,
+    )
+    assert (
+        cf.sql("select classification_state from artifact where artifact_id = %s", bg_up["artifact_id"])[0][
+            "classification_state"
+        ]
+        == "ready"
+    )
     assert s.get(f"/v1/artifacts/{bg_up['artifact_id']}", params={"viewer": bob}).status_code == 200
 
-    # N11: Unclassified custom broker_jwt connector is rejected 400!
     assert (
         s.post(
             "/v1/connectors",
@@ -1662,15 +2396,36 @@ def test_round2_audit_dlp_regex_uploads_broker_jwt_and_reupload(mp):
         == 400
     )
 
-    # N12: Losing Titan clearance still prevents Bob from re-uploading a Titan-labeled file into Carol's room!
     n12_sha = f"n12_sha_{tag}"
-    ok(_upload(s, room_ab, bob, name="bob_titan.pdf", text="Neutral text no keywords", label_groups=[g_titan], sha=n12_sha), 201)
-    ok(s.post("/v1/entitlements/events", json={"principal_id": bob, "group_id": g_titan, "op": "remove"}), 200)
+    ok(
+        _upload(
+            s,
+            room_ab,
+            bob,
+            name="bob_titan.pdf",
+            text="Neutral text no keywords",
+            label_groups=[g_titan],
+            sha=n12_sha,
+        ),
+        201,
+    )
+    ok(
+        s.post("/v1/entitlements/events", json={"principal_id": bob, "group_id": g_titan, "op": "remove"}),
+        200,
+    )
     try:
         room_bc = cf.space(bob, name="N12 BC", kind="private", members=[carol])
-        assert _upload(s, room_bc, bob, name="reup.pdf", text="Neutral text no keywords", sha=n12_sha).status_code == 403
+        assert (
+            _upload(
+                s, room_bc, bob, name="reup.pdf", text="Neutral text no keywords", sha=n12_sha
+            ).status_code
+            == 403
+        )
     finally:
-        ok(s.post("/v1/entitlements/events", json={"principal_id": bob, "group_id": g_titan, "op": "add"}), 200)
+        ok(
+            s.post("/v1/entitlements/events", json={"principal_id": bob, "group_id": g_titan, "op": "add"}),
+            200,
+        )
 
 
 def test_round3_audit_part1_barriers_citations_verification_promote_and_rooms(mp):
@@ -1679,16 +2434,63 @@ def test_round3_audit_part1_barriers_citations_verification_promote_and_rooms(mp
     alice, bob, carol, admin = mp["alice"], mp["bob"], mp["carol"], mp["admin"]
     g_team, g_titan, tc, tag = mp["g_team"], mp["g_titan"], mp["titan_code"], mp["tag"]
 
-    # H1 + L-c: Entra + SCIM dual-source desk move succeeds 200, hand-set manual deal wall survives Entra sync,
-    # and /v1/entitlements/reconcile isolates a single acl_push conflict in a savepoint so other revocations commit!
     p_move = f"r3_move_{tag}"
     p_conflict = f"r3_conf_{tag}"
     p_rev = f"r3_rev_{tag}"
     deal_man = f"deal_man_{tag}"
-    ok(s.post("/v1/principals", json={"principal_id": p_move, "display_name": "Mover", "email": f"{p_move}@t.local", "groups": [g_team], "barriers": ["public", deal_man]}), 200)
-    ok(s.post("/v1/principals", json={"principal_id": p_conflict, "display_name": "Conflicter", "email": f"{p_conflict}@t.local", "groups": [g_team]}), 200)
-    ok(s.post("/v1/principals", json={"principal_id": p_rev, "display_name": "Revokee", "email": f"{p_rev}@t.local", "groups": [g_team, g_titan]}), 200)
-    ok(s.post("/v1/entitlements/reconcile", json={"principals": [{"principal_id": p_move, "display_name": "Mover", "groups": [g_team], "barriers": ["public"]}]}), 200)
+    ok(
+        s.post(
+            "/v1/principals",
+            json={
+                "principal_id": p_move,
+                "display_name": "Mover",
+                "email": f"{p_move}@t.local",
+                "groups": [g_team],
+                "barriers": ["public", deal_man],
+            },
+        ),
+        200,
+    )
+    ok(
+        s.post(
+            "/v1/principals",
+            json={
+                "principal_id": p_conflict,
+                "display_name": "Conflicter",
+                "email": f"{p_conflict}@t.local",
+                "groups": [g_team],
+            },
+        ),
+        200,
+    )
+    ok(
+        s.post(
+            "/v1/principals",
+            json={
+                "principal_id": p_rev,
+                "display_name": "Revokee",
+                "email": f"{p_rev}@t.local",
+                "groups": [g_team, g_titan],
+            },
+        ),
+        200,
+    )
+    ok(
+        s.post(
+            "/v1/entitlements/reconcile",
+            json={
+                "principals": [
+                    {
+                        "principal_id": p_move,
+                        "display_name": "Mover",
+                        "groups": [g_team],
+                        "barriers": ["public"],
+                    }
+                ]
+            },
+        ),
+        200,
+    )
     ok(
         s.post(
             "/v1/auth/entra-sync",
@@ -1704,7 +2506,6 @@ def test_round3_audit_part1_barriers_citations_verification_promote_and_rooms(mp
         ),
         200,
     )
-    # Desk move public -> private via Entra succeeds 200 AND preserves hand-set manual deal_man wall (H1, L-c)!
     ok(
         s.post(
             "/v1/auth/entra-sync",
@@ -1720,20 +2521,48 @@ def test_round3_audit_part1_barriers_citations_verification_promote_and_rooms(mp
         ),
         200,
     )
-    move_bars = {r["barrier"] for r in cf.sql("select barrier from principal_barrier where principal_id = %s", p_move)}
+    move_bars = {
+        r["barrier"] for r in cf.sql("select barrier from principal_barrier where principal_id = %s", p_move)
+    }
     assert "private" in move_bars and deal_man in move_bars and "public" not in move_bars
-    # Desk move private -> public via reconcile/SCIM also succeeds 200 (H1)!
-    ok(s.post("/v1/entitlements/reconcile", json={"principals": [{"principal_id": p_move, "display_name": "Mover", "groups": [g_team], "barriers": ["public"]}]}), 200)
-    move_bars2 = {r["barrier"] for r in cf.sql("select barrier from principal_barrier where principal_id = %s", p_move)}
+    ok(
+        s.post(
+            "/v1/entitlements/reconcile",
+            json={
+                "principals": [
+                    {
+                        "principal_id": p_move,
+                        "display_name": "Mover",
+                        "groups": [g_team],
+                        "barriers": ["public"],
+                    }
+                ]
+            },
+        ),
+        200,
+    )
+    move_bars2 = {
+        r["barrier"] for r in cf.sql("select barrier from principal_barrier where principal_id = %s", p_move)
+    }
     assert "public" in move_bars2 and deal_man in move_bars2 and "private" not in move_bars2
-    # Give p_conflict an acl_push 'private' wall; reconcile batch with p_conflict (409) + p_rev (group revoke) commits p_rev!
-    ok(s.post("/v1/entitlements/events", json={"principal_id": p_conflict, "op": "add_barrier", "barrier": "private"}), 200)
+    ok(
+        s.post(
+            "/v1/entitlements/events",
+            json={"principal_id": p_conflict, "op": "add_barrier", "barrier": "private"},
+        ),
+        200,
+    )
     rec = ok(
         s.post(
             "/v1/entitlements/reconcile",
             json={
                 "principals": [
-                    {"principal_id": p_conflict, "display_name": "Conflicter", "groups": [g_team], "barriers": ["public"]},
+                    {
+                        "principal_id": p_conflict,
+                        "display_name": "Conflicter",
+                        "groups": [g_team],
+                        "barriers": ["public"],
+                    },
                     {"principal_id": p_rev, "display_name": "Revokee", "groups": [g_team]},
                 ]
             },
@@ -1741,10 +2570,11 @@ def test_round3_audit_part1_barriers_citations_verification_promote_and_rooms(mp
         200,
     )
     assert any(e["principal_id"] == p_conflict and e["status"] == 409 for e in rec["errors"])
-    rev_groups = {r["group_id"] for r in cf.sql("select group_id from principal_group where principal_id = %s", p_rev)}
+    rev_groups = {
+        r["group_id"] for r in cf.sql("select group_id from principal_group where principal_id = %s", p_rev)
+    }
     assert g_titan not in rev_groups
 
-    # H2 + M-c + H3: Pre-join sandbox citations, pre-join grid citations (even after grid promotion!), AND verification endpoint quotes are hidden from newcomer!
     pub_lid = ok(mp["p"].post("/v1/labels:intern", json={"all_of": [], "any_of": []}), 200)["label_id"]
     room_cit = cf.space(alice, name="R3 Cit Verify", kind="private", members=[])
     grd_cit = ok(
@@ -1785,7 +2615,6 @@ def test_round3_audit_part1_barriers_citations_verification_promote_and_rooms(mp
         ),
         200,
     )
-    # Seed a completed verification check with quote/evidence on the pre-join answer (H3).
     chk_id = f"chk_r3_{tag}"
     from session_svc.verification import text_digest
 
@@ -1809,14 +2638,69 @@ def test_round3_audit_part1_barriers_citations_verification_promote_and_rooms(mp
         json.dumps([{"expr": "40 + 2 = 42"}]),
     )
     ok(s.post(f"/v1/spaces/{room_cit}/members", json={"principal_id": carol, "added_by": alice}), 200)
-    ok(s.post(f"/v1/spaces/{room_cit}/promote", json={"actor": alice, "kind": "message", "item_id": ans["message_id"]}), 200)
-    ok(s.post(f"/v1/spaces/{room_cit}/promote", json={"actor": alice, "kind": "grid", "item_id": grd_cit["grid_id"]}), 200)
+    ok(
+        s.post(
+            f"/v1/spaces/{room_cit}/promote",
+            json={"actor": alice, "kind": "message", "item_id": ans["message_id"]},
+        ),
+        200,
+    )
+    ok(
+        s.post(
+            f"/v1/spaces/{room_cit}/promote",
+            json={"actor": alice, "kind": "grid", "item_id": grd_cit["grid_id"]},
+        ),
+        200,
+    )
 
-    # Alice sees citations & verification quotes; newcomer Carol gets 404 on sandbox/grids citations AND stripped evidence on verification!
-    assert s.get("/v1/citations", params={"viewer": alice, "message_id": ans["message_id"], "server": "sandbox", "object_ref": f"cell_r3_{tag}"}).status_code == 200
-    assert s.get("/v1/citations", params={"viewer": carol, "message_id": ans["message_id"], "server": "sandbox", "object_ref": f"cell_r3_{tag}"}).status_code == 404
-    assert s.get("/v1/citations", params={"viewer": alice, "message_id": ans["message_id"], "server": "grids", "object_ref": grd_cit["grid_id"]}).status_code == 200
-    assert s.get("/v1/citations", params={"viewer": carol, "message_id": ans["message_id"], "server": "grids", "object_ref": grd_cit["grid_id"]}).status_code == 404
+    assert (
+        s.get(
+            "/v1/citations",
+            params={
+                "viewer": alice,
+                "message_id": ans["message_id"],
+                "server": "sandbox",
+                "object_ref": f"cell_r3_{tag}",
+            },
+        ).status_code
+        == 200
+    )
+    assert (
+        s.get(
+            "/v1/citations",
+            params={
+                "viewer": carol,
+                "message_id": ans["message_id"],
+                "server": "sandbox",
+                "object_ref": f"cell_r3_{tag}",
+            },
+        ).status_code
+        == 404
+    )
+    assert (
+        s.get(
+            "/v1/citations",
+            params={
+                "viewer": alice,
+                "message_id": ans["message_id"],
+                "server": "grids",
+                "object_ref": grd_cit["grid_id"],
+            },
+        ).status_code
+        == 200
+    )
+    assert (
+        s.get(
+            "/v1/citations",
+            params={
+                "viewer": carol,
+                "message_id": ans["message_id"],
+                "server": "grids",
+                "object_ref": grd_cit["grid_id"],
+            },
+        ).status_code
+        == 404
+    )
 
     v_alice = ok(s.get(f"/v1/messages/{ans['message_id']}/verification", params={"viewer": alice}), 200)
     v_carol = ok(s.get(f"/v1/messages/{ans['message_id']}/verification", params={"viewer": carol}), 200)
@@ -1827,7 +2711,6 @@ def test_round3_audit_part1_barriers_citations_verification_promote_and_rooms(mp
     assert "SECRET_SALARY" not in json.dumps(v_carol)
     assert "art_unpromoted" not in json.dumps(v_carol)
 
-    # M-a: Firm-wide verification_floor='required' blocks promoting unverified agent file even when room mode is 'off'!
     room_vf = cf.space(alice, name="R3 VFloor", kind="private", members=[])
     t_vf = cf.task(room_vf, alice)
     art_vf = ok(
@@ -1844,7 +2727,9 @@ def test_round3_audit_part1_barriers_citations_verification_promote_and_rooms(mp
     )
     ok(s.put(f"/v1/spaces/{room_vf}/verification-setting", json={"principal_id": alice, "mode": "off"}), 200)
     ok(s.post(f"/v1/spaces/{room_vf}/members", json={"principal_id": carol, "added_by": alice}), 200)
-    orig_floor = cf.sql("select verification_floor from platform_config order by version desc limit 1")[0]["verification_floor"]
+    orig_floor = cf.sql("select verification_floor from platform_config order by version desc limit 1")[0][
+        "verification_floor"
+    ]
     try:
         cf.sql("update platform_config set verification_floor = 'required'")
         assert (
@@ -1857,13 +2742,16 @@ def test_round3_audit_part1_barriers_citations_verification_promote_and_rooms(mp
     finally:
         cf.sql("update platform_config set verification_floor = %s", orig_floor)
 
-    # L-a + L-d: Reopening closed multi-alt room after division tightened to strict returns 409;
-    # POST /v1/divisions omitting label_mode preserves 'strict' and relaxing without sharing.relax returns 403!
     div_id = f"r3_div_{tag}"
     ok(
         s.post(
             "/v1/divisions",
-            json={"actor": admin, "division_id": div_id, "display_name": "R3 Div", "label_mode": "per_person"},
+            json={
+                "actor": admin,
+                "division_id": div_id,
+                "display_name": "R3 Div",
+                "label_mode": "per_person",
+            },
         ),
         200,
     )
@@ -1884,22 +2772,40 @@ def test_round3_audit_part1_barriers_citations_verification_promote_and_rooms(mp
     ok(s.post(f"/v1/spaces/{multi_rm}/close", json={"actor": alice, "reason": "done"}), 200)
     ok(s.patch(f"/v1/divisions/{div_id}", json={"actor": admin, "label_mode": "strict"}), 200)
     assert s.post(f"/v1/spaces/{multi_rm}/reopen", json={"actor": alice}).status_code == 409
-    # L-d: Omitting label_mode on POST /v1/divisions preserves 'strict'!
-    div_after = ok(s.post("/v1/divisions", json={"actor": admin, "division_id": div_id, "display_name": "R3 Div Renamed"}), 200)
+    div_after = ok(
+        s.post(
+            "/v1/divisions", json={"actor": admin, "division_id": div_id, "display_name": "R3 Div Renamed"}
+        ),
+        200,
+    )
     assert div_after["label_mode"] == "strict"
-    # L-d: Explicitly relaxing via POST /v1/divisions requires 'sharing.relax' permission (platform_admin has divisions.manage only)!
     p_divmgr = f"r3_divmgr_{tag}"
-    ok(s.post("/v1/principals", json={"principal_id": p_divmgr, "display_name": "DivMgr", "email": f"{p_divmgr}@t.local", "groups": [g_team]}), 200)
+    ok(
+        s.post(
+            "/v1/principals",
+            json={
+                "principal_id": p_divmgr,
+                "display_name": "DivMgr",
+                "email": f"{p_divmgr}@t.local",
+                "groups": [g_team],
+            },
+        ),
+        200,
+    )
     cf.role(p_divmgr, "platform_admin")
     assert (
         s.post(
             "/v1/divisions",
-            json={"actor": p_divmgr, "division_id": div_id, "display_name": "Try Relax", "label_mode": "per_person"},
+            json={
+                "actor": p_divmgr,
+                "division_id": div_id,
+                "display_name": "Try Relax",
+                "label_mode": "per_person",
+            },
         ).status_code
         == 403
     )
 
-    # L-b: flag_rule.note containing deal codename is screened in grids & question sets (403)!
     room_ac = cf.space(alice, name="R3 FlagNote AC", kind="private", members=[carol])
     assert (
         s.post(
@@ -1962,9 +2868,19 @@ def test_round3_audit_part2_propagation_hash_dlp_agent_and_sheets(mp):
             )
         raise AssertionError(f"could not claim {artifact_id}")
 
-    # R3-1: Inherited room-admission label on Alice's background copy does NOT propagate onto Dave's public copy!
     dave = f"r3_dave_{tag}"
-    ok(s.post("/v1/principals", json={"principal_id": dave, "display_name": "Dave", "email": f"{dave}@t.local", "groups": [g_team]}), 200)
+    ok(
+        s.post(
+            "/v1/principals",
+            json={
+                "principal_id": dave,
+                "display_name": "Dave",
+                "email": f"{dave}@t.local",
+                "groups": [g_team],
+            },
+        ),
+        200,
+    )
     room_dc = cf.space(dave, name="R3 Public DC", kind="private", members=[carol])
     public_text = f"Quarterly public market commentary {tag} with sufficient length beyond sixty four characters for stable hashing."
     dave_up = ok(_upload(s, room_dc, dave, name="press_release.pdf", text=public_text), 201)
@@ -1972,7 +2888,13 @@ def test_round3_audit_part2_propagation_hash_dlp_agent_and_sheets(mp):
     room_titan = ok(
         s.post(
             "/v1/spaces",
-            json={"kind": "private", "name": "R3 Titan Gated", "created_by": alice, "members": [bob], "admission": [[g_titan]]},
+            json={
+                "kind": "private",
+                "name": "R3 Titan Gated",
+                "created_by": alice,
+                "members": [bob],
+                "admission": [[g_titan]],
+            },
         ),
         200,
     )["space_id"]
@@ -1983,20 +2905,39 @@ def test_round3_audit_part2_propagation_hash_dlp_agent_and_sheets(mp):
     ok(
         s.post(
             f"/v1/file-text/{bg_a['artifact_id']}/sections",
-            json={"claim": cl_a, "from_ord": 0, "pages_read": 1, "sections": [{"page": 1, "heading": "Page 1", "text": public_text}]},
+            json={
+                "claim": cl_a,
+                "from_ord": 0,
+                "pages_read": 1,
+                "sections": [{"page": 1, "heading": "Page 1", "text": public_text}],
+            },
         ),
         200,
     )
-    ok(s.post(f"/v1/file-text/{bg_a['artifact_id']}/finish", json={"claim": cl_a, "page_count": 1, "meta": {}}), 200)
-    dave_labels = cf.sql("select label_ids from artifact where artifact_id = %s", dave_up["artifact_id"])[0]["label_ids"]
+    ok(
+        s.post(
+            f"/v1/file-text/{bg_a['artifact_id']}/finish", json={"claim": cl_a, "page_count": 1, "meta": {}}
+        ),
+        200,
+    )
+    dave_labels = cf.sql("select label_ids from artifact where artifact_id = %s", dave_up["artifact_id"])[0][
+        "label_ids"
+    ]
     assert dave_labels == []
     assert s.get(f"/v1/artifacts/{dave_up['artifact_id']}", params={"viewer": carol}).status_code == 200
 
-    # R3-3: 2-section inline upload and 2-section background upload produce IDENTICAL text_sha256!
     room_ab = cf.space(alice, name="R3 Hash AB", kind="private", members=[bob])
     room_ac = cf.space(alice, name="R3 Hash AC", kind="private", members=[carol])
-    sec1 = {"page": 1, "heading": f"Section Alpha {tag}", "text": "First section neutral financial commentary without any codenames present."}
-    sec2 = {"page": 2, "heading": f"Section Beta {tag}", "text": "Second section neutral operating commentary without any codenames present."}
+    sec1 = {
+        "page": 1,
+        "heading": f"Section Alpha {tag}",
+        "text": "First section neutral financial commentary without any codenames present.",
+    }
+    sec2 = {
+        "page": 2,
+        "heading": f"Section Beta {tag}",
+        "text": "Second section neutral operating commentary without any codenames present.",
+    }
     up_inline = ok(
         s.post(
             f"/v1/spaces/{room_ab}/uploads",
@@ -2022,15 +2963,23 @@ def test_round3_audit_part2_propagation_hash_dlp_agent_and_sheets(mp):
         ),
         200,
     )
-    ok(s.post(f"/v1/file-text/{up_bg['artifact_id']}/finish", json={"claim": cl_bg, "page_count": 2, "meta": {}}), 200)
-    h_in = cf.sql("select text_sha256 from artifact where artifact_id = %s", up_inline["artifact_id"])[0]["text_sha256"]
-    bg_row = cf.sql("select text_sha256, classification_state, label_ids from artifact where artifact_id = %s", up_bg["artifact_id"])[0]
+    ok(
+        s.post(
+            f"/v1/file-text/{up_bg['artifact_id']}/finish", json={"claim": cl_bg, "page_count": 2, "meta": {}}
+        ),
+        200,
+    )
+    h_in = cf.sql("select text_sha256 from artifact where artifact_id = %s", up_inline["artifact_id"])[0][
+        "text_sha256"
+    ]
+    bg_row = cf.sql(
+        "select text_sha256, classification_state, label_ids from artifact where artifact_id = %s",
+        up_bg["artifact_id"],
+    )[0]
     assert h_in and bg_row["text_sha256"] == h_in
     assert bg_row["classification_state"] == "failed" and len(bg_row["label_ids"]) >= 1
     assert s.get(f"/v1/artifacts/{up_bg['artifact_id']}", params={"viewer": carol}).status_code == 404
 
-    # R3-5: Separator evasions (VT, FF, NEL, U+3164, U+2800), split diacritic (и + ZWJ + U+0306 -> й),
-    # mixed Latin-in-Cyrillic (Титaн), en-dash pattern matching ASCII hyphen (Deal-Seven), and reversed dash class [:–-]!
     g_r35 = f"r35_ev_{tag}"
     ok(
         s.post(
@@ -2052,25 +3001,38 @@ def test_round3_audit_part2_propagation_hash_dlp_agent_and_sheets(mp):
             f"Project\x85{tc}",
             f"Project\u3164{tc}",
             f"Project\u2800{tc}",
-            "Титaн",  # Latin 'a' inside Cyrillic 'Титан'
-            "и\u200d\u0306од",  # split diacritic -> 'йод'
-            "Deal-Seven",  # ASCII hyphen against en-dash pattern
-            "Code - Nine",  # reversed dash class [:–-]
+            "Титaн",
+            "и\u200d\u0306од",
+            "Deal-Seven",
+            "Code - Nine",
         ):
             assert (
-                s.post(f"/v1/spaces/{room_ac}/messages", json={"author": alice, "kind": "chat", "body": {"text": ev}}).status_code
+                s.post(
+                    f"/v1/spaces/{room_ac}/messages",
+                    json={"author": alice, "kind": "chat", "body": {"text": ev}},
+                ).status_code
                 == 403
             ), f"expected 403 for evasion payload {ev!r}"
     finally:
-        ok(s.post("/v1/groups", json={"actor": admin, "group_id": g_r35, "display_name": "R35 Evade", "dlp_patterns": []}), 200)
+        ok(
+            s.post(
+                "/v1/groups",
+                json={"actor": admin, "group_id": g_r35, "display_name": "R35 Evade", "dlp_patterns": []},
+            ),
+            200,
+        )
 
-    # R3-6: Brand-new never-interned group DLP pattern on agent diagram/scenario/artifact succeeds 201 on FIRST try!
     g_fresh = f"r36_fresh_{tag}"
     fresh_kw = f"FRESHR36KW{tag.upper()}"
     ok(
         s.post(
             "/v1/groups",
-            json={"actor": admin, "group_id": g_fresh, "display_name": "Fresh R36", "dlp_patterns": [fresh_kw]},
+            json={
+                "actor": admin,
+                "group_id": g_fresh,
+                "display_name": "Fresh R36",
+                "dlp_patterns": [fresh_kw],
+            },
         ),
         200,
     )
@@ -2102,18 +3064,30 @@ def test_round3_audit_part2_propagation_hash_dlp_agent_and_sheets(mp):
             ),
             201,
         )
-        # Second fresh group for scenario (never interned before!)
         g_fresh2 = f"r36_fresh2_{tag}"
         fresh_kw2 = f"FRESHR36SCEN{tag.upper()}"
         ok(
             s.post(
                 "/v1/groups",
-                json={"actor": admin, "group_id": g_fresh2, "display_name": "Fresh R36 2", "dlp_patterns": [fresh_kw2]},
+                json={
+                    "actor": admin,
+                    "group_id": g_fresh2,
+                    "display_name": "Fresh R36 2",
+                    "dlp_patterns": [fresh_kw2],
+                },
             ),
             200,
         )
-        ok(s.post("/v1/entitlements/events", json={"principal_id": alice, "group_id": g_fresh2, "op": "add"}), 200)
-        ok(s.post("/v1/entitlements/events", json={"principal_id": bob, "group_id": g_fresh2, "op": "add"}), 200)
+        ok(
+            s.post(
+                "/v1/entitlements/events", json={"principal_id": alice, "group_id": g_fresh2, "op": "add"}
+            ),
+            200,
+        )
+        ok(
+            s.post("/v1/entitlements/events", json={"principal_id": bob, "group_id": g_fresh2, "op": "add"}),
+            200,
+        )
         t_fresh2 = cf.task(room_fresh, alice, role=role_r36)
         ok(
             s.post(
@@ -2123,26 +3097,64 @@ def test_round3_audit_part2_propagation_hash_dlp_agent_and_sheets(mp):
                     "document": {
                         "title": f"Model {fresh_kw2}",
                         "description": f"Calc for {fresh_kw2}",
-                        "inputs": [{"name": "x_val", "label": "X", "type": "currency", "unit": "$m", "default": 10, "min": 1, "max": 100}],
-                        "formulas": [{"name": "y_val", "label": "Y", "formula": "x_val * 2", "format": "currency", "unit": "$m"}],
-                        "outputs": [{"name": "y_val", "label": "Y", "format": "currency", "unit": "$m", "headline": True}],
+                        "inputs": [
+                            {
+                                "name": "x_val",
+                                "label": "X",
+                                "type": "currency",
+                                "unit": "$m",
+                                "default": 10,
+                                "min": 1,
+                                "max": 100,
+                            }
+                        ],
+                        "formulas": [
+                            {
+                                "name": "y_val",
+                                "label": "Y",
+                                "formula": "x_val * 2",
+                                "format": "currency",
+                                "unit": "$m",
+                            }
+                        ],
+                        "outputs": [
+                            {
+                                "name": "y_val",
+                                "label": "Y",
+                                "format": "currency",
+                                "unit": "$m",
+                                "headline": True,
+                            }
+                        ],
                     },
                 },
             ),
             201,
         )
-        # Third fresh group for agent artifact (never interned before!)
         g_fresh3 = f"r36_fresh3_{tag}"
         fresh_kw3 = f"FRESHR36ART{tag.upper()}"
         ok(
             s.post(
                 "/v1/groups",
-                json={"actor": admin, "group_id": g_fresh3, "display_name": "Fresh R36 3", "dlp_patterns": [fresh_kw3]},
+                json={
+                    "actor": admin,
+                    "group_id": g_fresh3,
+                    "display_name": "Fresh R36 3",
+                    "dlp_patterns": [fresh_kw3],
+                },
             ),
             200,
         )
-        ok(s.post("/v1/entitlements/events", json={"principal_id": alice, "group_id": g_fresh3, "op": "add"}), 200)
-        ok(s.post("/v1/entitlements/events", json={"principal_id": bob, "group_id": g_fresh3, "op": "add"}), 200)
+        ok(
+            s.post(
+                "/v1/entitlements/events", json={"principal_id": alice, "group_id": g_fresh3, "op": "add"}
+            ),
+            200,
+        )
+        ok(
+            s.post("/v1/entitlements/events", json={"principal_id": bob, "group_id": g_fresh3, "op": "add"}),
+            200,
+        )
         t_fresh3 = cf.task(room_fresh, alice, role=role_r36)
         ok(
             s.post(
@@ -2158,26 +3170,39 @@ def test_round3_audit_part2_propagation_hash_dlp_agent_and_sheets(mp):
         )
     finally:
         for gid in (g_fresh, f"r36_fresh2_{tag}", f"r36_fresh3_{tag}"):
-            s.post("/v1/groups", json={"actor": admin, "group_id": gid, "display_name": gid, "dlp_patterns": []})
+            s.post(
+                "/v1/groups", json={"actor": admin, "group_id": gid, "display_name": gid, "dlp_patterns": []}
+            )
 
-    # R3-8: Abandoned stale re-read on an already-'ready' file NEVER downgrades classification_state to 'failed'!
     r38_up = ok(_upload(s, room_ac, alice, name="r38_ready.pdf", text="Clean text already ready"), 201)
-    ok(s.post(f"/v1/spaces/{room_ac}/uploads/{r38_up['artifact_id']}/read-again", json={"viewer": alice}), 200)
+    ok(
+        s.post(f"/v1/spaces/{room_ac}/uploads/{r38_up['artifact_id']}/read-again", json={"viewer": alice}),
+        200,
+    )
     _claim_specific(r38_up["artifact_id"])
     cf.sql(
         "update file_text set attempts = 3, claimed_at = now() - interval '10 minutes' where artifact_id = %s",
         r38_up["artifact_id"],
     )
     ok(s.post("/v1/file-text/claim", json={}), 200)
-    assert cf.sql("select classification_state from artifact where artifact_id = %s", r38_up["artifact_id"])[0]["classification_state"] == "ready"
+    assert (
+        cf.sql("select classification_state from artifact where artifact_id = %s", r38_up["artifact_id"])[0][
+            "classification_state"
+        ]
+        == "ready"
+    )
     assert s.get(f"/v1/artifacts/{r38_up['artifact_id']}", params={"viewer": carol}).status_code == 200
 
-    # R3-9: Division room gated on [[g_titan]] CAN be named Project {tc} (200), while [[g_team]] division room returns 403!
     div_r39 = f"r39_div_{tag}"
     ok(
         s.post(
             "/v1/divisions",
-            json={"actor": admin, "division_id": div_r39, "display_name": "R39 Div", "group_ids": [g_team, g_titan]},
+            json={
+                "actor": admin,
+                "division_id": div_r39,
+                "display_name": "R39 Div",
+                "group_ids": [g_team, g_titan],
+            },
         ),
         200,
     )
@@ -2204,7 +3229,6 @@ def test_round3_audit_part2_propagation_hash_dlp_agent_and_sheets(mp):
         == 403
     )
 
-    # R3-10: Empty sheet name matching deal codename is blocked inline (403) AND quarantined in background!
     assert (
         s.post(
             f"/v1/spaces/{room_ac}/uploads",
@@ -2225,7 +3249,12 @@ def test_round3_audit_part2_propagation_hash_dlp_agent_and_sheets(mp):
     ok(
         s.post(
             f"/v1/file-text/{bg_sh['artifact_id']}/sections",
-            json={"claim": cl_sh, "from_ord": 0, "pages_read": 1, "sections": [{"page": 1, "heading": "Summary", "text": "1, 2, 3"}]},
+            json={
+                "claim": cl_sh,
+                "from_ord": 0,
+                "pages_read": 1,
+                "sections": [{"page": 1, "heading": "Summary", "text": "1, 2, 3"}],
+            },
         ),
         200,
     )
@@ -2236,7 +3265,12 @@ def test_round3_audit_part2_propagation_hash_dlp_agent_and_sheets(mp):
         ),
         200,
     )
-    assert cf.sql("select classification_state from artifact where artifact_id = %s", bg_sh["artifact_id"])[0]["classification_state"] == "failed"
+    assert (
+        cf.sql("select classification_state from artifact where artifact_id = %s", bg_sh["artifact_id"])[0][
+            "classification_state"
+        ]
+        == "failed"
+    )
     assert s.get(f"/v1/artifacts/{bg_sh['artifact_id']}", params={"viewer": carol}).status_code == 404
 
 
@@ -2261,13 +3295,21 @@ def test_round4_audit_barriers_reports_reconcile_re2_and_propagation(mp):
             )
         raise AssertionError(f"could not claim {artifact_id}")
 
-    # P1-N1 (Blocking): Peer-directory sync MUST NOT displace an opposing deal wall (Entra <-> SCIM both return 409)!
     dx, dy = f"r4_dx_{tag}", f"r4_dy_{tag}"
     ok(s.post("/v1/barriers/conflicts", json={"actor": admin, "barrier_a": dx, "barrier_b": dy}), 200)
     pat = f"r4_pat_{tag}"
     ok(s.post("/v1/principals", json={"principal_id": pat, "display_name": "Pat", "groups": [g_team]}), 200)
-    ok(s.post("/v1/entitlements/reconcile", json={"principals": [{"principal_id": pat, "display_name": "Pat", "groups": [g_team], "barriers": [dx]}]}), 200)
-    # Entra asserting opposing deal wall dy must fail 409 and preserve dx!
+    ok(
+        s.post(
+            "/v1/entitlements/reconcile",
+            json={
+                "principals": [
+                    {"principal_id": pat, "display_name": "Pat", "groups": [g_team], "barriers": [dx]}
+                ]
+            },
+        ),
+        200,
+    )
     assert (
         s.post(
             "/v1/auth/entra-sync",
@@ -2284,7 +3326,6 @@ def test_round4_audit_barriers_reports_reconcile_re2_and_propagation(mp):
         == 409
     )
     assert set(ok(s.get(f"/v1/principals/{pat}"), 200)["barriers"]) == {dx}
-    # Reverse: Entra sets dx on pat2, then SCIM reconcile asserting dy records 409 error and keeps dx!
     pat2 = f"r4_pat2_{tag}"
     ok(
         s.post(
@@ -2304,31 +3345,64 @@ def test_round4_audit_barriers_reports_reconcile_re2_and_propagation(mp):
     rec_dx = ok(
         s.post(
             "/v1/entitlements/reconcile",
-            json={"principals": [{"principal_id": pat2, "display_name": "Pat2", "groups": [g_team], "barriers": [dy]}]},
+            json={
+                "principals": [
+                    {"principal_id": pat2, "display_name": "Pat2", "groups": [g_team], "barriers": [dy]}
+                ]
+            },
         ),
         200,
     )
     assert any(e["principal_id"] == pat2 and e["status"] == 409 for e in rec_dx["errors"])
     assert set(ok(s.get(f"/v1/principals/{pat2}"), 200)["barriers"]) == {dx}
 
-    # P1-N3 + P1-N4 + P1-N5:
-    # (a) Leaver with conflicting acl_push barrier is STILL deactivated & stripped of groups;
-    # (b) Unknown group for one principal logs 400 error without rolling back another principal's revocation;
-    # (c) SCIM PATCH add/remove desk move works on an Entra 'public' user!
     leaver = f"r4_leaver_{tag}"
     bad_grp_u = f"r4_badg_{tag}"
     good_rev_u = f"r4_rev_{tag}"
-    ok(s.post("/v1/principals", json={"principal_id": leaver, "display_name": "Leaver", "groups": [g_team, g_titan]}), 200)
-    ok(s.post("/v1/entitlements/events", json={"principal_id": leaver, "op": "add_barrier", "barrier": "private"}), 200)
-    ok(s.post("/v1/principals", json={"principal_id": bad_grp_u, "display_name": "BadG", "groups": [g_team]}), 200)
-    ok(s.post("/v1/principals", json={"principal_id": good_rev_u, "display_name": "GoodRev", "groups": [g_team, g_titan]}), 200)
+    ok(
+        s.post(
+            "/v1/principals",
+            json={"principal_id": leaver, "display_name": "Leaver", "groups": [g_team, g_titan]},
+        ),
+        200,
+    )
+    ok(
+        s.post(
+            "/v1/entitlements/events",
+            json={"principal_id": leaver, "op": "add_barrier", "barrier": "private"},
+        ),
+        200,
+    )
+    ok(
+        s.post(
+            "/v1/principals", json={"principal_id": bad_grp_u, "display_name": "BadG", "groups": [g_team]}
+        ),
+        200,
+    )
+    ok(
+        s.post(
+            "/v1/principals",
+            json={"principal_id": good_rev_u, "display_name": "GoodRev", "groups": [g_team, g_titan]},
+        ),
+        200,
+    )
     rec_mix = ok(
         s.post(
             "/v1/entitlements/reconcile",
             json={
                 "principals": [
-                    {"principal_id": leaver, "display_name": "Leaver", "active": False, "groups": [], "barriers": ["public"]},
-                    {"principal_id": bad_grp_u, "display_name": "BadG", "groups": [g_team, f"no_such_grp_{tag}"]},
+                    {
+                        "principal_id": leaver,
+                        "display_name": "Leaver",
+                        "active": False,
+                        "groups": [],
+                        "barriers": ["public"],
+                    },
+                    {
+                        "principal_id": bad_grp_u,
+                        "display_name": "BadG",
+                        "groups": [g_team, f"no_such_grp_{tag}"],
+                    },
                     {"principal_id": good_rev_u, "display_name": "GoodRev", "groups": [g_team]},
                 ]
             },
@@ -2339,9 +3413,11 @@ def test_round4_audit_barriers_reports_reconcile_re2_and_propagation(mp):
     assert cf.sql("select group_id from principal_group where principal_id = %s", leaver) == []
     assert any(e["principal_id"] == leaver and e["status"] == 409 for e in rec_mix["errors"])
     assert any(e["principal_id"] == bad_grp_u and e["status"] == 400 for e in rec_mix["errors"])
-    assert {r["group_id"] for r in cf.sql("select group_id from principal_group where principal_id = %s", good_rev_u)} == {g_team}
+    assert {
+        r["group_id"]
+        for r in cf.sql("select group_id from principal_group where principal_id = %s", good_rev_u)
+    } == {g_team}
 
-    # P1-N5: SCIM PATCH add ['private'] on Entra 'public' user succeeds 200; remove ['private'] + add ['public'] succeeds 200!
     desk_u = f"r4_desk_{tag}"
     ok(
         s.post(
@@ -2358,7 +3434,13 @@ def test_round4_audit_barriers_reports_reconcile_re2_and_propagation(mp):
         ),
         200,
     )
-    ok(s.patch(f"/scim/v2/Users/{desk_u}", json={"Operations": [{"op": "add", "path": "barriers", "value": ["private"]}]}), 200)
+    ok(
+        s.patch(
+            f"/scim/v2/Users/{desk_u}",
+            json={"Operations": [{"op": "add", "path": "barriers", "value": ["private"]}]},
+        ),
+        200,
+    )
     assert set(ok(s.get(f"/v1/principals/{desk_u}"), 200)["barriers"]) == {"private"}
     ok(
         s.patch(
@@ -2374,10 +3456,11 @@ def test_round4_audit_barriers_reports_reconcile_re2_and_propagation(mp):
     )
     assert set(ok(s.get(f"/v1/principals/{desk_u}"), 200)["barriers"]) == {"public"}
 
-    # P1-N2 (Blocking) + P1-N6: Passive & active citation-report leaks AND pre-join desk-approval notes blocked!
     room_rep = cf.space(alice, name="R4 Rep Verify", kind="private", members=[bob])
     t_rep = cf.task(room_rep, alice)
-    ans_rep = ok(s.post(f"/v1/tasks/{t_rep['task_id']}/deliver", json={"body": {"text": "Answer figure is 99."}}), 200)
+    ans_rep = ok(
+        s.post(f"/v1/tasks/{t_rep['task_id']}/deliver", json={"body": {"text": "Answer figure is 99."}}), 200
+    )
     from session_svc.verification import text_digest
 
     chk_rep = f"chk_r4_{tag}"
@@ -2399,14 +3482,39 @@ def test_round4_audit_barriers_reports_reconcile_re2_and_propagation(mp):
         chk_rep,
         json.dumps([{"server": "room_files", "object_ref": "art_hidden_r4", "quote": "SECRET_SALARY=999k"}]),
     )
-    # Alice reports claim 1 AND Bob approves answer at epoch 1 BEFORE Carol joins.
-    ok(s.post("/v1/citation-reports", json={"principal_id": alice, "message_id": ans_rep["message_id"], "claim_n": 1, "reason": "Check number"}), 201)
-    ok(s.post("/v1/desk-approvals", json={"principal_id": bob, "subject_kind": "message", "subject_id": ans_rep["message_id"], "note": "PREJOIN_SECRET_NOTE"}), 201)
+    ok(
+        s.post(
+            "/v1/citation-reports",
+            json={
+                "principal_id": alice,
+                "message_id": ans_rep["message_id"],
+                "claim_n": 1,
+                "reason": "Check number",
+            },
+        ),
+        201,
+    )
+    ok(
+        s.post(
+            "/v1/desk-approvals",
+            json={
+                "principal_id": bob,
+                "subject_kind": "message",
+                "subject_id": ans_rep["message_id"],
+                "note": "PREJOIN_SECRET_NOTE",
+            },
+        ),
+        201,
+    )
     ok(s.post(f"/v1/spaces/{room_rep}/members", json={"principal_id": carol, "added_by": alice}), 200)
-    ok(s.post(f"/v1/spaces/{room_rep}/promote", json={"actor": alice, "kind": "message", "item_id": ans_rep["message_id"]}), 200)
+    ok(
+        s.post(
+            f"/v1/spaces/{room_rep}/promote",
+            json={"actor": alice, "kind": "message", "item_id": ans_rep["message_id"]},
+        ),
+        200,
+    )
 
-    # Passive leak check (P1-N2 + R5-6) + pre-join signoff note check (P1-N6):
-    # Pre-join report is completely hidden from Carol (even its free-text reason!), while Alice still sees it!
     v_a = ok(s.get(f"/v1/messages/{ans_rep['message_id']}/verification", params={"viewer": alice}), 200)
     assert len(v_a["reports"]) == 1 and v_a["reports"][0]["quote"] == "SECRET_SALARY=999k"
     v_c = ok(s.get(f"/v1/messages/{ans_rep['message_id']}/verification", params={"viewer": carol}), 200)
@@ -2414,16 +3522,26 @@ def test_round4_audit_barriers_reports_reconcile_re2_and_propagation(mp):
     assert v_c["approvals"] == []
     assert "SECRET_SALARY" not in json.dumps(v_c)
     assert "PREJOIN_SECRET_NOTE" not in json.dumps(v_c)
-    # Active leak check (P1-N2): Carol filing a report on claim_n=1 MUST NOT copy hidden pre-join evidence!
     r_c = ok(
-        s.post("/v1/citation-reports", json={"principal_id": carol, "message_id": ans_rep["message_id"], "claim_n": 1, "reason": "Probing claim"}),
+        s.post(
+            "/v1/citation-reports",
+            json={
+                "principal_id": carol,
+                "message_id": ans_rep["message_id"],
+                "claim_n": 1,
+                "reason": "Probing claim",
+            },
+        ),
         201,
     )
     assert len(r_c["reports"]) == 1
-    assert r_c["reports"][0]["quote"] == "" and r_c["reports"][0]["object_ref"] == "" and r_c["reports"][0]["server"] == ""
+    assert (
+        r_c["reports"][0]["quote"] == ""
+        and r_c["reports"][0]["object_ref"] == ""
+        and r_c["reports"][0]["server"] == ""
+    )
     assert "SECRET_SALARY" not in json.dumps(r_c) and "art_hidden_r4" not in json.dumps(r_c)
 
-    # P2-N1 (Blocking) + P2-N5 + N11: Full Unicode RE2 shorthands (\b, \w, \s), letter ranges [А-Я], full-width （）!
     room_ac = cf.space(alice, name="R4 RE2 AC", kind="private", members=[carol])
     g_uni = f"r4_uni_{tag}"
     try:
@@ -2449,7 +3567,10 @@ def test_round4_audit_barriers_reports_reconcile_re2_and_propagation(mp):
             ),
             200,
         )
-        ok(s.post("/v1/entitlements/events", json={"principal_id": alice, "group_id": g_uni, "op": "add"}), 200)
+        ok(
+            s.post("/v1/entitlements/events", json={"principal_id": alice, "group_id": g_uni, "op": "add"}),
+            200,
+        )
         for blocked_txt in (
             "Проект Титан закрыт",
             "deal Ørsted now",
@@ -2462,54 +3583,106 @@ def test_round4_audit_barriers_reports_reconcile_re2_and_propagation(mp):
             "タイタン（仮称）",
         ):
             assert (
-                s.post(f"/v1/spaces/{room_ac}/messages", json={"author": alice, "kind": "chat", "body": {"text": blocked_txt}}).status_code
+                s.post(
+                    f"/v1/spaces/{room_ac}/messages",
+                    json={"author": alice, "kind": "chat", "body": {"text": blocked_txt}},
+                ).status_code
                 == 403
             ), f"expected 403 for {blocked_txt!r}"
-        # P2-N5: [А-Я]{2}\s?\d{6} must NOT false-positive on Latin "Invoice AB 123456 paid", and \bТитан\b allows "Супертитан"!
         for allowed_txt in ("Invoice AB 123456 paid", "Супертитан"):
             assert (
-                s.post(f"/v1/spaces/{room_ac}/messages", json={"author": alice, "kind": "chat", "body": {"text": allowed_txt}}).status_code
+                s.post(
+                    f"/v1/spaces/{room_ac}/messages",
+                    json={"author": alice, "kind": "chat", "body": {"text": allowed_txt}},
+                ).status_code
                 == 200
             ), f"expected 200 for {allowed_txt!r}"
-        # P2-N1: Mid-pattern \b, \B, and {,n} rejected 400!
         for unsupported in (r"foo\b\s+bar", r"foo\B", r"a{,5}b", r"foo(?:a|\bbar)"):
             assert (
                 s.post(
                     "/v1/groups",
-                    json={"actor": admin, "group_id": g_uni, "display_name": "Bad", "dlp_patterns": [unsupported]},
+                    json={
+                        "actor": admin,
+                        "group_id": g_uni,
+                        "display_name": "Bad",
+                        "dlp_patterns": [unsupported],
+                    },
                 ).status_code
                 == 400
             ), f"expected 400 for unsupported pattern {unsupported!r}"
     finally:
-        ok(s.post("/v1/groups", json={"actor": admin, "group_id": g_uni, "display_name": "Unicode RE2", "dlp_patterns": []}), 200)
+        ok(
+            s.post(
+                "/v1/groups",
+                json={"actor": admin, "group_id": g_uni, "display_name": "Unicode RE2", "dlp_patterns": []},
+            ),
+            200,
+        )
 
-    # P2-N2: Background upload after a new DLP rule propagates text-discovered label to OLDER same-text copy!
     late_kw = f"LATER4N2KW{tag.upper()}"
     late_text = f"Confidential memorandum discussing {late_kw} valuation metrics with more than sixty four characters."
-    old_copy = ok(_upload(s, room_ac, alice, name="old_before_rule.pdf", text=late_text, sha=f"r4n2_old_{tag}"), 201)
+    old_copy = ok(
+        _upload(s, room_ac, alice, name="old_before_rule.pdf", text=late_text, sha=f"r4n2_old_{tag}"), 201
+    )
     assert s.get(f"/v1/artifacts/{old_copy['artifact_id']}", params={"viewer": carol}).status_code == 200
     g_late = f"r4_late_{tag}"
     try:
-        ok(s.post("/v1/groups", json={"actor": admin, "group_id": g_late, "display_name": "Late", "dlp_patterns": [late_kw]}), 200)
-        ok(s.post("/v1/entitlements/events", json={"principal_id": alice, "group_id": g_late, "op": "add"}), 200)
+        ok(
+            s.post(
+                "/v1/groups",
+                json={"actor": admin, "group_id": g_late, "display_name": "Late", "dlp_patterns": [late_kw]},
+            ),
+            200,
+        )
+        ok(
+            s.post("/v1/entitlements/events", json={"principal_id": alice, "group_id": g_late, "op": "add"}),
+            200,
+        )
         room_solo = cf.space(alice, name="R4 N2 Solo", kind="private", members=[])
-        bg_new = ok(_upload(s, room_solo, alice, name="new_bg.pdf", text="", text_pending=True, sha=f"r4n2_new_{tag}"), 201)
+        bg_new = ok(
+            _upload(
+                s, room_solo, alice, name="new_bg.pdf", text="", text_pending=True, sha=f"r4n2_new_{tag}"
+            ),
+            201,
+        )
         cl_n2 = _claim_specific(bg_new["artifact_id"])
         ok(
             s.post(
                 f"/v1/file-text/{bg_new['artifact_id']}/sections",
-                json={"claim": cl_n2, "from_ord": 0, "pages_read": 1, "sections": [{"page": 1, "heading": "Page 1", "text": late_text}]},
+                json={
+                    "claim": cl_n2,
+                    "from_ord": 0,
+                    "pages_read": 1,
+                    "sections": [{"page": 1, "heading": "Page 1", "text": late_text}],
+                },
             ),
             200,
         )
-        ok(s.post(f"/v1/file-text/{bg_new['artifact_id']}/finish", json={"claim": cl_n2, "page_count": 1, "meta": {}}), 200)
-        # Older copy in room_ac MUST now carry the label and Carol gets 404!
-        assert len(cf.sql("select label_ids from artifact where artifact_id = %s", old_copy["artifact_id"])[0]["label_ids"]) >= 1
+        ok(
+            s.post(
+                f"/v1/file-text/{bg_new['artifact_id']}/finish",
+                json={"claim": cl_n2, "page_count": 1, "meta": {}},
+            ),
+            200,
+        )
+        assert (
+            len(
+                cf.sql("select label_ids from artifact where artifact_id = %s", old_copy["artifact_id"])[0][
+                    "label_ids"
+                ]
+            )
+            >= 1
+        )
         assert s.get(f"/v1/artifacts/{old_copy['artifact_id']}", params={"viewer": carol}).status_code == 404
     finally:
-        ok(s.post("/v1/groups", json={"actor": admin, "group_id": g_late, "display_name": "Late", "dlp_patterns": []}), 200)
+        ok(
+            s.post(
+                "/v1/groups",
+                json={"actor": admin, "group_id": g_late, "display_name": "Late", "dlp_patterns": []},
+            ),
+            200,
+        )
 
-    # P2-N3: Inherited-only label on re-read cancels running reader task, labels delivered answer, and writes audit_event!
     n3_text = f"Neutral financial table {tag} with more than sixty four characters for inherited task cancellation test."
     n3_copy = ok(_upload(s, room_ac, alice, name="n3_pub.pdf", text=n3_text, sha=f"r4n3_a_{tag}"), 201)
     pub_lid = ok(mp["p"].post("/v1/labels:intern", json={"all_of": [], "any_of": []}), 200)["label_id"]
@@ -2525,38 +3698,81 @@ def test_round4_audit_barriers_reports_reconcile_re2_and_propagation(mp):
             n3_copy["artifact_id"],
             json.dumps({"artifact_id": n3_copy["artifact_id"]}),
         )
-    ans_n3 = ok(s.post(f"/v1/tasks/{t_done['task_id']}/deliver", json={"body": {"text": "Delivered from n3_pub"}}), 200)
-    # Now Alice uploads same text into room_ab with explicit g_titan label, then re-reads n3_copy in room_ac!
+    ans_n3 = ok(
+        s.post(f"/v1/tasks/{t_done['task_id']}/deliver", json={"body": {"text": "Delivered from n3_pub"}}),
+        200,
+    )
     room_ab = cf.space(alice, name="R4 N3 AB", kind="private", members=[bob])
-    ok(_upload(s, room_ab, alice, name="n3_titan.pdf", text=n3_text, label_groups=[g_titan], sha=f"r4n3_b_{tag}"), 201)
-    ok(s.post(f"/v1/spaces/{room_ac}/uploads/{n3_copy['artifact_id']}/read-again", json={"viewer": alice}), 200)
+    ok(
+        _upload(
+            s, room_ab, alice, name="n3_titan.pdf", text=n3_text, label_groups=[g_titan], sha=f"r4n3_b_{tag}"
+        ),
+        201,
+    )
+    ok(
+        s.post(f"/v1/spaces/{room_ac}/uploads/{n3_copy['artifact_id']}/read-again", json={"viewer": alice}),
+        200,
+    )
     cl_n3 = _claim_specific(n3_copy["artifact_id"])
     ok(
         s.post(
             f"/v1/file-text/{n3_copy['artifact_id']}/sections",
-            json={"claim": cl_n3, "from_ord": 0, "pages_read": 1, "sections": [{"page": 1, "heading": "Page 1", "text": n3_text}]},
+            json={
+                "claim": cl_n3,
+                "from_ord": 0,
+                "pages_read": 1,
+                "sections": [{"page": 1, "heading": "Page 1", "text": n3_text}],
+            },
         ),
         200,
     )
-    ok(s.post(f"/v1/file-text/{n3_copy['artifact_id']}/finish", json={"claim": cl_n3, "page_count": 1, "meta": {}}), 200)
+    ok(
+        s.post(
+            f"/v1/file-text/{n3_copy['artifact_id']}/finish",
+            json={"claim": cl_n3, "page_count": 1, "meta": {}},
+        ),
+        200,
+    )
     assert cf.sql("select status from task where task_id = %s", t_run["task_id"])[0]["status"] == "cancelled"
-    ans_n3_lids = cf.sql("select label_ids from message where message_id = %s", ans_n3["message_id"])[0]["label_ids"]
-    assert len(ans_n3_lids) >= 2  # public + inherited Titan label
-    assert cf.sql("select count(*)::int as c from audit_event where stream = 'content_guard' and record_id = %s", n3_copy["artifact_id"])[0]["c"] >= 1
+    ans_n3_lids = cf.sql("select label_ids from message where message_id = %s", ans_n3["message_id"])[0][
+        "label_ids"
+    ]
+    assert len(ans_n3_lids) >= 2
+    assert (
+        cf.sql(
+            "select count(*)::int as c from audit_event where stream = 'content_guard' and record_id = %s",
+            n3_copy["artifact_id"],
+        )[0]["c"]
+        >= 1
+    )
 
-    # P2-N4: Metadata-only match (sheet name) does NOT spread by text_sha256 to Dave's clean public copy in another room!
     dave_n4 = f"r4_dave_{tag}"
-    ok(s.post("/v1/principals", json={"principal_id": dave_n4, "display_name": "DaveN4", "groups": [g_team]}), 200)
+    ok(
+        s.post(
+            "/v1/principals", json={"principal_id": dave_n4, "display_name": "DaveN4", "groups": [g_team]}
+        ),
+        200,
+    )
     room_dn4 = cf.space(dave_n4, name="R4 N4 Dave", kind="private", members=[carol])
     n4_text = f"Clean public spreadsheet summary {tag} with more than sixty four characters for metadata isolation test."
-    dave_n4_art = ok(_upload(s, room_dn4, dave_n4, name="dave_clean.xlsx", text=n4_text, sha=f"r4n4_dave_{tag}"), 201)
+    dave_n4_art = ok(
+        _upload(s, room_dn4, dave_n4, name="dave_clean.xlsx", text=n4_text, sha=f"r4n4_dave_{tag}"), 201
+    )
     room_mal = cf.space(carol, name="R4 N4 Carol Solo", kind="private", members=[])
-    mal_bg = ok(_upload(s, room_mal, carol, name="mal_sheet.xlsx", text="", text_pending=True, sha=f"r4n4_mal_{tag}"), 201)
+    mal_bg = ok(
+        _upload(s, room_mal, carol, name="mal_sheet.xlsx", text="", text_pending=True, sha=f"r4n4_mal_{tag}"),
+        201,
+    )
     cl_n4 = _claim_specific(mal_bg["artifact_id"])
     ok(
         s.post(
             f"/v1/file-text/{mal_bg['artifact_id']}/sections",
-            json={"claim": cl_n4, "from_ord": 0, "pages_read": 1, "sections": [{"page": 1, "heading": "Page 1", "text": n4_text}]},
+            json={
+                "claim": cl_n4,
+                "from_ord": 0,
+                "pages_read": 1,
+                "sections": [{"page": 1, "heading": "Page 1", "text": n4_text}],
+            },
         ),
         200,
     )
@@ -2567,12 +3783,27 @@ def test_round4_audit_barriers_reports_reconcile_re2_and_propagation(mp):
         ),
         200,
     )
-    assert cf.sql("select label_ids from artifact where artifact_id = %s", dave_n4_art["artifact_id"])[0]["label_ids"] == []
+    assert (
+        cf.sql("select label_ids from artifact where artifact_id = %s", dave_n4_art["artifact_id"])[0][
+            "label_ids"
+        ]
+        == []
+    )
     assert s.get(f"/v1/artifacts/{dave_n4_art['artifact_id']}", params={"viewer": carol}).status_code == 200
 
-    # P2-N8: PATCH /admission refuses widening a deal-named division room to a group that doesn't require the deal!
     div_n8 = f"r4_div_n8_{tag}"
-    ok(s.post("/v1/divisions", json={"actor": admin, "division_id": div_n8, "display_name": "R4 N8 Div", "group_ids": [g_team, g_titan]}), 200)
+    ok(
+        s.post(
+            "/v1/divisions",
+            json={
+                "actor": admin,
+                "division_id": div_n8,
+                "display_name": "R4 N8 Div",
+                "group_ids": [g_team, g_titan],
+            },
+        ),
+        200,
+    )
     sp_n8 = ok(
         s.post(
             f"/v1/divisions/{div_n8}/spaces",
@@ -2595,11 +3826,6 @@ def test_round5_audit_unchecked_reports_reconcile_grants_prehire_patch_and_re2(m
     alice, carol, admin = mp["alice"], mp["carol"], mp["admin"]
     g_team, g_titan, tag = mp["g_team"], mp["g_titan"], mp["tag"]
 
-    # R5-1 + R5-6: Unchecked answer with citation report:
-    # - Alice (pre-join reporter) STILL sees her quote/object_ref on GET /verification (reverse bug fixed!);
-    # - Carol (post-join newcomer) sees NO pre-join report (reason/quote hidden) AND posting her own report
-    #   on the unchecked answer does NOT reveal Alice's pre-join report or quote!
-    # R6-5: Register a self-contained test role so this test passes standalone without relying on earlier tests.
     r5_role = f"r5_lead_{tag}"
     ok(
         s.post(
@@ -2610,26 +3836,40 @@ def test_round5_audit_unchecked_reports_reconcile_grants_prehire_patch_and_re2(m
     )
     room_u = cf.space(alice, name="R5 Unchecked Rep", kind="private", members=[])
     t_u = cf.task(room_u, alice, role=r5_role)
-    ans_u = ok(s.post(f"/v1/tasks/{t_u['task_id']}/deliver", json={"body": {"text": "Unchecked answer 123."}}), 200)
+    ans_u = ok(
+        s.post(f"/v1/tasks/{t_u['task_id']}/deliver", json={"body": {"text": "Unchecked answer 123."}}), 200
+    )
     ok(
         s.post(
             "/v1/citation-reports",
             json={
                 "principal_id": alice,
                 "message_id": ans_u["message_id"],
-                "evidence": {"server": "room_files", "object_ref": "art_hidden_r5", "quote": "SECRET_SALARY=999k"},
+                "evidence": {
+                    "server": "room_files",
+                    "object_ref": "art_hidden_r5",
+                    "quote": "SECRET_SALARY=999k",
+                },
                 "reason": "PREJOIN_SECRET_REASON",
             },
         ),
         201,
     )
     ok(s.post(f"/v1/spaces/{room_u}/members", json={"principal_id": carol, "added_by": alice}), 200)
-    ok(s.post(f"/v1/spaces/{room_u}/promote", json={"actor": alice, "kind": "message", "item_id": ans_u["message_id"]}), 200)
+    ok(
+        s.post(
+            f"/v1/spaces/{room_u}/promote",
+            json={"actor": alice, "kind": "message", "item_id": ans_u["message_id"]},
+        ),
+        200,
+    )
     v_alice_u = ok(s.get(f"/v1/messages/{ans_u['message_id']}/verification", params={"viewer": alice}), 200)
     assert len(v_alice_u["reports"]) == 1 and v_alice_u["reports"][0]["quote"] == "SECRET_SALARY=999k"
     v_carol_u = ok(s.get(f"/v1/messages/{ans_u['message_id']}/verification", params={"viewer": carol}), 200)
     assert v_carol_u["reports"] == []
-    assert "SECRET_SALARY" not in json.dumps(v_carol_u) and "PREJOIN_SECRET_REASON" not in json.dumps(v_carol_u)
+    assert "SECRET_SALARY" not in json.dumps(v_carol_u) and "PREJOIN_SECRET_REASON" not in json.dumps(
+        v_carol_u
+    )
     r_carol_u = ok(
         s.post(
             "/v1/citation-reports",
@@ -2646,15 +3886,18 @@ def test_round5_audit_unchecked_reports_reconcile_grants_prehire_patch_and_re2(m
     assert "PREJOIN_SECRET_REASON" not in json.dumps(r_carol_u)
     assert len(r_carol_u["reports"]) == 1 and r_carol_u["reports"][0]["quote"] == ""
 
-    # R5-2: Reconcile MUST NOT grant new groups, compliance_admin, or create/reactivate a user when barrier sync fails!
-    # (a) New hire with conflicting walls [public, private] is rolled back completely (not created)!
     newhire = f"r5_newhire_{tag}"
     rec_nh = ok(
         s.post(
             "/v1/entitlements/reconcile",
             json={
                 "principals": [
-                    {"principal_id": newhire, "display_name": "NewHire", "groups": [g_titan], "barriers": ["public", "private"]},
+                    {
+                        "principal_id": newhire,
+                        "display_name": "NewHire",
+                        "groups": [g_titan],
+                        "barriers": ["public", "private"],
+                    },
                 ]
             },
         ),
@@ -2663,11 +3906,20 @@ def test_round5_audit_unchecked_reports_reconcile_grants_prehire_patch_and_re2(m
     assert any(e["principal_id"] == newhire and e["status"] == 409 for e in rec_nh["errors"])
     assert cf.sql("select 1 from principal where principal_id = %s", newhire) == []
 
-    # (b) Existing public-side analyst whose private wall is refused (acl_push public) does NOT gain g_titan or compliance_admin,
-    #     while any group removal in the same item STILL applies!
     analyst = f"r5_analyst_{tag}"
-    ok(s.post("/v1/principals", json={"principal_id": analyst, "display_name": "Analyst", "groups": [g_team]}), 200)
-    ok(s.post("/v1/entitlements/events", json={"principal_id": analyst, "op": "add_barrier", "barrier": "public"}), 200)
+    ok(
+        s.post(
+            "/v1/principals", json={"principal_id": analyst, "display_name": "Analyst", "groups": [g_team]}
+        ),
+        200,
+    )
+    ok(
+        s.post(
+            "/v1/entitlements/events",
+            json={"principal_id": analyst, "op": "add_barrier", "barrier": "public"},
+        ),
+        200,
+    )
     rec_an = ok(
         s.post(
             "/v1/entitlements/reconcile",
@@ -2686,11 +3938,12 @@ def test_round5_audit_unchecked_reports_reconcile_grants_prehire_patch_and_re2(m
         200,
     )
     assert any(e["principal_id"] == analyst and e["status"] == 409 for e in rec_an["errors"])
-    an_groups = {r["group_id"] for r in cf.sql("select group_id from principal_group where principal_id = %s", analyst)}
+    an_groups = {
+        r["group_id"] for r in cf.sql("select group_id from principal_group where principal_id = %s", analyst)
+    }
     assert g_titan not in an_groups and g_team not in an_groups
     assert ok(s.get(f"/v1/principals/{analyst}"), 200)["is_compliance"] is False
 
-    # R5-3: Inactive pre-hire POSTed via SCIM with barriers=["public"] MUST store the wall so activation enforces it!
     prehire = f"r5_prehire_{tag}"
     ok(
         s.post(
@@ -2704,14 +3957,26 @@ def test_round5_audit_unchecked_reports_reconcile_grants_prehire_patch_and_re2(m
         ),
         201,
     )
-    pre_pid = cf.sql("select principal_id from principal where lower(upn) = %s", f"{prehire}@t.local")[0]["principal_id"]
+    pre_pid = cf.sql("select principal_id from principal where lower(upn) = %s", f"{prehire}@t.local")[0][
+        "principal_id"
+    ]
     assert set(ok(s.get(f"/v1/principals/{pre_pid}"), 200)["barriers"]) == {"public"}
 
-    # R5-5 + malformed-barrier leaver nit: SCIM PATCH deactivating a user with a conflicting OR malformed barrier
-    # in ANY operation order STILL deactivates the leaver and strips all groups!
     patch_leaver = f"r5_pleaver_{tag}"
-    ok(s.post("/v1/principals", json={"principal_id": patch_leaver, "display_name": "PLeaver", "groups": [g_team, g_titan]}), 200)
-    ok(s.post("/v1/entitlements/events", json={"principal_id": patch_leaver, "op": "add_barrier", "barrier": "private"}), 200)
+    ok(
+        s.post(
+            "/v1/principals",
+            json={"principal_id": patch_leaver, "display_name": "PLeaver", "groups": [g_team, g_titan]},
+        ),
+        200,
+    )
+    ok(
+        s.post(
+            "/v1/entitlements/events",
+            json={"principal_id": patch_leaver, "op": "add_barrier", "barrier": "private"},
+        ),
+        200,
+    )
     ok(
         s.patch(
             f"/scim/v2/Users/{patch_leaver}",
@@ -2727,15 +3992,25 @@ def test_round5_audit_unchecked_reports_reconcile_grants_prehire_patch_and_re2(m
     assert cf.sql("select active from principal where principal_id = %s", patch_leaver)[0]["active"] is False
     assert cf.sql("select group_id from principal_group where principal_id = %s", patch_leaver) == []
 
-    # Malformed barrier on deactivating PUT & reconcile ALSO still deactivates the leaver!
     badb_leaver = f"r5_badb_{tag}"
-    ok(s.post("/v1/principals", json={"principal_id": badb_leaver, "display_name": "BadB", "groups": [g_team]}), 200)
+    ok(
+        s.post(
+            "/v1/principals", json={"principal_id": badb_leaver, "display_name": "BadB", "groups": [g_team]}
+        ),
+        200,
+    )
     rec_badb = ok(
         s.post(
             "/v1/entitlements/reconcile",
             json={
                 "principals": [
-                    {"principal_id": badb_leaver, "display_name": "BadB", "active": False, "groups": [], "barriers": ["INVALID BARRIER!"]},
+                    {
+                        "principal_id": badb_leaver,
+                        "display_name": "BadB",
+                        "active": False,
+                        "groups": [],
+                        "barriers": ["INVALID BARRIER!"],
+                    },
                 ]
             },
         ),
@@ -2744,7 +4019,6 @@ def test_round5_audit_unchecked_reports_reconcile_grants_prehire_patch_and_re2(m
     assert cf.sql("select active from principal where principal_id = %s", badb_leaver)[0]["active"] is False
     assert any(e["principal_id"] == badb_leaver and e["status"] == 400 for e in rec_badb["errors"])
 
-    # R5-4 + R6-2 + [ｦ-ﾟ] nit: Repeated-group \b, escaped-pipe \|\b, [)]-masked group \b, and NFKC-invalid range [ｦ-ﾟ] all return 400!
     g_r5re = f"r5_re_{tag}"
     for bad_pat in (
         r"(?:\b\d{4}-){3}\d{4}\b",
@@ -2761,8 +4035,6 @@ def test_round5_audit_unchecked_reports_reconcile_grants_prehire_patch_and_re2(m
             == 400
         ), f"expected 400 for {bad_pat!r}"
 
-    # R6-1 (Blocking): SCIM POST/PUT and reconcile MUST reject inactive pre-hires or already-inactive accounts with
-    # invalid/conflicting walls (400/409) instead of saving an unwalled account!
     bad_pre1 = f"r6_badpre1_{tag}"
     assert (
         s.post(
@@ -2793,7 +4065,6 @@ def test_round5_audit_unchecked_reports_reconcile_grants_prehire_patch_and_re2(m
     )
     assert cf.sql("select 1 from principal where lower(upn) = %s", f"{bad_pre2}@t.local") == []
 
-    # PUT on an already-inactive pre-hire with invalid/conflicting wall ALSO fails 400/409 (keeping existing valid wall)!
     assert (
         s.put(
             f"/scim/v2/Users/{pre_pid}",
@@ -2808,14 +4079,19 @@ def test_round5_audit_unchecked_reports_reconcile_grants_prehire_patch_and_re2(m
     )
     assert set(ok(s.get(f"/v1/principals/{pre_pid}"), 200)["barriers"]) == {"public"}
 
-    # Reconcile new inactive pre-hire with conflicting walls rolls back completely (not saved unwalled)!
     rec_pre = f"r6_recpre_{tag}"
     rec_r6 = ok(
         s.post(
             "/v1/entitlements/reconcile",
             json={
                 "principals": [
-                    {"principal_id": rec_pre, "display_name": "RecPre", "active": False, "groups": [], "barriers": ["public", "private"]},
+                    {
+                        "principal_id": rec_pre,
+                        "display_name": "RecPre",
+                        "active": False,
+                        "groups": [],
+                        "barriers": ["public", "private"],
+                    },
                 ]
             },
         ),
@@ -2824,16 +4100,32 @@ def test_round5_audit_unchecked_reports_reconcile_grants_prehire_patch_and_re2(m
     assert any(e["principal_id"] == rec_pre and e["status"] == 409 for e in rec_r6["errors"])
     assert cf.sql("select 1 from principal where principal_id = %s", rec_pre) == []
 
-    # R6-4: Refused wall during reconcile MUST NOT grant can_act=True to an existing user with can_act=False!
     no_act = f"r6_noact_{tag}"
-    ok(s.post("/v1/principals", json={"principal_id": no_act, "display_name": "NoAct", "groups": [g_team], "can_act": False}), 200)
-    ok(s.post("/v1/entitlements/events", json={"principal_id": no_act, "op": "add_barrier", "barrier": "public"}), 200)
+    ok(
+        s.post(
+            "/v1/principals",
+            json={"principal_id": no_act, "display_name": "NoAct", "groups": [g_team], "can_act": False},
+        ),
+        200,
+    )
+    ok(
+        s.post(
+            "/v1/entitlements/events", json={"principal_id": no_act, "op": "add_barrier", "barrier": "public"}
+        ),
+        200,
+    )
     rec_ca = ok(
         s.post(
             "/v1/entitlements/reconcile",
             json={
                 "principals": [
-                    {"principal_id": no_act, "display_name": "NoAct", "groups": [g_team], "barriers": ["private"], "can_act": True},
+                    {
+                        "principal_id": no_act,
+                        "display_name": "NoAct",
+                        "groups": [g_team],
+                        "barriers": ["private"],
+                        "can_act": True,
+                    },
                 ]
             },
         ),
@@ -2858,31 +4150,38 @@ def test_library_calculators_with_restricted_text_are_labelled_or_refused(mp):
         "formulas": [{"name": "net", "label": "Net", "formula": "gross - fee", "format": "percent"}],
         "outputs": [{"name": "net", "label": "Net", "format": "percent", "headline": True}],
     }
-    golden = [{"name": "Base", "inputs": {"gross": 15.0}, "expect": {"net": {"value": 13.0, "tolerance": 0.01}}}]
+    golden = [
+        {"name": "Base", "inputs": {"gross": 15.0}, "expect": {"net": {"value": 13.0, "tolerance": 0.01}}}
+    ]
 
     def create(who, slug, **kw):
-        return s.post("/v1/calculators", json={"actor": who, "slug": slug, "document": doc, "test_cases": golden, **kw})
+        return s.post(
+            "/v1/calculators", json={"actor": who, "slug": slug, "document": doc, "test_cases": golden, **kw}
+        )
 
     def labels(calc_id):
         with mp["cf"].tx() as conn:
-            return conn.execute("select label_ids from calculator_def where calc_id = %s", (calc_id,)).fetchone()["label_ids"]
+            return conn.execute(
+                "select label_ids from calculator_def where calc_id = %s", (calc_id,)
+            ).fetchone()["label_ids"]
 
-    # Creating one.
     assert create(carol, "secret-new", when_to_use=secret).status_code == 403
     assert labels(ok(create(alice, "secret-new", when_to_use=secret), 201)["calc_id"])
 
-    # Editing a personal one, and saving a new version of it.
     for who, allowed in ((carol, False), (alice, True)):
         edited, versioned = (ok(create(who, slug), 201)["calc_id"] for slug in ("to-edit", "to-version"))
         patch = s.patch(f"/v1/calculators/{edited}", json={"actor": who, "when_to_use": secret})
         version = s.post(
-            f"/v1/calculators/{versioned}/versions", json={"actor": who, "document": doc, "change_note": secret}
+            f"/v1/calculators/{versioned}/versions",
+            json={"actor": who, "document": doc, "change_note": secret},
         )
-        assert (patch.status_code, version.status_code) == ((200, 201) if allowed else (403, 403)), (patch.text, version.text)
+        assert (patch.status_code, version.status_code) == ((200, 201) if allowed else (403, 403)), (
+            patch.text,
+            version.text,
+        )
         assert bool(labels(edited)) is allowed
         assert bool(labels(versioned)) is allowed
 
-    # Sharing with a group: only the group the wording belongs to may receive it.
     def promote(who, group, slug, **kw):
         calc = ok(create(who, slug), 201)["calc_id"]
         return s.post(
@@ -2894,7 +4193,6 @@ def test_library_calculators_with_restricted_text_are_labelled_or_refused(mp):
     assert promote(alice, g_team, "share-wide", rationale=secret).status_code == 403
     ok(promote(alice, g_titan, "share-titan", rationale=secret), 201)
 
-    # Editing a shared one.
     for group, allowed in ((g_titan, True), (g_team, False)):
         slug = f"shared-{allowed}".lower()
         request = ok(promote(alice, group, slug), 201)["request"]["request_id"]

@@ -27,7 +27,9 @@ def world(cf):
         cf.principal("bob", groups=[group], barrier="public"),
     )
     room = cf.space(ann, [bob])
-    cf.sql("insert into agent_definition (role, version, tools) values ('lead', 1, '{}') on conflict do nothing")
+    cf.sql(
+        "insert into agent_definition (role, version, tools) values ('lead', 1, '{}') on conflict do nothing"
+    )
     watch = AccessWatch()
     with connect(autocommit=True) as conn:
         watch.read(conn)
@@ -47,24 +49,38 @@ def crossing(w, lasts: str) -> None:
     w["cf"].sql(
         """insert into wall_crossing (crossing_id, principal_id, space_id, requested_by, purpose, duration_hours, status, expires_at)
            values (%s, %s, %s, %s, 'r', 1, 'approved', now() + %s::interval)""",
-        w["cf"].uid("wc"), w["bob"], w["room"], w["ann"], lasts,
-    )  # fmt: skip
+        w["cf"].uid("wc"),
+        w["bob"],
+        w["room"],
+        w["ann"],
+        lasts,
+    )
 
 
 CHANGES = {
     "removed from the room": lambda w: ok(w["cf"].s.delete(f"/v1/spaces/{w['room']}/members/{w['bob']}")),
     "added to a room": lambda w: w["cf"].space(w["ann"], [w["bob"]]),
     "left a group": lambda w: w["cf"].sql("delete from principal_group where principal_id = %s", w["bob"]),
-    "joined a group": lambda w: w["cf"].sql("insert into principal_group values (%s, %s)", w["bob"], w["cf"].group("other")),
-    "switched off": lambda w: w["cf"].sql("update principal set active = false where principal_id = %s", w["bob"]),
-    "kept out by the entry group": lambda w: w["cf"].sql("update principal set entry_denied = true where principal_id = %s", w["bob"]),
-    "moved behind a barrier": lambda w: w["cf"].sql("update principal set barrier = 'private' where principal_id = %s", w["bob"]),
+    "joined a group": lambda w: w["cf"].sql(
+        "insert into principal_group values (%s, %s)", w["bob"], w["cf"].group("other")
+    ),
+    "switched off": lambda w: w["cf"].sql(
+        "update principal set active = false where principal_id = %s", w["bob"]
+    ),
+    "kept out by the entry group": lambda w: w["cf"].sql(
+        "update principal set entry_denied = true where principal_id = %s", w["bob"]
+    ),
+    "moved behind a barrier": lambda w: w["cf"].sql(
+        "update principal set barrier = 'private' where principal_id = %s", w["bob"]
+    ),
     "sees the room from later on": lambda w: w["cf"].sql(
         "update space_member set joined_epoch = joined_epoch + 1 where principal_id = %s", w["bob"]
     ),
-    "the room became another kind": lambda w: w["cf"].sql("update space set kind = 'division' where space_id = %s", w["room"]),
+    "the room became another kind": lambda w: w["cf"].sql(
+        "update space set kind = 'division' where space_id = %s", w["room"]
+    ),
     "a wall-crossing was approved": lambda w: crossing(w, "1 hour"),
-}  # fmt: skip
+}
 
 
 @pytest.mark.parametrize("change", CHANGES)
@@ -181,7 +197,7 @@ def test_an_open_room_closes_within_two_seconds_of_losing_access_and_asks_nothin
     cf, before = world["cf"], []
 
     def act():
-        time.sleep(3)  # longer than streams used to wait between two looks
+        time.sleep(3)
         before.extend(looks)
         cf.sql("update principal set active = false where principal_id = %s", world["bob"])
 
@@ -220,13 +236,25 @@ def test_something_with_a_label_newer_than_the_last_check_is_held_back_only_for_
 
     def act():
         label = cf.label(any_of=[world["group"], cf.group("brand-new")])
-        ev = {"type": "space_event", "kind": "message", "space_id": world["room"], "epoch": 1, "_vis_epoch": 1, "_vis_labels": [label]}
+        ev = {
+            "type": "space_event",
+            "kind": "message",
+            "space_id": world["room"],
+            "epoch": 1,
+            "_vis_epoch": 1,
+            "_vis_labels": [label],
+        }
         cf.sql("select pg_notify('conclave_live', %s)", json.dumps(ev))
 
     listen(
-        realtime_api.build_realtime_router, "/v1/spaces/{space_id}/live-stream", act, '"kind": "message"',
-        seconds=4, space_id=world["room"], viewer=world["bob"],
-    )  # fmt: skip
+        realtime_api.build_realtime_router,
+        "/v1/spaces/{space_id}/live-stream",
+        act,
+        '"kind": "message"',
+        seconds=4,
+        space_id=world["room"],
+        viewer=world["bob"],
+    )
 
 
 def test_the_list_of_rooms_is_told_when_a_run_starts_and_ends(world, running):
@@ -239,10 +267,14 @@ def test_the_list_of_rooms_is_told_when_a_run_starts_and_ends(world, running):
         lambda: cf.sql("update task set status = 'done' where task_id = %s", task["task_id"]),
         lambda: cf.sql("update space set name = 'Renamed' where space_id = %s", world["room"]),
         lambda: cf.space(world["ann"], [world["bob"]]),
-        lambda: cf.space(world["ann"], kind="division", name="One bob may join", admission=[[world["group"]]]),
+        lambda: cf.space(
+            world["ann"], kind="division", name="One bob may join", admission=[[world["group"]]]
+        ),
         lambda: cf.sql("update principal set barrier = 'private' where principal_id = %s", world["bob"]),
         lambda: task.update(cf.task(world["room"], world["ann"])),
-        lambda: cf.sql("update task set purpose = 'unstarted', status = 'failed' where task_id = %s", task["task_id"]),
+        lambda: cf.sql(
+            "update task set purpose = 'unstarted', status = 'failed' where task_id = %s", task["task_id"]
+        ),
     ):
         listen(build_notifications_router, path, act, '"rooms"', seconds=4, viewer=world["bob"])
 
@@ -254,12 +286,17 @@ def test_an_approval_that_ran_out_is_told_as_something_pending(world, running):
     task = cf.task(world["room"], world["ann"])["task_id"]
     cf.sql(
         "insert into approval (approval_id, task_id, approver, tool, args_digest, summary) values (%s, %s, %s, 'x', 'd', '{}')",
-        cf.uid("ap"), task, world["bob"],
-    )  # fmt: skip
+        cf.uid("ap"),
+        task,
+        world["bob"],
+    )
     got, _ = listen(
-        build_notifications_router, "/v1/me/live-stream", viewer=world["bob"], until='"pending"',
+        build_notifications_router,
+        "/v1/me/live-stream",
+        viewer=world["bob"],
+        until='"pending"',
         act=lambda: cf.sql("update approval set status = 'expired' where task_id = %s", task),
-    )  # fmt: skip
+    )
     assert '"rooms"' in got[-1]
 
 
@@ -273,9 +310,13 @@ def test_a_run_in_a_thread_somebody_may_not_see_is_not_told(world, running):
 
     with pytest.raises(TimeoutError):
         listen(
-            build_notifications_router, "/v1/me/live-stream", seconds=2, until='"rooms"', viewer=world["bob"],
+            build_notifications_router,
+            "/v1/me/live-stream",
+            seconds=2,
+            until='"rooms"',
+            viewer=world["bob"],
             act=lambda: notify_run(cf, world, root),
-        )  # fmt: skip
+        )
 
 
 def notify_run(cf, world, root) -> None:
@@ -284,8 +325,14 @@ def notify_run(cf, world, root) -> None:
     cf.sql(
         """insert into task (task_id, space_id, epoch, requested_by, agent_role, agent_version, root_task_id, scope, thread_root_id)
            select %s, space_id, current_epoch, %s, %s, %s, %s, '{}', %s from space where space_id = %s""",
-        tid, world["ann"], role["role"], role["version"], tid, root, world["room"],
-    )  # fmt: skip
+        tid,
+        world["ann"],
+        role["role"],
+        role["version"],
+        tid,
+        root,
+        world["room"],
+    )
 
 
 def test_a_page_that_reports_less_often_is_shown_as_present_for_longer(world):

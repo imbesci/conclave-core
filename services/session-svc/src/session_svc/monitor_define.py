@@ -28,11 +28,17 @@ class FigureIn(BaseModel):
 
 class ConditionIn(BaseModel):
     type: Literal["below", "above", "crosses", "change", "becomes", "any_change", "new_document"]
-    subject: str | None = Field(default=None, max_length=120, description="A subject's name; leave out for all")
+    subject: str | None = Field(
+        default=None, max_length=120, description="A subject's name; leave out for all"
+    )
     figure: str | None = Field(default=None, max_length=120, description="A figure's name; leave out for all")
-    limit: str | None = Field(default=None, max_length=40, description="below, above, crosses: 10%, 4.5x, $250m, BB-")
+    limit: str | None = Field(
+        default=None, max_length=40, description="below, above, crosses: 10%, 4.5x, $250m, BB-"
+    )
     margin: str | None = Field(default=None, max_length=40)
-    by: str | None = Field(default=None, max_length=40, description="change: how much, such as 5%, 0.25x, $10m")
+    by: str | None = Field(
+        default=None, max_length=40, description="change: how much, such as 5%, 0.25x, $10m"
+    )
     relative: bool = Field(default=False, description="change: `by` is a percentage of the value itself")
     since: Literal["last", "baseline"] = "last"
     direction: Literal["either", "up", "down"] = "either"
@@ -75,10 +81,17 @@ def clean_definition(body: MonitorIn, *, old: dict | None = None) -> dict[str, A
     figures = _named([f.model_dump() for f in body.figures], "fig", old["figures"])
     if len(subjects) * len(figures) > MAX_CELLS:
         raise HTTPException(
-            400, f"{len(subjects)} subjects by {len(figures)} figures is too many for one monitor (at most {MAX_CELLS} in all)"
+            400,
+            f"{len(subjects)} subjects by {len(figures)} figures is too many for one monitor (at most {MAX_CELLS} in all)",
         )
-    ids = {"subject": {normalize(s["name"]): s["id"] for s in subjects}, "figure": {normalize(f["name"]): f["id"] for f in figures}}
-    known = {json.dumps({k: v for k, v in c.items() if k != "id"}, sort_keys=True): c["id"] for c in old["conditions"]}
+    ids = {
+        "subject": {normalize(s["name"]): s["id"] for s in subjects},
+        "figure": {normalize(f["name"]): f["id"] for f in figures},
+    }
+    known = {
+        json.dumps({k: v for k, v in c.items() if k != "id"}, sort_keys=True): c["id"]
+        for c in old["conditions"]
+    }
     conditions: list[dict[str, Any]] = []
     for i, c in enumerate(body.conditions, 1):
         raw = c.model_dump()
@@ -86,7 +99,9 @@ def clean_definition(body: MonitorIn, *, old: dict | None = None) -> dict[str, A
             if raw[part]:
                 found = ids[part].get(normalize(raw[part]))
                 if not found:
-                    raise HTTPException(400, f"condition {i} is about “{raw[part]}”, which isn't one of the {part}s")
+                    raise HTTPException(
+                        400, f"condition {i} is about “{raw[part]}”, which isn't one of the {part}s"
+                    )
                 raw[part] = found
         try:
             clean = rules.clean_condition(raw)
@@ -95,7 +110,9 @@ def clean_definition(body: MonitorIn, *, old: dict | None = None) -> dict[str, A
         if clean["type"] != "new_document" and not figures:
             raise HTTPException(400, f"condition {i} needs a figure to watch")
         key = json.dumps(clean, sort_keys=True)
-        if any(key == json.dumps({k: v for k, v in x.items() if k != "id"}, sort_keys=True) for x in conditions):
+        if any(
+            key == json.dumps({k: v for k, v in x.items() if k != "id"}, sort_keys=True) for x in conditions
+        ):
             continue
         conditions.append({"id": known.get(key) or new_id("cnd"), **clean})
     on_changes = sorted(set(body.on_changes))
@@ -103,15 +120,21 @@ def clean_definition(body: MonitorIn, *, old: dict | None = None) -> dict[str, A
     if any(c["type"] == "new_document" for c in conditions) and not {"files", "documents"} & set(on_changes):
         on_changes = sorted({*on_changes, "files", "documents"})
     if not figures:
-        schedule = {"every": "none", "timezone": schedule["timezone"]}  # new documents announce themselves
+        schedule = {"every": "none", "timezone": schedule["timezone"]}
         on_changes = [c for c in on_changes if c != "data"]
     if schedule["every"] == "none" and not on_changes:
         raise HTTPException(400, "choose when to check: on a schedule, when something changes, or both")
     return {
-        "name": " ".join(body.name.split()) or subjects[0]["name"], "subjects": subjects, "figures": figures,
-        "conditions": conditions, "schedule": schedule, "on_changes": on_changes, "tell": body.tell,
-        "post_in_room": body.post_in_room, "daily_limit": body.daily_limit,
-    }  # fmt: skip
+        "name": " ".join(body.name.split()) or subjects[0]["name"],
+        "subjects": subjects,
+        "figures": figures,
+        "conditions": conditions,
+        "schedule": schedule,
+        "on_changes": on_changes,
+        "tell": body.tell,
+        "post_in_room": body.post_in_room,
+        "daily_limit": body.daily_limit,
+    }
 
 
 def clean_people(conn, space_id: str, people: list[str], default: str) -> list[str]:
@@ -133,11 +156,23 @@ def parse_definition(raw: dict[str, Any]) -> MonitorIn:
 
 
 def create_monitor(
-    conn, *, space: dict, definition: dict[str, Any], tell_people: list[str], created_by: str, epoch: int,
-    label_ids: list[int], state: str = "watching", state_reason: str = "", source_task_id: str | None = None,
-    source_call: str | None = None, source_message_id: str | None = None,
-) -> dict:  # fmt: skip
-    n = conn.execute("select count(*)::int as n from monitor where space_id = %s", (space["space_id"],)).fetchone()["n"]
+    conn,
+    *,
+    space: dict,
+    definition: dict[str, Any],
+    tell_people: list[str],
+    created_by: str,
+    epoch: int,
+    label_ids: list[int],
+    state: str = "watching",
+    state_reason: str = "",
+    source_task_id: str | None = None,
+    source_call: str | None = None,
+    source_message_id: str | None = None,
+) -> dict:
+    n = conn.execute(
+        "select count(*)::int as n from monitor where space_id = %s", (space["space_id"],)
+    ).fetchone()["n"]
     if n >= MAX_PER_SPACE:
         raise HTTPException(400, f"this space already has {MAX_PER_SPACE} monitors; delete one first")
     d = definition
@@ -155,7 +190,9 @@ def create_monitor(
     ).fetchone()  # fmt: skip
 
 
-def start_from(conn, m: dict, found: dict[tuple[str, str], Found], *, task_id: str, epoch: int, labels: list[int]) -> None:
+def start_from(
+    conn, m: dict, found: dict[tuple[str, str], Found], *, task_id: str, epoch: int, labels: list[int]
+) -> None:
     """Keep the values the person or agent already looked up as the monitor's first readings, without alerting."""
     if not found:
         return
@@ -188,7 +225,9 @@ def update_definition(conn, m: dict, definition: dict[str, Any], tell_people: li
     ).fetchone()  # fmt: skip
 
 
-def match_readings(definition: dict[str, Any], entries: list[tuple[str, str, Found]]) -> dict[tuple[str, str], Found]:
+def match_readings(
+    definition: dict[str, Any], entries: list[tuple[str, str, Found]]
+) -> dict[tuple[str, str], Found]:
     """Line up readings given by name with the definition's ids. Values for something it doesn't watch are dropped."""
     subjects = {normalize(s["name"]): s["id"] for s in definition["subjects"]}
     figures = {normalize(f["name"]): f["id"] for f in definition["figures"]}

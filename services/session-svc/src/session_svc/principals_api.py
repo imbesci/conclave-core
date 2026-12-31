@@ -36,7 +36,7 @@ from .permissions import permissions_of
 class GroupIn(BaseModel):
     group_id: str
     display_name: str
-    allow_release: bool = False  # fail-closed: only explicitly marked non-barrier groups may be released
+    allow_release: bool = False
     dlp_patterns: list[str] | None = Field(default=None, max_length=100)
     sensitivity_labels: list[str] | None = Field(default=None, max_length=100)
     actor: str | None = Field(default=None, max_length=120)
@@ -294,7 +294,6 @@ def build_principals_router(db: Database) -> APIRouter:
                 if not p:
                     continue
                 _validate_regex(p, "dlp_patterns", max_len=300)
-                # Also validate NFKC and folded forms so patterns like [ｦ-ﾟ] cannot save and then silently fail to compile.
                 _validate_regex(_nfkc_preserve_regex(p), "dlp_patterns", max_len=600)
                 _validate_regex(_fold_dlp_pattern(p), "dlp_patterns", max_len=600)
                 if compile_safe_regex(p, case_sensitive=False).search(""):
@@ -313,7 +312,6 @@ def build_principals_router(db: Database) -> APIRouter:
                 raise HTTPException(403, "actor is required to modify group rules")
             else:
                 act_as(conn, "system")
-            # Preserve omitted dlp_patterns / sensitivity_labels on conflict so reseeding never wipes rules (P2-H11).
             conn.execute(
                 """insert into acg_group (group_id, display_name, allow_release, dlp_patterns, sensitivity_labels)
                    values (%s, %s, %s, coalesce(%s::text[], '{}'::text[]), coalesce(%s::text[], '{}'::text[]))
@@ -334,14 +332,12 @@ def build_principals_router(db: Database) -> APIRouter:
             )
         return {"ok": True}
 
-
     @router.post("/v1/principals")
     def upsert_principal(body: PrincipalIn, _=EdgeOrCoreCaller) -> dict:
         if body.principal_id.startswith("svc:"):
             raise HTTPException(403, "service principals cannot be modified via /v1/principals")
         desired_barriers = _normalize_barriers(body.barrier, body.barriers)
         with db.tx() as conn:
-            # Global lock order (M3): lock spaces in ascending space_id order FIRST, then principal FOR NO KEY UPDATE!
             conn.execute(
                 """select s.space_id from space s join space_member m using (space_id)
                    where m.principal_id = %s order by s.space_id for update of s""",
@@ -363,7 +359,6 @@ def build_principals_router(db: Database) -> APIRouter:
                 if prior
                 else set()
             )
-            # Do not clobber principal.barrier ahead of sync_principal_barriers; DB trigger derives the scalar mirror (P1-C1).
             conn.execute(
                 """
                 insert into principal (principal_id, display_name, can_act) values (%s, %s, %s)
@@ -373,9 +368,12 @@ def build_principals_router(db: Database) -> APIRouter:
                 (body.principal_id, body.display_name, body.can_act),
             )
             _prior_barriers, barrier_changed = sync_principal_barriers(
-                conn, body.principal_id, desired_barriers, source="manual", replace_sources=("manual", "legacy")
+                conn,
+                body.principal_id,
+                desired_barriers,
+                source="manual",
+                replace_sources=("manual", "legacy"),
             )
-            # `is_compliance` is the compliance_admin role, given or taken here.
             if body.is_compliance:
                 conn.execute(
                     """insert into principal_role (principal_id, role, scope_id, granted_by)
@@ -415,7 +413,6 @@ def build_principals_router(db: Database) -> APIRouter:
                     _rescope_principal_spaces(conn, body.principal_id, "entitlement_added")
         return {"ok": True}
 
-
     @router.get("/v1/principals")
     def list_principals(
         q: str = "", ids: str = "", limit: int = 50, viewer: str | None = None, _=EdgeOrCoreCaller
@@ -432,7 +429,7 @@ def build_principals_router(db: Database) -> APIRouter:
                 """select principal_id, display_name from principal
                    where principal_id = any(%s) and (%s or not is_service) order by display_name""",
                 wanted,
-                viewer is None,  # a person asking hears of people only
+                viewer is None,
             )
         return db.all(
             """
@@ -445,7 +442,6 @@ def build_principals_router(db: Database) -> APIRouter:
             f"%{q}%",
             max(1, min(limit, 200)),
         )
-
 
     @router.get("/v1/principals/{principal_id}")
     def get_principal(principal_id: str, _=ServiceCaller) -> dict:
@@ -486,8 +482,6 @@ def build_principals_router(db: Database) -> APIRouter:
             raise HTTPException(401, "external_oid is required for Entra ID sign-in")
         synced_barriers = _normalize_barriers(body.barrier, body.barriers) if body.sync_barrier else []
 
-        # Deterministic advisory locks prevent first-sign-in unique collisions and concurrent sync races without
-        # taking `FOR UPDATE` on `principal` (which would deadlock against `task` FK `FOR KEY SHARE` locks).
         raw_tags = {f"entra_oid:{ext_oid}", f"entra_pid:{pid}"}
         if norm_upn:
             raw_tags.add(f"entra_upn:{norm_upn}")
@@ -499,7 +493,6 @@ def build_principals_router(db: Database) -> APIRouter:
             for tag in lock_tags:
                 conn.execute("select pg_advisory_xact_lock(%s)", (_advisory_lock_key(tag),))
 
-            # Lookup order: 1) external_oid, 2) exact lower(upn) (B5 SCIM-provision-first correlation), 3) principal_id.
             found = conn.execute(
                 "select principal_id, external_oid, upn from principal where external_oid = %s", (ext_oid,)
             ).fetchone()
@@ -519,7 +512,8 @@ def build_principals_router(db: Database) -> APIRouter:
                         pid = found["principal_id"]
                 if found is None:
                     found = conn.execute(
-                        "select principal_id, external_oid, upn from principal where principal_id = %s", (pid,)
+                        "select principal_id, external_oid, upn from principal where principal_id = %s",
+                        (pid,),
                     ).fetchone()
                     if found:
                         if found.get("external_oid") and found["external_oid"] != ext_oid:
@@ -531,12 +525,6 @@ def build_principals_router(db: Database) -> APIRouter:
                                 403, "principal is already bound to a different user principal name"
                             )
 
-            # Global deadlock-free lock order across ALL core paths (H1 race + M3 deadlock fix):
-            # 1) Lock all spaces for this principal in ascending space_id order (FOR UPDATE).
-            # 2) Lock the principal row with FOR NO KEY UPDATE (compatible with task FK FOR KEY SHARE,
-            #    mutually exclusive with concurrent SCIM / entitlement_event / revoke_role / upsert_principal writes).
-            # 3) Re-read principal, groups, and Entra roles AFTER holding locks so concurrent SCIM revocations
-            #    can never commit in the gap and get overwritten.
             if found is not None:
                 conn.execute(
                     """select s.space_id from space s join space_member m using (space_id)
@@ -547,9 +535,7 @@ def build_principals_router(db: Database) -> APIRouter:
                     "select * from principal where principal_id = %s for no key update", (pid,)
                 ).fetchone()
                 if prior and prior.get("external_oid") and prior["external_oid"] != ext_oid:
-                    raise HTTPException(
-                        403, "principal is already bound to a different Entra ID object"
-                    )
+                    raise HTTPException(403, "principal is already bound to a different Entra ID object")
             else:
                 prior = None
 
@@ -560,17 +546,16 @@ def build_principals_router(db: Database) -> APIRouter:
                     raise HTTPException(403, "account is inactive")
                 seed_legacy_scalar_barrier(conn, pid)
                 prior_barriers = table_barriers_of(conn, pid)
-                # H2: Never allow Entra token sync to clear an existing non-empty barrier set to empty.
                 if body.sync_barrier and prior_barriers and not synced_barriers:
-                    raise HTTPException(403, "cannot clear an existing information barrier via Entra token sync")
+                    raise HTTPException(
+                        403, "cannot clear an existing information barrier via Entra token sync"
+                    )
                 prior_groups = {
                     r["group_id"]
                     for r in conn.execute(
                         "select group_id from principal_group where principal_id = %s", (pid,)
                     ).fetchall()
                 }
-                # P1-C2 / R3-H1 / R3-L-c: Entra replaces ('entra', 'legacy') and displaces conflicting SCIM/manual
-                # desk barriers while preserving acl_push walls and hand-set manual deal walls!
                 from .helpers import effective_barriers_after_directory_sync
 
                 if body.sync_barrier:
@@ -582,7 +567,9 @@ def build_principals_router(db: Database) -> APIRouter:
                         displace_sources=("scim",),
                     )
                     new_barriers = sorted(preserved_barriers | set(synced_barriers))
-                    assert_no_self_conflicting_barriers(conn, set(new_barriers), prior_barriers=prior_barriers)
+                    assert_no_self_conflicting_barriers(
+                        conn, set(new_barriers), prior_barriers=prior_barriers
+                    )
                 else:
                     new_barriers = sorted(prior_barriers)
             else:
@@ -613,15 +600,20 @@ def build_principals_router(db: Database) -> APIRouter:
             ignored_groups = sorted(requested_groups - valid_groups)
             removed = sorted(prior_groups - valid_groups)
             added = sorted(valid_groups - prior_groups)
-            barrier_changed = bool(prior is not None and body.sync_barrier and prior_barriers != set(new_barriers))
+            barrier_changed = bool(
+                prior is not None and body.sync_barrier and prior_barriers != set(new_barriers)
+            )
 
             desired_roles: set[tuple[str, str]] = set()
             if body.sync_roles:
                 for rs in body.roles:
                     scope = "*" if rs.role != "division_admin" else rs.scope_id
-                    if rs.role == "division_admin" and not conn.execute(
-                        "select 1 from division where division_id = %s", (scope,)
-                    ).fetchone():
+                    if (
+                        rs.role == "division_admin"
+                        and not conn.execute(
+                            "select 1 from division where division_id = %s", (scope,)
+                        ).fetchone()
+                    ):
                         continue
                     desired_roles.add((rs.role, scope))
             prior_entra_roles = (
@@ -639,15 +631,6 @@ def build_principals_router(db: Database) -> APIRouter:
             roles_added = bool(body.sync_roles and (desired_roles - prior_entra_roles))
             roles_removed = bool(body.sync_roles and (prior_entra_roles - desired_roles))
 
-            # H1 + M1 + M2: Stale-token defense vs SCIM/admin mutations:
-            # - Already-applied or older token (`token_iat <= last_entra_iat`): if predating `entitlements_updated_at`
-            #   (or strictly older than `last_entra_iat`), refuse 401 on any widening, and NEVER undo later SCIM grants (M1).
-            # - Strictly newer token (`token_iat > last_entra_iat`) predating `entitlements_updated_at`:
-            #   * If it BOTH drops AND adds (M2): commit the removals + advance `last_entra_iat` FIRST (never restoring
-            #     the widened items), then return 401 after commit so revocations are NEVER lost!
-            #   * If it ONLY widens: refuse 401.
-            #   * If it ONLY drops: apply the removals normally and advance `last_entra_iat`.
-            # - C1: Always bind `external_oid` and `upn` on unbound principals before any early return.
             if prior is not None and body.token_iat > 0:
                 last_iat = int(prior.get("last_entra_iat") or 0)
                 ent_ts = prior.get("entitlements_updated_at")
@@ -664,12 +647,15 @@ def build_principals_router(db: Database) -> APIRouter:
                             401,
                             "sign-in token predates a recent entitlement change; please re-authenticate",
                         )
-                    if prior.get("external_oid") is None or (norm_upn and prior.get("upn") is None) or prior.get("entry_denied"):
+                    if (
+                        prior.get("external_oid") is None
+                        or (norm_upn and prior.get("upn") is None)
+                        or prior.get("entry_denied")
+                    ):
                         conn.execute(
                             "update principal set external_oid = coalesce(external_oid, %s), upn = coalesce(upn, %s), entry_denied = false where principal_id = %s",
                             (ext_oid, norm_upn, pid),
                         )
-                    # H-4: Persist fresh Graph snapshot & release lease even on non-401 early return.
                     _upsert_entra_group_cache_in_tx(
                         conn,
                         ext_oid=ext_oid,
@@ -695,7 +681,6 @@ def build_principals_router(db: Database) -> APIRouter:
                             "sign-in token predates a recent entitlement change; please re-authenticate",
                         )
                     if widening and (removed or roles_removed):
-                        # M2: Commit removals + watermark advancement cleanly BEFORE returning 401!
                         next_iat = max(last_iat, body.token_iat)
                         conn.execute(
                             "update principal set external_oid = coalesce(external_oid, %s), upn = coalesce(upn, %s), last_entra_iat = %s where principal_id = %s",
@@ -732,7 +717,6 @@ def build_principals_router(db: Database) -> APIRouter:
                                 "update principal set external_oid = coalesce(external_oid, %s), upn = coalesce(upn, %s), last_entra_iat = %s, entry_denied = false where principal_id = %s",
                                 (ext_oid, norm_upn, next_iat, pid),
                             )
-                        # H-4: Persist fresh Graph snapshot & release lease on this non-401 early return too.
                         _upsert_entra_group_cache_in_tx(
                             conn,
                             ext_oid=ext_oid,
@@ -785,8 +769,6 @@ def build_principals_router(db: Database) -> APIRouter:
                             raise HTTPException(
                                 409, "user principal name is already bound to a different principal"
                             )
-                    # Zero audit noise: only UPDATE principal when at least one non-barrier column actually changes.
-                    # Barrier mirror is maintained deterministically by trg_sync_principal_barrier_scalar (P1-C1/C2).
                     if (
                         prior["display_name"] != clean_name
                         or prior.get("external_oid") != ext_oid
@@ -832,7 +814,9 @@ def build_principals_router(db: Database) -> APIRouter:
                         )
 
                 if roles_changed:
-                    conn.execute("delete from principal_role where principal_id = %s and granted_by = 'entra'", (pid,))
+                    conn.execute(
+                        "delete from principal_role where principal_id = %s and granted_by = 'entra'", (pid,)
+                    )
                     for role, scope in sorted(desired_roles):
                         conn.execute(
                             """insert into principal_role (principal_id, role, scope_id, granted_by)
@@ -844,7 +828,6 @@ def build_principals_router(db: Database) -> APIRouter:
                 if prior is None:
                     _ensure_personal_space(conn, pid)
                 else:
-                    # Avoid unnecessary writes on existing users who already have at least one active personal space.
                     has_personal = conn.execute(
                         """select 1 from space s join space_member m using (space_id)
                            where m.principal_id = %s and s.kind = 'personal' and s.archived_at is null limit 1""",
@@ -858,7 +841,11 @@ def build_principals_router(db: Database) -> APIRouter:
                     added_is_rev = group_add_is_revocation(conn, added)
                     if removed or barrier_changed or added_is_rev:
                         rescoped = _rescope_principal_spaces(
-                            conn, pid, "revocation", barrier_changed=barrier_changed, stamp_entitlement_ts=False
+                            conn,
+                            pid,
+                            "revocation",
+                            barrier_changed=barrier_changed,
+                            stamp_entitlement_ts=False,
                         )
                     elif added:
                         rescoped = _rescope_principal_spaces(
@@ -930,7 +917,6 @@ def build_principals_router(db: Database) -> APIRouter:
                 (ext_oid,),
             ).fetchone()
 
-            # H-2: Treat non-Graph rows as cache misses so JWT-age groups never satisfy Graph lookups.
             if row is not None and row.get("source") == "graph":
                 age = float(row["age_seconds"] or 0.0)
                 ttl_rem = float(row["ttl_remaining"] or 0.0)
@@ -990,7 +976,6 @@ def build_principals_router(db: Database) -> APIRouter:
                         "lease_token": new_tok if claimed else "",
                     }
 
-                # Expired past hard cutoff: claim a short fenced sync lease so concurrent replicas coalesce on one fetch.
                 sync_lease = min(body.lease_seconds, 15)
                 new_tok = secrets.token_hex(12)
                 claimed = (
@@ -1019,7 +1004,6 @@ def build_principals_router(db: Database) -> APIRouter:
                     "lease_token": new_tok if claimed else "",
                 }
 
-            # Cold miss (or non-graph row): insert/update an expired placeholder with a fenced sync lease.
             sync_lease = min(body.lease_seconds, 15)
             new_tok = secrets.token_hex(12)
             claimed = (
@@ -1090,8 +1074,6 @@ def build_principals_router(db: Database) -> APIRouter:
                 and not conn.execute("select 1 from principal where principal_id = %s", (pid,)).fetchone()
             ):
                 pid = None
-            # M-6: If this caller is an existing principal who lost the entry group, mark entry_denied in core
-            # so non-HTTP paths (Teams bridges, scheduled monitors, workflows) also stop serving them.
             if pid:
                 conn.execute(
                     "update principal set entry_denied = true, entitlements_updated_at = now() where principal_id = %s",
@@ -1154,7 +1136,6 @@ def build_principals_router(db: Database) -> APIRouter:
         _validate_entitlement_event(body)
         with db.tx() as conn:
             act_as(conn, "acl_push")
-            # Global lock order: lock spaces FIRST (sorted space_id), then lock principal FOR NO KEY UPDATE.
             conn.execute(
                 """select s.space_id from space s join space_member m using (space_id)
                    where m.principal_id = %s order by s.space_id for update of s""",
@@ -1187,11 +1168,11 @@ def build_principals_router(db: Database) -> APIRouter:
         for ev in body.events:
             _validate_entitlement_event(ev)
         pids = sorted({ev.principal_id for ev in body.events})
-        gids = sorted({ev.group_id.strip() for ev in body.events if ev.op in ("add", "remove") and ev.group_id})
+        gids = sorted(
+            {ev.group_id.strip() for ev in body.events if ev.op in ("add", "remove") and ev.group_id}
+        )
         with db.tx() as conn:
             act_as(conn, "acl_push")
-            # Global lock order (M3): lock ALL affected spaces in ascending space_id order FIRST,
-            # then lock ALL affected principals in ascending principal_id order FOR NO KEY UPDATE!
             conn.execute(
                 """select s.space_id from space s
                    where exists (select 1 from space_member m where m.space_id = s.space_id and m.principal_id = any(%s))
@@ -1221,7 +1202,13 @@ def build_principals_router(db: Database) -> APIRouter:
                     raise HTTPException(400, f"unknown groups: {', '.join(missing_g)}")
 
             flags: dict[str, dict[str, bool]] = {
-                pid: {"changed": False, "revocation": False, "added": False, "barrier_added": False, "barrier_removed": False}
+                pid: {
+                    "changed": False,
+                    "revocation": False,
+                    "added": False,
+                    "barrier_added": False,
+                    "barrier_removed": False,
+                }
                 for pid in pids
             }
             applied_count = 0

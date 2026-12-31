@@ -11,8 +11,19 @@ from conftest import ok
 from test_platform_making import Maker
 
 DRAFT = "conclave.save_draft"
-SKILL = {"kind": "skill", "name": "Covenant check", "instructions": "Check {{loan}}", "inputs": [{"name": "loan"}]}
-FLOW = {"kind": "workflow", "name": "Weekly review", "instructions": "Sum up the week", "schedule": "0 8 * * 1", "timezone": "Europe/Amsterdam"}
+SKILL = {
+    "kind": "skill",
+    "name": "Covenant check",
+    "instructions": "Check {{loan}}",
+    "inputs": [{"name": "loan"}],
+}
+FLOW = {
+    "kind": "workflow",
+    "name": "Weekly review",
+    "instructions": "Sum up the week",
+    "schedule": "0 8 * * 1",
+    "timezone": "Europe/Amsterdam",
+}
 
 
 class Drafts(Maker):
@@ -32,7 +43,9 @@ class Drafts(Maker):
 
     @property
     def name(self) -> str:
-        return self.f.sql("select display_name from principal where principal_id = %s", self.id("ivy"))[0]["display_name"]
+        return self.f.sql("select display_name from principal where principal_id = %s", self.id("ivy"))[0][
+            "display_name"
+        ]
 
     def turn_on(self, kind: str, item: str) -> None:
         ok(self.s.patch(f"/v1/{kind}s/{item}", json={"actor": self.id("ivy"), "enabled": True}))
@@ -44,10 +57,16 @@ class Drafts(Maker):
         return ok(self.s.post(f"/v1/workflows/{item}/run", json={"actor": self.id("ivy")}), status)
 
     def launched(self, run: dict) -> str:
-        return next(c["task_id"] for c in ok(self.s.post("/v1/launches/claim", json={"limit": 20})) if c["launch_id"] == run["launch_id"])
+        return next(
+            c["task_id"]
+            for c in ok(self.s.post("/v1/launches/claim", json={"limit": 20}))
+            if c["launch_id"] == run["launch_id"]
+        )
 
     def labels(self, task: str) -> set[int]:
-        return {r["label_id"] for r in self.f.sql("select label_id from read_log where root_task_id = %s", task)}
+        return {
+            r["label_id"] for r in self.f.sql("select label_id from read_log where root_task_id = %s", task)
+        }
 
 
 def item(made: dict) -> str:
@@ -69,10 +88,14 @@ def test_a_skill_is_saved_turned_off_for_nobody_else(m):
     assert made["title"] == "Covenant check" and "turned off" in made["note"]
     assert m.save(task, SKILL) == made, "the same call again makes nothing new"
     sk = m.skills()[item(made)]
-    assert (sk["scope"], sk["owner_id"], sk["enabled"], sk["agent_made_for"]) == ("personal", m.id("ivy"), False, m.name)
+    assert (sk["scope"], sk["owner_id"], sk["enabled"], sk["agent_made_for"]) == (
+        "personal",
+        m.id("ivy"),
+        False,
+        m.name,
+    )
     assert [(p["name"], p["required"]) for p in sk["parameters"]] == [("loan", True)]
     assert item(made) not in m.skills("joe")
-    # Neither an agent nor the person can use it before it is on.
     off = m.s.post(f"/v1/skills/{item(made)}/render", json={"viewer": m.id("ivy"), "values": {"loan": "A"}})
     assert off.status_code == 404
     m.turn_on("skill", item(made))
@@ -86,10 +109,20 @@ def test_a_workflow_is_saved_turned_off_and_its_schedule_does_nothing(m):
     task = m.run()
     made = m.save(task, FLOW)
     wf = m.workflows()[item(made)]
-    assert (wf["scope"], wf["owner_principal_id"], wf["enabled"], wf["agent_made_for"]) == ("user", m.id("ivy"), False, m.name)
-    assert [(t["kind"], t["cron_expr"], t["timezone"]) for t in wf["triggers"]] == [("cron", "0 8 * * 1", "Europe/Amsterdam")]
+    assert (wf["scope"], wf["owner_principal_id"], wf["enabled"], wf["agent_made_for"]) == (
+        "user",
+        m.id("ivy"),
+        False,
+        m.name,
+    )
+    assert [(t["kind"], t["cron_expr"], t["timezone"]) for t in wf["triggers"]] == [
+        ("cron", "0 8 * * 1", "Europe/Amsterdam")
+    ]
     assert item(made) not in m.workflows("joe")
-    m.f.sql("update workflow_trigger set next_run_at = now() - interval '1 minute' where workflow_id = %s", item(made))
+    m.f.sql(
+        "update workflow_trigger set next_run_at = now() - interval '1 minute' where workflow_id = %s",
+        item(made),
+    )
     from session_svc.event_bus import dispatch_event_bus
 
     with m.tx() as conn:
@@ -117,7 +150,10 @@ def test_a_draft_that_is_edited_is_still_a_draft_until_it_is_turned_on(m):
     assert patch("ivy", enabled=False)["version"] == 3
     assert patch("ivy", name="Another name")["version"] == 4
     own = ok(m.s.post("/v1/workflows", json={"actor": ivy, "name": "By hand", "enabled": False}))
-    assert ok(m.s.patch(f"/v1/workflows/{own['workflow_id']}", json={"actor": ivy, "name": "By me"}))["version"] == 2
+    assert (
+        ok(m.s.patch(f"/v1/workflows/{own['workflow_id']}", json={"actor": ivy, "name": "By me"}))["version"]
+        == 2
+    )
 
 
 def test_each_run_gets_a_new_session_named_after_the_workflow(m):
@@ -134,19 +170,27 @@ def test_each_run_gets_a_new_session_named_after_the_workflow(m):
         return m.f.sql("select * from space where space_id = %s", space_id)[0]
 
     def on_schedule() -> dict:
-        m.f.sql("update workflow_trigger set next_run_at = now() - interval '1 minute' where workflow_id = %s", flow)
+        m.f.sql(
+            "update workflow_trigger set next_run_at = now() - interval '1 minute' where workflow_id = %s",
+            flow,
+        )
         with m.tx() as conn:
             dispatch_event_bus(conn)
-        return m.f.sql("select * from workflow_run where workflow_id = %s and trigger_kind = 'cron' order by started_at desc", flow)[0]
+        return m.f.sql(
+            "select * from workflow_run where workflow_id = %s and trigger_kind = 'cron' order by started_at desc",
+            flow,
+        )[0]
 
-    # Whether the workspace is archived makes no difference, and it stays that way.
     m.f.sql("update space set archived_at = now() where space_id = %s", home)
     ran = []
     try:
         for start in (lambda: m.run_workflow(flow), lambda: m.run_workflow(flow), on_schedule):
             run = start()
             task = m.launched(run)
-            assert m.f.sql("select space_id from task where task_id = %s", task)[0]["space_id"] == run["space_id"]
+            assert (
+                m.f.sql("select space_id from task where task_id = %s", task)[0]["space_id"]
+                == run["space_id"]
+            )
             m.done(task)
             m.f.sql("update workflow_run set status = 'done' where run_id = %s", run["run_id"])
             ran.append(space(run["space_id"]))
@@ -154,9 +198,10 @@ def test_each_run_gets_a_new_session_named_after_the_workflow(m):
         for new in ran:
             assert (new["kind"], new["created_by"], new["archived_at"]) == ("personal", m.id("ivy"), None)
             assert new["name"].startswith(f"{wf['name']} · ")
-            assert m.f.sql("select principal_id from space_member where space_id = %s", new["space_id"]) == [{"principal_id": m.id("ivy")}]
+            assert m.f.sql("select principal_id from space_member where space_id = %s", new["space_id"]) == [
+                {"principal_id": m.id("ivy")}
+            ]
         assert space(home)["archived_at"] is not None
-        # The digest and inbox don't use the session, so none is made and the workspace opens again.
         ok(m.s.patch(f"/v1/workflows/{flow}", json={"actor": m.id("ivy"), "output_mode": "digest"}))
         run = m.run_workflow(flow)
         assert run["space_id"] == home and space(home)["archived_at"] is None
@@ -170,14 +215,21 @@ def test_another_workflow_of_theirs_still_hears_that_a_run_finished(m):
 
     ivy = m.id("ivy")
     make = lambda name, triggers: ok(
-        m.s.post("/v1/workflows", json={"actor": ivy, "name": name, "instructions": "Go", "triggers": triggers})
+        m.s.post(
+            "/v1/workflows", json={"actor": ivy, "name": name, "instructions": "Go", "triggers": triggers}
+        )
     )["workflow_id"]
     first = make("First", [])
     second = make("Second", [{"kind": "event", "event_pattern": "workflow.completed"}])
     task = m.launched(m.run_workflow(first))
     with m.tx() as conn:
-        _pass_over_events(conn)  # what other tests left waiting
-    ok(m.s.post(f"/v1/tasks/{task}/deliver", json={"author": "agent:lead", "body": {"text": "All fine"}, "label_ids": []}))
+        _pass_over_events(conn)
+    ok(
+        m.s.post(
+            f"/v1/tasks/{task}/deliver",
+            json={"author": "agent:lead", "body": {"text": "All fine"}, "label_ids": []},
+        )
+    )
     with m.tx() as conn:
         dispatch_event_bus(conn)
         conn.execute("update workflow_trigger set batch_due_at = now() where batch_due_at is not null")
@@ -191,25 +243,37 @@ def test_another_workflow_of_theirs_still_hears_that_a_run_finished(m):
 def test_a_persons_own_workflow_finds_what_they_could_find(m):
     seen = m.say("The capybara rent roll changed")
     m.say("capybara behind a wall", "kim", m.make_room("Kim capybara", "kim"))
-    flow = ok(m.s.post("/v1/workflows", json={"actor": m.id("ivy"), "name": "Capybara watch", "instructions": "Go"}))["workflow_id"]
+    flow = ok(
+        m.s.post("/v1/workflows", json={"actor": m.id("ivy"), "name": "Capybara watch", "instructions": "Go"})
+    )["workflow_id"]
     run = m.run_workflow(flow)
     task = m.launched(run)
 
-    m.f.sql("update task set scope = scope || array['conclave.*'] where task_id = %s", task)  # so that only the rule under test can refuse
+    m.f.sql("update task set scope = scope || array['conclave.*'] where task_id = %s", task)
 
     def find(status: int = 200) -> dict:
         return ok(m.s.post(f"/v1/tasks/{task}/conclave/find-work", json={"query": "capybara"}), status)
 
     assert [i["id"] for i in find()["items"]] == [seen]
     assert m.f.sql("select 1 from read_log where task_id = %s and server = 'conclave'", task)
-    # Nothing else that works for a person in a conversation.
     assert "conversation" in ok(m.s.post(f"/v1/tasks/{task}/conclave/needs-me", json={}), 403)["detail"]
     assert "conversation" in m.make(task, DRAFT, SKILL, "c1", 403)["detail"]
-    # Not when something from outside set it off, somebody else is there, or it isn't only theirs.
     for change, back, row in (
-        ("update workflow_run set untrusted_trigger = true where run_id = %s", "update workflow_run set untrusted_trigger = false where run_id = %s", run["run_id"]),
-        ("update workflow_agent set scope = 'space' where workflow_id = %s", "update workflow_agent set scope = 'user' where workflow_id = %s", flow),
-        (f"insert into space_member values (%s, '{m.id('joe')}', 1)", f"delete from space_member where space_id = %s and principal_id = '{m.id('joe')}'", run["space_id"]),
+        (
+            "update workflow_run set untrusted_trigger = true where run_id = %s",
+            "update workflow_run set untrusted_trigger = false where run_id = %s",
+            run["run_id"],
+        ),
+        (
+            "update workflow_agent set scope = 'space' where workflow_id = %s",
+            "update workflow_agent set scope = 'user' where workflow_id = %s",
+            flow,
+        ),
+        (
+            f"insert into space_member values (%s, '{m.id('joe')}', 1)",
+            f"delete from space_member where space_id = %s and principal_id = '{m.id('joe')}'",
+            run["space_id"],
+        ),
     ):
         m.f.sql(change, row)
         find(403)
@@ -220,9 +284,18 @@ def test_a_persons_own_workflow_finds_what_they_could_find(m):
 
 def test_nothing_the_agent_sends_changes_whose_it_is_or_turns_it_on(m):
     task = m.run()
-    tricks = {"enabled": True, "scope": "global", "actor": m.id("kim"), "owner_id": m.id("kim"), "slug": "ic-memo", "write_policy": "auto_internal"}
+    tricks = {
+        "enabled": True,
+        "scope": "global",
+        "actor": m.id("kim"),
+        "owner_id": m.id("kim"),
+        "slug": "ic-memo",
+        "write_policy": "auto_internal",
+    }
     sk = m.saved(task, {**SKILL, **tricks})
-    assert (sk["scope"], sk["owner_id"], sk["enabled"]) == ("personal", m.id("ivy"), False) and sk["slug"] != "ic-memo"
+    assert (sk["scope"], sk["owner_id"], sk["enabled"]) == ("personal", m.id("ivy"), False) and sk[
+        "slug"
+    ] != "ic-memo"
     wf = m.saved(task, {**FLOW, **tricks}, "c2")
     assert (wf["scope"], wf["enabled"], wf["write_policy"]) == ("user", False, "propose_writes")
     m.done(task)
@@ -232,8 +305,9 @@ def test_it_never_takes_the_place_of_another_skill(m):
     """A personal skill goes before a company-wide one with the same slash command."""
     m.f.sql(
         """insert into skill (skill_id, slug, scope, name, instructions, created_by)
-           values (%s, 'house-memo', 'global', 'House memo', 'x', 'system')""", f"skl_{m.role}",
-    )  # fmt: skip
+           values (%s, 'house-memo', 'global', 'House memo', 'x', 'system')""",
+        f"skl_{m.role}",
+    )
     task = m.run()
     slugs = [m.saved(task, {**SKILL, "name": "House memo"}, c)["slug"] for c in ("c1", "c2")]
     assert slugs == ["house-memo-2", "house-memo-3"]
@@ -244,10 +318,13 @@ def test_it_never_takes_the_place_of_another_skill(m):
 def test_what_makes_no_sense_is_refused_with_the_reason(m):
     task = m.run()
     for args, why in (
-        ({**SKILL, "inputs": []}, "loan"), ({**SKILL, "schedule": "0 8 * * 1"}, "only a workflow"),
-        ({**FLOW, "inputs": [{"name": "loan"}]}, "only a skill"), ({**FLOW, "schedule": ""}, "needs a schedule"),
-        ({**FLOW, "schedule": "every monday"}, "cron"), ({**FLOW, "timezone": "Mars/Base"}, "zone"),
-    ):  # fmt: skip
+        ({**SKILL, "inputs": []}, "loan"),
+        ({**SKILL, "schedule": "0 8 * * 1"}, "only a workflow"),
+        ({**FLOW, "inputs": [{"name": "loan"}]}, "only a skill"),
+        ({**FLOW, "schedule": ""}, "needs a schedule"),
+        ({**FLOW, "schedule": "every monday"}, "cron"),
+        ({**FLOW, "timezone": "Mars/Base"}, "zone"),
+    ):
         r = m.s.post(f"/v1/tasks/{task}/conclave/save-draft", json={**args, "call_id": "c1"})
         assert r.status_code in (400, 422) and why in r.json()["detail"].lower(), (args, r.text)
     for n in range(3):
@@ -259,7 +336,17 @@ def test_what_makes_no_sense_is_refused_with_the_reason(m):
 
 def test_only_for_somebody_in_a_conversation_and_only_while_it_is_on(m):
     task = m.run()
-    child = ok(m.s.post("/v1/tasks", json={"space_id": m.mine, "requested_by": m.id("ivy"), "agent_role": m.maker, "parent_task_id": task}))
+    child = ok(
+        m.s.post(
+            "/v1/tasks",
+            json={
+                "space_id": m.mine,
+                "requested_by": m.id("ivy"),
+                "agent_role": m.maker,
+                "parent_task_id": task,
+            },
+        )
+    )
     m.save(child["task_id"], SKILL, status=403)
     for feature, args in (("platform_tools", SKILL), ("skills", SKILL), ("workflows", FLOW)):
         with m.off(feature, m.mine):
@@ -281,15 +368,20 @@ def test_a_run_that_starts_from_it_has_read_what_it_was_written_from(m):
     m.done(task)
     m.turn_on("skill", skill)
     m.turn_on("workflow", flow)
-    # Loaded by an agent.
     run = m.f.task(m.mine, m.id("ivy"), role="lead")["task_id"]
     m.f.sql("update task set scope = array['skills.load'] where task_id = %s", run)
     ok(m.s.post(f"/v1/tasks/{run}/skills/load", json={"skill_id": skill}))
     assert m.label in m.labels(run)
     m.done(run)
-    # Started by the person, for which the web app hands on the labels.
-    labels = ok(m.s.post(f"/v1/skills/{skill}/render", json={"viewer": m.id("ivy"), "values": {"loan": "A"}}))["label_ids"]
-    body = {"space_id": m.mine, "requested_by": m.id("ivy"), "agent_role": m.maker, "source_taint_label_ids": labels}
+    labels = ok(
+        m.s.post(f"/v1/skills/{skill}/render", json={"viewer": m.id("ivy"), "values": {"loan": "A"}})
+    )["label_ids"]
+    body = {
+        "space_id": m.mine,
+        "requested_by": m.id("ivy"),
+        "agent_role": m.maker,
+        "source_taint_label_ids": labels,
+    }
     run = ok(m.s.post("/v1/tasks", json=body))["task_id"]
     assert m.label in m.labels(run)
     m.done(run)
@@ -304,7 +396,9 @@ def test_later_runs_are_not_told_what_its_name_or_description_says(m):
     task = m.run()
     plain = item(m.save(task, {**SKILL, "name": "Plain steps"}))
     m.read_run(task)
-    secret = item(m.save(task, {**SKILL, "name": "Falcon bid", "description": "Falcon bids 12.50 a share"}, "c2"))
+    secret = item(
+        m.save(task, {**SKILL, "name": "Falcon bid", "description": "Falcon bids 12.50 a share"}, "c2")
+    )
     m.done(task)
     for sk in (plain, secret):
         m.turn_on("skill", sk)
@@ -322,10 +416,16 @@ def test_the_request_that_holds_its_text_is_as_restricted_as_the_skill(m):
     m.done(task)
     m.turn_on("skill", skill)
     run = m.run()
-    body = {"author": m.id("ivy"), "kind": "task", "task_id": run, "body": {"prompt": "/covenant-check", "rendered_prompt": "Falcon", "skill_id": skill}}
+    body = {
+        "author": m.id("ivy"),
+        "kind": "task",
+        "task_id": run,
+        "body": {"prompt": "/covenant-check", "rendered_prompt": "Falcon", "skill_id": skill},
+    }
     assert m.label in ok(m.s.post(f"/v1/spaces/{m.mine}/messages", json=body))["label_ids"]
-    # The run counts as having read the skill, and with it what may have come from outside.
-    assert m.f.sql("select 1 from read_log where task_id = %s and server = 'skills' and object_ref = %s", run, skill)
+    assert m.f.sql(
+        "select 1 from read_log where task_id = %s and server = 'skills' and object_ref = %s", run, skill
+    )
     m.done(run)
 
 
@@ -374,7 +474,10 @@ def test_who_may_no_longer_read_the_source_no_longer_has_the_draft(m):
     membership("remove")
     try:
         assert skill not in m.skills() and flow not in m.workflows()
-        assert m.s.post(f"/v1/skills/{skill}/render", json={"viewer": ivy, "values": {"loan": "A"}}).status_code == 404
+        assert (
+            m.s.post(f"/v1/skills/{skill}/render", json={"viewer": ivy, "values": {"loan": "A"}}).status_code
+            == 404
+        )
         for path, item_id, codes in (("skills", skill, (404,)), ("workflows", flow, (403, 404))):
             ok(m.s.patch(f"/v1/{path}/{item_id}", json={"actor": ivy, "name": "Mine now"}), codes)
             ok(m.s.delete(f"/v1/{path}/{item_id}", params={"actor": ivy}), codes)
@@ -387,7 +490,10 @@ def test_who_may_no_longer_read_the_source_no_longer_has_the_draft(m):
         m.done(run)
         from session_svc.event_bus import dispatch_event_bus
 
-        m.f.sql("update workflow_trigger set next_run_at = now() - interval '1 minute' where workflow_id = %s", flow)
+        m.f.sql(
+            "update workflow_trigger set next_run_at = now() - interval '1 minute' where workflow_id = %s",
+            flow,
+        )
         with m.tx() as conn:
             dispatch_event_bus(conn)
         ran = m.f.sql("select status, error, task_id from workflow_run where workflow_id = %s", flow)

@@ -182,15 +182,10 @@ def _edge_internal_post(path: str, payload: dict[str, Any]) -> dict[str, Any] | 
         detail: Any
         try:
             detail = resp.json().get("detail", resp.text)
-        except (ValueError, AttributeError):  # not JSON, or not an object
+        except (ValueError, AttributeError):
             detail = resp.text
         raise HTTPException(resp.status_code, detail)
     return resp.json()
-
-
-# ==============================================================================
-# 1. ROOMS, PEOPLE & CROSS-ROOM (5)
-# ==============================================================================
 
 
 class CreateRoomIn(Input):
@@ -218,7 +213,6 @@ def _create_room_card(conn, ask: Ask, plan: dict) -> Proposal:
     cross_ok, cross_reason = check_cross_division_room_allowed(conn, initial)
     if not cross_ok:
         raise HTTPException(403, cross_reason or "cross-division private room is not allowed")
-    # Check barrier compatibility pairwise against creator's barriers and member barriers
     conflicts = barrier_conflicts(conn)
     all_barriers: list[str] = []
     for pid in initial:
@@ -235,10 +229,12 @@ def _create_room_card(conn, ask: Ask, plan: dict) -> Proposal:
             raise HTTPException(403, dec.reason or "ethical barrier conflict prevents creating this room")
         all_barriers.extend(p.get("barriers") or ([] if not p.get("barrier") else [p["barrier"]]))
     check_text_dlp_global(conn, actor=person, texts=[ask.args.name])
-    # H-5: Restricted task taint (ask.labels) and any DLP-classified room name MUST be readable by every initial member.
     name_labels = sorted({*ask.labels, *classify_text_to_label_ids(conn, [ask.args.name])})
     if name_labels and not flow_allowed(conn, name_labels, initial):
-        raise HTTPException(403, "This room name or context carries restricted information that not all initial members may see.")
+        raise HTTPException(
+            403,
+            "This room name or context carries restricted information that not all initial members may see.",
+        )
     names = ", ".join(by_id[m]["display_name"] for m in initial[:8])
     if len(initial) > 8:
         names += f" and {len(initial) - 8} more"
@@ -258,10 +254,12 @@ def _create_room_make(conn, ask: Ask, plan: dict) -> tuple[str, str, dict[str, A
     cross_ok, cross_reason = check_cross_division_room_allowed(conn, initial)
     if not cross_ok:
         raise HTTPException(403, cross_reason or "cross-division room denied")
-    # H-5: Re-check IFC flow on room name and task taint against all initial members right before creating the room.
     name_labels = sorted({*ask.labels, *classify_text_to_label_ids(conn, [ask.args.name])})
     if name_labels and not flow_allowed(conn, name_labels, initial):
-        raise HTTPException(403, "This room name or context carries restricted information that not all initial members may see.")
+        raise HTTPException(
+            403,
+            "This room name or context carries restricted information that not all initial members may see.",
+        )
     space_id = new_id("sp")
     conn.execute(
         """insert into space (space_id, kind, name, created_by, admission, barriers, title_customized, title_source)
@@ -275,7 +273,11 @@ def _create_room_make(conn, ask: Ask, plan: dict) -> tuple[str, str, dict[str, A
     info = start_new_epoch(conn, space, None)
     check_text_dlp_global(conn, actor=person, texts=[ask.args.name], allowed_space=space)
     _event(conn, space_id, info["epoch"], f"Space created by {person}")
-    return "space", space_id, {"space_id": space_id, "name": ask.args.name, "epoch": info["epoch"], "members": initial}
+    return (
+        "space",
+        space_id,
+        {"space_id": space_id, "name": ask.args.name, "epoch": info["epoch"], "members": initial},
+    )
 
 
 class InviteMemberIn(Input):
@@ -336,7 +338,11 @@ def _invite_make(conn, ask: Ask, plan: dict) -> tuple[str, str, dict[str, Any]]:
     if conn.execute(
         "select 1 from space_member where space_id = %s and principal_id = %s", (space_id, pid)
     ).fetchone():
-        return "space_member", f"{space_id}:{pid}", {"space_id": space_id, "principal_id": pid, "changed": False, "epoch": space["current_epoch"]}
+        return (
+            "space_member",
+            f"{space_id}:{pid}",
+            {"space_id": space_id, "principal_id": pid, "changed": False, "epoch": space["current_epoch"]},
+        )
     settle_entitlements(conn, [pid])
     _admit(conn, space, pid)
     if space["kind"] == "private":
@@ -348,7 +354,11 @@ def _invite_make(conn, ask: Ask, plan: dict) -> tuple[str, str, dict[str, Any]]:
     name = _principal(conn, pid)["display_name"]
     if space["kind"] == "division":
         conn.execute("insert into space_member values (%s, %s, %s)", (space_id, pid, space["current_epoch"]))
-        return "space_member", f"{space_id}:{pid}", {"space_id": space_id, "principal_id": pid, "changed": False, "epoch": space["current_epoch"]}
+        return (
+            "space_member",
+            f"{space_id}:{pid}",
+            {"space_id": space_id, "principal_id": pid, "changed": False, "epoch": space["current_epoch"]},
+        )
     conn.execute("insert into space_member values (%s, %s, %s)", (space_id, pid, space["current_epoch"] + 1))
     info = start_new_epoch(conn, space, "member_joined")
     _event(
@@ -359,7 +369,11 @@ def _invite_make(conn, ask: Ask, plan: dict) -> tuple[str, str, dict[str, Any]]:
         kind_detail="member_joined",
         principal_id=pid,
     )
-    return "space_member", f"{space_id}:{pid}", {"space_id": space_id, "principal_id": pid, "changed": True, "epoch": info["epoch"]}
+    return (
+        "space_member",
+        f"{space_id}:{pid}",
+        {"space_id": space_id, "principal_id": pid, "changed": True, "epoch": info["epoch"]},
+    )
 
 
 class ForkRoomIn(Input):
@@ -390,7 +404,11 @@ def _fork_card(conn, ask: Ask, plan: dict) -> Proposal:
         raise HTTPException(403, "insufficient entitlements to fork this space")
     new_name = ask.args.name or f"Diverged · {source['name']}"[:120]
     return Proposal(
-        [("From room", source["name"]), ("Up to message", plan["up_to_message_id"]), ("New session", new_name)],
+        [
+            ("From room", source["name"]),
+            ("Up to message", plan["up_to_message_id"]),
+            ("New session", new_name),
+        ],
         f"Fork conversation from '{source['name']}' into personal session '{new_name}'.",
         plan,
         elsewhere=True,
@@ -449,7 +467,9 @@ def _fork_make(conn, ask: Ask, plan: dict) -> tuple[str, str, dict[str, Any]]:
         new_art_id = new_id("art")
         old_art_to_new[art["artifact_id"]] = new_art_id
         new_series_id = old_series_to_new.setdefault(art["series_id"], new_art_id)
-        new_parent_id = old_art_to_new.get(art["parent_artifact_id"]) if art.get("parent_artifact_id") else None
+        new_parent_id = (
+            old_art_to_new.get(art["parent_artifact_id"]) if art.get("parent_artifact_id") else None
+        )
         conn.execute(
             """insert into artifact (
                    artifact_id, space_id, epoch, task_id, label_ids, uri, kind, name, size_bytes,
@@ -459,12 +479,27 @@ def _fork_make(conn, ask: Ask, plan: dict) -> tuple[str, str, dict[str, Any]]:
                )
                values (%s, %s, 1, null, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)""",
             (
-                new_art_id, new_space_id, art_labels, art["uri"], art["kind"], art["name"], art["size_bytes"],
-                art.get("uploaded_by"), art.get("page_count"), json.dumps(art.get("meta") or {}),
-                new_series_id, int(art.get("version") or 1), new_parent_id, art.get("title") or art["name"],
-                art.get("mime_type") or "", art.get("content_sha256") or "", art.get("render_mode") or "",
-                art.get("inline_content"), art.get("classification_state") or "ready",
-                art.get("text_sha256"), art["created_at"],
+                new_art_id,
+                new_space_id,
+                art_labels,
+                art["uri"],
+                art["kind"],
+                art["name"],
+                art["size_bytes"],
+                art.get("uploaded_by"),
+                art.get("page_count"),
+                json.dumps(art.get("meta") or {}),
+                new_series_id,
+                int(art.get("version") or 1),
+                new_parent_id,
+                art.get("title") or art["name"],
+                art.get("mime_type") or "",
+                art.get("content_sha256") or "",
+                art.get("render_mode") or "",
+                art.get("inline_content"),
+                art.get("classification_state") or "ready",
+                art.get("text_sha256"),
+                art["created_at"],
             ),
         )
         copy_text(conn, art["artifact_id"], new_art_id, new_space_id, 1)
@@ -483,7 +518,9 @@ def _fork_make(conn, ask: Ask, plan: dict) -> tuple[str, str, dict[str, Any]]:
         m_body = m["body"] if isinstance(m.get("body"), dict) else {}
         if m_body.get("released") or m_body.get("no_reshare"):
             continue
-        needs_ver, check_labels = message_provenance_summary(conn, m) if m["kind"] == "agent" else (False, set())
+        needs_ver, check_labels = (
+            message_provenance_summary(conn, m) if m["kind"] == "agent" else (False, set())
+        )
         m_labels = sorted(set(m["label_ids"] or []) | set(div_labels) | check_labels)
         if not label_set_readable(m_labels, new_permitted):
             continue
@@ -503,16 +540,34 @@ def _fork_make(conn, ask: Ask, plan: dict) -> tuple[str, str, dict[str, Any]]:
         conn.execute(
             """insert into message (message_id, space_id, epoch, author, kind, body, label_ids, task_id, created_at)
                values (%s, %s, 1, %s, %s, %s, %s, null, %s)""",
-            (new_id("msg"), new_space_id, m["author"], new_kind, json.dumps(new_body), m_labels, m["created_at"]),
+            (
+                new_id("msg"),
+                new_space_id,
+                m["author"],
+                new_kind,
+                json.dumps(new_body),
+                m_labels,
+                m["created_at"],
+            ),
         )
         copied_msgs += 1
-    _event(conn, new_space_id, info["epoch"], f"Diverged from {source['name']} · {copied_msgs} messages carried over", kind_detail="forked")
-    return "space", new_space_id, {
-        "space_id": new_space_id,
-        "name": clean_name,
-        "copied_messages": copied_msgs,
-        "copied_artifacts": len(old_art_to_new),
-    }
+    _event(
+        conn,
+        new_space_id,
+        info["epoch"],
+        f"Diverged from {source['name']} · {copied_msgs} messages carried over",
+        kind_detail="forked",
+    )
+    return (
+        "space",
+        new_space_id,
+        {
+            "space_id": new_space_id,
+            "name": clean_name,
+            "copied_messages": copied_msgs,
+            "copied_artifacts": len(old_art_to_new),
+        },
+    )
 
 
 class UpdateRoomIn(Input):
@@ -525,7 +580,8 @@ def _update_room_find(conn, ask: Ask) -> dict:
     if ask.args.room:
         linked = ask.args.room
         found = [
-            r for r in ask.who.rooms.values()
+            r
+            for r in ask.who.rooms.values()
             if r.space_id == linked or r.name.strip().casefold() == linked.casefold()
         ]
         if not found:
@@ -620,7 +676,11 @@ def _update_room_make(conn, ask: Ask, plan: dict) -> tuple[str, str, dict[str, A
     updated = conn.execute("select * from space where space_id = %s", (space_id,)).fetchone()
     if updated["name"] != space["name"]:
         hub.publish_space_event(space_id, "renamed", epoch=int(updated["current_epoch"]), conn=conn)
-    return "space", space_id, {"space_id": space_id, "name": updated["name"], "archived": updated.get("archived_at") is not None}
+    return (
+        "space",
+        space_id,
+        {"space_id": space_id, "name": updated["name"], "archived": updated.get("archived_at") is not None},
+    )
 
 
 class PromoteItemIn(Input):
@@ -658,11 +718,6 @@ def _promote_make(conn, ask: Ask, plan: dict) -> tuple[str, str, dict[str, Any]]
     return plan["kind"], plan["item_id"], res
 
 
-# ==============================================================================
-# 2. GRIDS (4)
-# ==============================================================================
-
-
 class GridAddColumnsIn(Input):
     grid_id: ShortStr
     questions: list[GridQuestion] = Field(min_length=1, max_length=MAX_COLUMNS)
@@ -679,7 +734,12 @@ def _grid_add_cols_card(conn, ask: Ask, plan: dict) -> Proposal:
     _room, seen_by = _in_room(conn, ask, plan, ask.labels)
     titles = ", ".join(q.title for q in ask.args.questions[:6])
     return Proposal(
-        [("Grid", grid["title"]), ("Room", space["name"]), ("Questions", titles), ("Who can see it", seen_by)],
+        [
+            ("Grid", grid["title"]),
+            ("Room", space["name"]),
+            ("Questions", titles),
+            ("Who can see it", seen_by),
+        ],
         f"Add {len(ask.args.questions)} question column(s) to review grid '{grid['title']}' and start answering.",
         plan,
         elsewhere=(space["space_id"] != ask.space["space_id"]),
@@ -691,7 +751,6 @@ def _grid_add_cols_make(conn, ask: Ask, plan: dict) -> tuple[str, str, dict[str,
     person = ask.who.principal_id
     grid, space, reader = open_grid(conn, plan["grid_id"], person, lock=True)
     require_agents(conn, grid, space)
-    # H-5: Re-verify ask.labels against the grid's room and stamp ask.labels onto the new columns!
     _in_room(conn, ask, plan, ask.labels)
     qs = [Question(**q.model_dump()) for q in ask.args.questions]
     col_ids = add_columns(conn, grid, space, reader, qs, [], extra_label_ids=list(ask.labels))
@@ -700,7 +759,11 @@ def _grid_add_cols_make(conn, ask: Ask, plan: dict) -> tuple[str, str, dict[str,
     plan_grid_runs(conn, grid["grid_id"], person, plan_cells)
     feed(conn, grid["grid_id"])
     _changed(conn, grid)
-    return "grid", grid["grid_id"], {"grid_id": grid["grid_id"], "column_ids": col_ids, "queued_cells": len(plan_cells)}
+    return (
+        "grid",
+        grid["grid_id"],
+        {"grid_id": grid["grid_id"], "column_ids": col_ids, "queued_cells": len(plan_cells)},
+    )
 
 
 class GridAddFilesIn(Input):
@@ -710,7 +773,11 @@ class GridAddFilesIn(Input):
 
 def _grid_add_files_find(conn, ask: Ask) -> dict:
     grid, space, _reader = open_grid(conn, ask.args.grid_id, ask.who.principal_id)
-    return {"grid_id": grid["grid_id"], "space_id": space["space_id"], "artifact_ids": list(dict.fromkeys(ask.args.artifact_ids))}
+    return {
+        "grid_id": grid["grid_id"],
+        "space_id": space["space_id"],
+        "artifact_ids": list(dict.fromkeys(ask.args.artifact_ids)),
+    }
 
 
 def _grid_add_files_card(conn, ask: Ask, plan: dict) -> Proposal:
@@ -718,7 +785,12 @@ def _grid_add_files_card(conn, ask: Ask, plan: dict) -> Proposal:
     require_agents(conn, grid, space)
     _room, seen_by = _in_room(conn, ask, plan, ask.labels)
     return Proposal(
-        [("Grid", grid["title"]), ("Room", space["name"]), ("Files", f"{len(plan['artifact_ids'])} file(s)"), ("Who can see it", seen_by)],
+        [
+            ("Grid", grid["title"]),
+            ("Room", space["name"]),
+            ("Files", f"{len(plan['artifact_ids'])} file(s)"),
+            ("Who can see it", seen_by),
+        ],
         f"Add {len(plan['artifact_ids'])} file(s) to review grid '{grid['title']}' and start answering.",
         plan,
         elsewhere=(space["space_id"] != ask.space["space_id"]),
@@ -731,13 +803,19 @@ def _grid_add_files_make(conn, ask: Ask, plan: dict) -> tuple[str, str, dict[str
     grid, space, reader = open_grid(conn, plan["grid_id"], person, lock=True)
     require_agents(conn, grid, space)
     _in_room(conn, ask, plan, ask.labels)
-    rows, too_old, already = add_rows(conn, grid, space, reader, plan["artifact_ids"], extra_label_ids=list(ask.labels))
+    rows, too_old, already = add_rows(
+        conn, grid, space, reader, plan["artifact_ids"], extra_label_ids=list(ask.labels)
+    )
     cols = columns_of(conn, grid["grid_id"], reader)
     cells = add_cells(conn, grid, rows, [c["column_id"] for c in cols])
     plan_grid_runs(conn, grid["grid_id"], person, cells)
     feed(conn, grid["grid_id"])
     _changed(conn, grid)
-    return "grid", grid["grid_id"], {"grid_id": grid["grid_id"], "added": len(rows), "already_there": already, "files_too_old": too_old}
+    return (
+        "grid",
+        grid["grid_id"],
+        {"grid_id": grid["grid_id"], "added": len(rows), "already_there": already, "files_too_old": too_old},
+    )
 
 
 class GridRerunIn(Input):
@@ -771,7 +849,11 @@ def _grid_rerun_make(conn, ask: Ask, plan: dict) -> tuple[str, str, dict[str, An
     require_agents(conn, grid, space)
     visible_cols = [c["column_id"] for c in columns_of(conn, grid["grid_id"], reader)]
     visible_col_set = set(visible_cols)
-    cols = visible_cols if ask.args.column_ids is None else [c for c in ask.args.column_ids if c in visible_col_set]
+    cols = (
+        visible_cols
+        if ask.args.column_ids is None
+        else [c for c in ask.args.column_ids if c in visible_col_set]
+    )
     args = reader.args(
         grid["grid_id"],
         rows=_visible_ids(conn, grid["grid_id"], reader, ask.args.row_ids),
@@ -855,15 +937,14 @@ def _grid_stop_make(conn, ask: Ask, plan: dict) -> tuple[str, str, dict[str, Any
     return "grid", grid["grid_id"], {"grid_id": grid["grid_id"], "stopped": stopped}
 
 
-# ==============================================================================
-# 3. MONITORS (5)
-# ==============================================================================
-
-
 class MonitorUpdateIn(Input):
     monitor_id: ShortStr
-    name: Annotated[str, BeforeValidator(one_line), StringConstraints(min_length=1, max_length=120)] | None = None
-    title: Annotated[str, BeforeValidator(one_line), StringConstraints(min_length=1, max_length=120)] | None = None
+    name: (
+        Annotated[str, BeforeValidator(one_line), StringConstraints(min_length=1, max_length=120)] | None
+    ) = None
+    title: (
+        Annotated[str, BeforeValidator(one_line), StringConstraints(min_length=1, max_length=120)] | None
+    ) = None
     subjects: list[str] | None = Field(default=None, max_length=20)
     figures: list[FigureIn] | None = Field(default=None, max_length=8)
     conditions: list[ConditionIn] | None = Field(default=None, max_length=20)
@@ -906,15 +987,23 @@ def _merge_monitor_in(m: dict[str, Any], args: MonitorUpdateIn) -> MonitorIn:
     return parse_definition(
         {
             "name": raw_name,
-            "subjects": args.subjects if args.subjects is not None else [s["name"] for s in (m.get("subjects") or [])],
+            "subjects": args.subjects
+            if args.subjects is not None
+            else [s["name"] for s in (m.get("subjects") or [])],
             "figures": raw_figures,
             "conditions": raw_conditions,
             "schedule": args.schedule if args.schedule is not None else m["schedule"],
             "on_changes": args.on_changes if args.on_changes is not None else list(m.get("on_changes") or []),
             "tell": args.tell if args.tell is not None else m.get("tell", "people"),
-            "tell_people": args.tell_people if args.tell_people is not None else list(m.get("tell_people") or []),
-            "post_in_room": args.post_in_room if args.post_in_room is not None else bool(m.get("post_in_room", False)),
-            "daily_limit": args.daily_limit if args.daily_limit is not None else min(48, int(m.get("daily_limit") or 12)),
+            "tell_people": args.tell_people
+            if args.tell_people is not None
+            else list(m.get("tell_people") or []),
+            "post_in_room": args.post_in_room
+            if args.post_in_room is not None
+            else bool(m.get("post_in_room", False)),
+            "daily_limit": args.daily_limit
+            if args.daily_limit is not None
+            else min(48, int(m.get("daily_limit") or 12)),
         }
     )
 
@@ -928,7 +1017,6 @@ def _mon_update_card(conn, ask: Ask, plan: dict) -> Proposal:
     m, _scope, space = visible_monitor(conn, plan["monitor_id"], ask.who.principal_id)
     if not may_edit(m, space, ask.who.principal_id):
         raise HTTPException(403, "only the person who set this up, or the space's owner, can change it")
-    # H-5: Verify ask.labels are readable in the monitor's room and inherit them onto the monitor's labels!
     _in_room(conn, ask, plan, ask.labels)
     defn = clean_definition(_merge_monitor_in(m, ask.args), old=m)
     combined_lids = sorted({*(m["label_ids"] or []), *ask.labels})
@@ -986,7 +1074,9 @@ def _mon_update_make(conn, ask: Ask, plan: dict) -> tuple[str, str, dict[str, An
     was_attention = m["state"] == "attention"
     m = update_definition(conn, m, defn, people)
     if was_attention:
-        settle_monitor_attention(conn, m["monitor_id"], f"Updated by {principal_name(conn, person)}", notify_users=(person,))
+        settle_monitor_attention(
+            conn, m["monitor_id"], f"Updated by {principal_name(conn, person)}", notify_users=(person,)
+        )
     if set(next_labels) - set(m["label_ids"] or []):
         m = conn.execute(
             """update monitor set label_ids = (
@@ -996,14 +1086,20 @@ def _mon_update_make(conn, ask: Ask, plan: dict) -> tuple[str, str, dict[str, An
             (next_labels, m["monitor_id"]),
         ).fetchone()
     if ask.args.restart:
-        conn.execute("update monitor set baseline_at = now(), tripped = '{}' where monitor_id = %s", (m["monitor_id"],))
+        conn.execute(
+            "update monitor set baseline_at = now(), tripped = '{}' where monitor_id = %s", (m["monitor_id"],)
+        )
     conn.execute(
         "update monitor_check set status = 'cancelled', ended_at = now() where monitor_id = %s and status = 'running'",
         (m["monitor_id"],),
     )
     if (new_cells or ask.args.restart) and m["state"] in ("watching", "attention"):
         start_check(conn, m, "first")
-    return "monitor", m["monitor_id"], {"monitor_id": m["monitor_id"], "name": m["name"], "title": m["name"], "state": m["state"]}
+    return (
+        "monitor",
+        m["monitor_id"],
+        {"monitor_id": m["monitor_id"], "name": m["name"], "title": m["name"], "state": m["state"]},
+    )
 
 
 class MonitorIdIn(Input):
@@ -1044,7 +1140,9 @@ def _mon_resume_make(conn, ask: Ask, plan: dict) -> tuple[str, str, dict[str, An
                   told_attention = false, tell_people = %s, updated_at = now() where monitor_id = %s returning *""",
         (run_as, next_check(m["schedule"]), m["tell_people"] or [person], m["monitor_id"]),
     ).fetchone()
-    settle_monitor_attention(conn, m["monitor_id"], f"Resumed by {principal_name(conn, person)}", notify_users=(person,))
+    settle_monitor_attention(
+        conn, m["monitor_id"], f"Resumed by {principal_name(conn, person)}", notify_users=(person,)
+    )
     seen = conn.execute(
         """select count(distinct (subject_id, figure_id))::int as n from monitor_reading
            where monitor_id = %s and status = 'value' and created_at > now() - interval '1 hour'""",
@@ -1141,11 +1239,6 @@ def _mon_delete_make(conn, ask: Ask, plan: dict) -> tuple[str, str, dict[str, An
     return "monitor", plan["monitor_id"], {"monitor_id": plan["monitor_id"], "deleted": True}
 
 
-# ==============================================================================
-# 4. CALCULATORS (1)
-# ==============================================================================
-
-
 class CalcProposePromotionIn(Input):
     calc_id: ShortStr
     target_scope: Literal["space", "group", "division", "global"]
@@ -1176,7 +1269,9 @@ def _calc_promo_card(conn, ask: Ask, plan: dict) -> Proposal:
     if not src:
         raise HTTPException(404, "calculator not found")
     if list(src.get("label_ids") or []):
-        raise HTTPException(422, "calculators carrying restricted data labels cannot be promoted to a shared library")
+        raise HTTPException(
+            422, "calculators carrying restricted data labels cannot be promoted to a shared library"
+        )
     if a.request_kind != "enable_discovery" and (src["scope"] != "personal" or src["owner_id"] != person):
         raise HTTPException(403, "only the owner of a personal calculator can submit it for promotion")
     return Proposal(
@@ -1208,10 +1303,14 @@ def _calc_promo_make(conn, ask: Ask, plan: dict) -> tuple[str, str, dict[str, An
     ).fetchone()
     v_divs = calc_lib.viewer_divisions(conn, person, p_row)
     v_mems = calc_lib.viewer_space_memberships(conn, person)
-    if not src or not calc_lib.can_read_calculator(conn, dict(src), person, v_divs=v_divs, v_space_memberships=v_mems):
+    if not src or not calc_lib.can_read_calculator(
+        conn, dict(src), person, v_divs=v_divs, v_space_memberships=v_mems
+    ):
         raise HTTPException(404, "calculator not found")
     if list(src.get("label_ids") or []):
-        raise HTTPException(422, "calculators carrying restricted data labels cannot be promoted to a shared library")
+        raise HTTPException(
+            422, "calculators carrying restricted data labels cannot be promoted to a shared library"
+        )
 
     if a.request_kind == "enable_discovery":
         if src["scope"] == "personal":
@@ -1251,7 +1350,9 @@ def _calc_promo_make(conn, ask: Ask, plan: dict) -> tuple[str, str, dict[str, An
     elif target_scope == "division":
         if not target_division_id:
             raise HTTPException(400, "target_division_id is required when target_scope='division'")
-        if not conn.execute("select 1 from division where division_id = %s", (target_division_id,)).fetchone():
+        if not conn.execute(
+            "select 1 from division where division_id = %s", (target_division_id,)
+        ).fetchone():
             raise HTTPException(404, "unknown division")
         if target_division_id not in v_divs:
             raise HTTPException(403, "you do not have access to the target division")
@@ -1266,7 +1367,9 @@ def _calc_promo_make(conn, ask: Ask, plan: dict) -> tuple[str, str, dict[str, An
     ).fetchone()
     if existing_target and not target_calc_id:
         target_calc_id = existing_target["calc_id"]
-    request_kind = "update" if (a.request_kind == "publish" and existing_target is not None) else a.request_kind
+    request_kind = (
+        "update" if (a.request_kind == "publish" and existing_target is not None) else a.request_kind
+    )
 
     raw_doc = calc_lib.strip_room_provenance(
         src["document"] if isinstance(src["document"], dict) else json.loads(src["document"])
@@ -1281,19 +1384,35 @@ def _calc_promo_make(conn, ask: Ask, plan: dict) -> tuple[str, str, dict[str, An
         model, list(src.get("test_cases") or []), require_non_empty=require_tests
     )
     if not test_results["all_passed"]:
-        raise HTTPException(422, f"{test_results['failed']} of {test_results['total']} golden test cases failed")
+        raise HTTPException(
+            422, f"{test_results['failed']} of {test_results['total']} golden test cases failed"
+        )
 
     when_to_use = calc_lib.clean_single_line(src.get("when_to_use") or "", 400)
     category = calc_lib.clean_single_line(src.get("category") or "Custom", 60) or "Custom"
     tags = calc_lib.clean_tags(list(src.get("tags") or []))
     rationale = calc_lib.clean_single_line(a.rationale, 1000)
     _scan_doc_dlp(conn, doc, src["title"], src.get("description") or "", when_to_use, rationale)
-    promo_texts = [*extract_text_values(doc), src["title"], src.get("description") or "", when_to_use, category, rationale, *tags]
+    promo_texts = [
+        *extract_text_values(doc),
+        src["title"],
+        src.get("description") or "",
+        when_to_use,
+        category,
+        rationale,
+        *tags,
+    ]
     if target_scope == "space" and target_space_row is not None:
         classify_and_check_room_content(
-            conn, space=target_space_row, actor=person, texts=promo_texts,
-            existing_label_ids=src.get("label_ids") or [], epoch=int(target_space_row["current_epoch"]),
-            enforce_actor=True, enforce_epoch=True, enforce_epoch_on_existing=True,
+            conn,
+            space=target_space_row,
+            actor=person,
+            texts=promo_texts,
+            existing_label_ids=src.get("label_ids") or [],
+            epoch=int(target_space_row["current_epoch"]),
+            enforce_actor=True,
+            enforce_epoch=True,
+            enforce_epoch_on_existing=True,
         )
     elif target_scope == "group" and target_group_id:
         dlp_lids = classify_text_to_label_ids(conn, promo_texts)
@@ -1308,13 +1427,22 @@ def _calc_promo_make(conn, ask: Ask, plan: dict) -> tuple[str, str, dict[str, An
     _raw, sha = calc_lib.document_digest(doc)
     policy = calc_lib.resolve_approval_policy(conn, target_scope, target_division_id)
     raw_stages = list(policy.get("stages") or [])
-    if target_scope == "space" and target_space_row and target_space_row.get("kind") == "private" and policy.get("policy_id") == "cap_default_space":
+    if (
+        target_scope == "space"
+        and target_space_row
+        and target_space_row.get("kind") == "private"
+        and policy.get("policy_id") == "cap_default_space"
+    ):
         raw_stages = [{"kind": "room_peer", "label": "Room member"}]
     snapped_stages = [
         {
-            "stage": i + 1, "kind": st["kind"], **({"id": st["id"]} if st.get("id") else {}),
-            "label": st.get("label") or st.get("id") or st["kind"], "status": "pending",
-            "decided_by": None, "decided_at": None,
+            "stage": i + 1,
+            "kind": st["kind"],
+            **({"id": st["id"]} if st.get("id") else {}),
+            "label": st.get("label") or st.get("id") or st["kind"],
+            "status": "pending",
+            "decided_by": None,
+            "decided_at": None,
         }
         for i, st in enumerate(raw_stages)
     ]
@@ -1334,23 +1462,43 @@ def _calc_promo_make(conn, ask: Ask, plan: dict) -> tuple[str, str, dict[str, An
                        %s::jsonb, %s, %s::jsonb, %s::jsonb, %s, %s, %s::jsonb, 0, false, %s, %s, 'pending')
                returning *""",
             (
-                req_id, request_kind, src["calc_id"], int(src["active_version"]),
-                target_scope, target_space_id, target_group_id, target_division_id,
-                target_slug, target_calc_id, desired_disc, src["title"], src.get("description") or "",
-                when_to_use, category, tags, json.dumps(doc), sha, json.dumps(norm_tests),
-                json.dumps(test_results), rationale, person, json.dumps(snapped_stages),
-                int(policy.get("reminder_hours") or 24), int(policy.get("ttl_hours") or 168),
+                req_id,
+                request_kind,
+                src["calc_id"],
+                int(src["active_version"]),
+                target_scope,
+                target_space_id,
+                target_group_id,
+                target_division_id,
+                target_slug,
+                target_calc_id,
+                desired_disc,
+                src["title"],
+                src.get("description") or "",
+                when_to_use,
+                category,
+                tags,
+                json.dumps(doc),
+                sha,
+                json.dumps(norm_tests),
+                json.dumps(test_results),
+                rationale,
+                person,
+                json.dumps(snapped_stages),
+                int(policy.get("reminder_hours") or 24),
+                int(policy.get("ttl_hours") or 168),
             ),
         ).fetchone()
     except psycopg.errors.UniqueViolation as exc:
-        raise HTTPException(409, f"a pending promotion request already exists for '{target_slug}' in this scope") from exc
+        raise HTTPException(
+            409, f"a pending promotion request already exists for '{target_slug}' in this scope"
+        ) from exc
     calc_lib.notify_promotion_stage_in_tx(conn, dict(row), reminder=False)
-    return "calculator_promotion", req_id, {"request_id": req_id, "status": "pending", "target_scope": target_scope, "target_slug": target_slug}
-
-
-# ==============================================================================
-# 5. WORKFLOWS (1)
-# ==============================================================================
+    return (
+        "calculator_promotion",
+        req_id,
+        {"request_id": req_id, "status": "pending", "target_scope": target_scope, "target_slug": target_slug},
+    )
 
 
 class WorkflowRunIn(Input):
@@ -1359,21 +1507,24 @@ class WorkflowRunIn(Input):
 
 
 def _wf_run_find(conn, ask: Ask) -> dict:
-    wf = conn.execute("select * from workflow_agent where workflow_id = %s", (ask.args.workflow_id,)).fetchone()
+    wf = conn.execute(
+        "select * from workflow_agent where workflow_id = %s", (ask.args.workflow_id,)
+    ).fetchone()
     if not wf or not _can_view_workflow(conn, wf, ask.who.principal_id):
         raise HTTPException(404, "unknown workflow")
     return {"workflow_id": wf["workflow_id"], **({"space_id": wf["space_id"]} if wf.get("space_id") else {})}
 
 
 def _wf_run_card(conn, ask: Ask, plan: dict) -> Proposal:
-    wf = conn.execute("select * from workflow_agent where workflow_id = %s", (plan["workflow_id"],)).fetchone()
+    wf = conn.execute(
+        "select * from workflow_agent where workflow_id = %s", (plan["workflow_id"],)
+    ).fetchone()
     if not wf or not _can_manage_workflow(conn, wf, ask.who.principal_id):
         raise HTTPException(403, "not authorized to run this workflow")
     if wf["scope"] == "template":
         raise HTTPException(400, "cannot run a template directly; instantiate it first")
     if not wf["enabled"]:
         raise HTTPException(409, "workflow is disabled; turn it on first before running it")
-    # H3: Check that everyone in the workflow's target room may read what this task has read.
     if plan.get("space_id"):
         _in_room(conn, ask, plan, ask.labels)
     return Proposal(
@@ -1387,12 +1538,13 @@ def _wf_run_card(conn, ask: Ask, plan: dict) -> Proposal:
 
 def _wf_run_make(conn, ask: Ask, plan: dict) -> tuple[str, str, dict[str, Any]]:
     person = ask.who.principal_id
-    wf = conn.execute("select * from workflow_agent where workflow_id = %s", (plan["workflow_id"],)).fetchone()
+    wf = conn.execute(
+        "select * from workflow_agent where workflow_id = %s", (plan["workflow_id"],)
+    ).fetchone()
     if not wf or not _can_manage_workflow(conn, wf, person):
         raise HTTPException(403, "not authorized to run this workflow")
     if not wf["enabled"]:
         raise HTTPException(409, "workflow is disabled")
-    # H3: Re-verify target-room readability and seed the launched workflow run with this task's labels!
     if plan.get("space_id"):
         _in_room(conn, ask, plan, ask.labels)
     untrusted = task_has_untrusted_reads(conn, ask.task["root_task_id"], exempt_history=True)
@@ -1408,12 +1560,11 @@ def _wf_run_make(conn, ask: Ask, plan: dict) -> tuple[str, str, dict[str, Any]]:
         manual_actor=person,
         extra_label_ids=ask.labels,
     )
-    return "workflow_run", run["run_id"], {"run_id": run["run_id"], "workflow_id": wf["workflow_id"], "status": run["status"]}
-
-
-# ==============================================================================
-# 6. PINNED ROOM MEMORY (2)
-# ==============================================================================
+    return (
+        "workflow_run",
+        run["run_id"],
+        {"run_id": run["run_id"], "workflow_id": wf["workflow_id"], "status": run["status"]},
+    )
 
 
 class MemoryPinIn(Input):
@@ -1479,7 +1630,9 @@ def _mem_pin_make(conn, ask: Ask, plan: dict) -> tuple[str, str, dict[str, Any]]
         text_body = raw_text[:4000]
         if not title:
             said = str(src_body.get("text") or "").strip()
-            title = (said.splitlines()[0] if said else "Pinned insight").lstrip("#*•- ").strip()[:90] or "Pinned insight"
+            title = (said.splitlines()[0] if said else "Pinned insight").lstrip("#*•- ").strip()[
+                :90
+            ] or "Pinned insight"
     else:
         epoch = int(space["current_epoch"])
 
@@ -1515,12 +1668,32 @@ def _mem_pin_make(conn, ask: Ask, plan: dict) -> tuple[str, str, dict[str, Any]]
            )
            values (%s, %s, %s, %s, %s, %s, %s, %s, %s, true, %s, %s, 'space', 'reference', 'data', 'active', 'human', %s)
            returning *""",
-        (memory_id, space_id, epoch, task_id, source_msg_id, labels, title, text_body, person, pin_untrusted, pin_truncated, person),
+        (
+            memory_id,
+            space_id,
+            epoch,
+            task_id,
+            source_msg_id,
+            labels,
+            title,
+            text_body,
+            person,
+            pin_untrusted,
+            pin_truncated,
+            person,
+        ),
     ).fetchone()
     _record_version(conn, dict(row), edited_by=person, change_note="Pinned via agent")
     add_memory_evidence(
-        conn, memory_id=memory_id, kind="pin", space_id=space_id, message_id=source_msg_id,
-        task_id=task_id, speaker_id=person, quote=text_body[:400], label_ids=labels,
+        conn,
+        memory_id=memory_id,
+        kind="pin",
+        space_id=space_id,
+        message_id=source_msg_id,
+        task_id=task_id,
+        speaker_id=person,
+        quote=text_body[:400],
+        label_ids=labels,
     )
     hub.publish_space_event(space_id, "memory", epoch=epoch, vis_epoch=epoch, vis_labels=labels, conn=conn)
     return "memory", memory_id, {"memory_id": memory_id, "space_id": space_id, "title": title}
@@ -1543,7 +1716,9 @@ def _mem_unpin_find(conn, ask: Ask) -> dict:
 
 def _mem_unpin_card(conn, ask: Ask, plan: dict) -> Proposal:
     person = ask.who.principal_id
-    space, min_epoch, mine = room_scope(conn, plan["space_id"], person, not_member_status=404, not_member_detail="unknown memory")
+    space, min_epoch, mine = room_scope(
+        conn, plan["space_id"], person, not_member_status=404, not_member_detail="unknown memory"
+    )
     row = conn.execute(
         "select * from memory where memory_id = %s and space_id = %s and scope = 'space' and status = 'active'",
         (plan["memory_id"], plan["space_id"]),
@@ -1551,12 +1726,18 @@ def _mem_unpin_card(conn, ask: Ask, plan: dict) -> Proposal:
     if not row or row["epoch"] < min_epoch or not label_set_readable(row["label_ids"], mine):
         raise HTTPException(404, "unknown memory")
     if space["kind"] == "division":
-        if row["created_by"] != person and not can(conn, person, "content.moderate", space.get("division_id")):
+        if row["created_by"] != person and not can(
+            conn, person, "content.moderate", space.get("division_id")
+        ):
             raise HTTPException(403, "only the author or a division admin can unpin this item")
     elif space["kind"] == "private" and row["created_by"] != person:
         raise HTTPException(403, "only the author of this pin can unpin it in a private room")
     return Proposal(
-        [("Room", space["name"]), ("Pinned note", row["title"] or row["memory_id"]), ("Action", "Remove pin")],
+        [
+            ("Room", space["name"]),
+            ("Pinned note", row["title"] or row["memory_id"]),
+            ("Action", "Remove pin"),
+        ],
         f"Remove pinned room note '{row['title'] or row['memory_id']}'.",
         plan,
         elsewhere=(space["space_id"] != ask.space["space_id"]),
@@ -1566,7 +1747,9 @@ def _mem_unpin_card(conn, ask: Ask, plan: dict) -> Proposal:
 
 def _mem_unpin_make(conn, ask: Ask, plan: dict) -> tuple[str, str, dict[str, Any]]:
     person = ask.who.principal_id
-    space, min_epoch, mine = room_scope(conn, plan["space_id"], person, not_member_status=404, not_member_detail="unknown memory")
+    space, min_epoch, mine = room_scope(
+        conn, plan["space_id"], person, not_member_status=404, not_member_detail="unknown memory"
+    )
     row = conn.execute(
         "select * from memory where memory_id = %s and space_id = %s and scope = 'space' and status = 'active'",
         (plan["memory_id"], plan["space_id"]),
@@ -1574,21 +1757,22 @@ def _mem_unpin_make(conn, ask: Ask, plan: dict) -> tuple[str, str, dict[str, Any
     if not row or row["epoch"] < min_epoch or not label_set_readable(row["label_ids"], mine):
         raise HTTPException(404, "unknown memory")
     if space["kind"] == "division":
-        if row["created_by"] != person and not can(conn, person, "content.moderate", space.get("division_id")):
+        if row["created_by"] != person and not can(
+            conn, person, "content.moderate", space.get("division_id")
+        ):
             raise HTTPException(403, "only the author or a division admin can unpin this item")
     elif space["kind"] == "private" and row["created_by"] != person:
         raise HTTPException(403, "only the author of this pin can unpin it in a private room")
     conn.execute("delete from memory where memory_id = %s", (plan["memory_id"],))
     hub.publish_space_event(
-        plan["space_id"], "memory", epoch=int(row["epoch"]), vis_epoch=int(row["epoch"]),
-        vis_labels=list(row["label_ids"] or []), conn=conn,
+        plan["space_id"],
+        "memory",
+        epoch=int(row["epoch"]),
+        vis_epoch=int(row["epoch"]),
+        vis_labels=list(row["label_ids"] or []),
+        conn=conn,
     )
     return "memory", plan["memory_id"], {"memory_id": plan["memory_id"], "deleted": True}
-
-
-# ==============================================================================
-# 7. CO-REVIEW, COMMENTS & REVIEWS (3)
-# ==============================================================================
 
 
 class CommentAddIn(Input):
@@ -1611,7 +1795,9 @@ def _comment_add_find(conn, ask: Ask) -> dict:
 def _comment_add_card(conn, ask: Ask, plan: dict) -> Proposal:
     if not _has_visible_text(ask.args.body):
         raise HTTPException(400, "comment body cannot be empty")
-    space, _mem, art, _mine = viewer_artifact(conn, plan["space_id"], plan["artifact_id"], ask.who.principal_id)
+    space, _mem, art, _mine = viewer_artifact(
+        conn, plan["space_id"], plan["artifact_id"], ask.who.principal_id
+    )
     if space.get("archived_at") is not None:
         raise HTTPException(409, "this session is archived; unarchive it to comment")
     _room, seen_by = _in_room(conn, ask, plan, sorted({*ask.labels, *(art["label_ids"] or [])}))
@@ -1635,7 +1821,9 @@ def _comment_add_make(conn, ask: Ask, plan: dict) -> tuple[str, str, dict[str, A
     if ask.args.reply_to:
         min_ep = mem["joined_epoch"] if space["kind"] == "private" else 0
         parent = None
-        for c in load_comments(conn, space["space_id"], [art["series_id"]], min_epoch=min_ep, readers=[mine], limit=10000):
+        for c in load_comments(
+            conn, space["space_id"], [art["series_id"]], min_epoch=min_ep, readers=[mine], limit=10000
+        ):
             for row in (c, *c["replies"]):
                 if row["comment_id"] == ask.args.reply_to and row["deleted_at"] is None:
                     parent = row
@@ -1681,7 +1869,19 @@ def _comment_add_make(conn, ask: Ask, plan: dict) -> tuple[str, str, dict[str, A
         """insert into artifact_comment
              (comment_id, artifact_id, series_id, space_id, epoch, label_ids, author, anchor, body, parent_comment_id, mentions)
            values (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)""",
-        (cid, on, art["series_id"], space["space_id"], comment_epoch, sorted_labels, person, stored, text, parent_id, people),
+        (
+            cid,
+            on,
+            art["series_id"],
+            space["space_id"],
+            comment_epoch,
+            sorted_labels,
+            person,
+            stored,
+            text,
+            parent_id,
+            people,
+        ),
     )
     told = [p for p in people if p != person]
     if told:
@@ -1698,11 +1898,21 @@ def _comment_add_make(conn, ask: Ask, plan: dict) -> tuple[str, str, dict[str, A
                 space_id=space["space_id"],
                 epoch=comment_epoch,
                 label_ids=sorted_labels,
-                source={"feature": "comment", "ref": cid, "comment_id": cid, "artifact_id": art["artifact_id"]},
+                source={
+                    "feature": "comment",
+                    "ref": cid,
+                    "comment_id": cid,
+                    "artifact_id": art["artifact_id"],
+                },
                 dedupe_key=f"mention:{cid}",
             )
     hub.publish_space_event(
-        space["space_id"], "comment", epoch=comment_epoch, vis_epoch=comment_epoch, vis_labels=sorted_labels, conn=conn
+        space["space_id"],
+        "comment",
+        epoch=comment_epoch,
+        vis_epoch=comment_epoch,
+        vis_labels=sorted_labels,
+        conn=conn,
     )
     return "comment", cid, {"comment_id": cid, "artifact_id": on, "space_id": space["space_id"]}
 
@@ -1727,8 +1937,13 @@ def _comment_resolve_card(conn, ask: Ask, plan: dict) -> Proposal:
     space, mem, art, mine = viewer_artifact(conn, plan["space_id"], plan["artifact_id"], person)
     min_ep = mem["joined_epoch"] if space["kind"] == "private" else 0
     found = next(
-        (c for c in load_comments(conn, space["space_id"], [art["series_id"]], min_epoch=min_ep, readers=[mine], limit=10000)
-         if c["comment_id"] == plan["comment_id"] and c["deleted_at"] is None),
+        (
+            c
+            for c in load_comments(
+                conn, space["space_id"], [art["series_id"]], min_epoch=min_ep, readers=[mine], limit=10000
+            )
+            if c["comment_id"] == plan["comment_id"] and c["deleted_at"] is None
+        ),
         None,
     )
     if not found:
@@ -1741,7 +1956,11 @@ def _comment_resolve_card(conn, ask: Ask, plan: dict) -> Proposal:
     if not can_settle:
         raise HTTPException(403, "only the comment author or an admin can update this comment")
     return Proposal(
-        [("Document", art.get("title") or art["name"]), ("Comment", found["body"][:80]), ("New status", ask.args.status)],
+        [
+            ("Document", art.get("title") or art["name"]),
+            ("Comment", found["body"][:80]),
+            ("New status", ask.args.status),
+        ],
         f"Mark comment '{found['comment_id']}' as {ask.args.status}.",
         plan,
         elsewhere=(space["space_id"] != ask.space["space_id"]),
@@ -1754,8 +1973,13 @@ def _comment_resolve_make(conn, ask: Ask, plan: dict) -> tuple[str, str, dict[st
     space, mem, art, mine = viewer_artifact(conn, plan["space_id"], plan["artifact_id"], person)
     min_ep = mem["joined_epoch"] if space["kind"] == "private" else 0
     c = next(
-        (x for x in load_comments(conn, space["space_id"], [art["series_id"]], min_epoch=min_ep, readers=[mine], limit=10000)
-         if x["comment_id"] == plan["comment_id"] and x["deleted_at"] is None),
+        (
+            x
+            for x in load_comments(
+                conn, space["space_id"], [art["series_id"]], min_epoch=min_ep, readers=[mine], limit=10000
+            )
+            if x["comment_id"] == plan["comment_id"] and x["deleted_at"] is None
+        ),
         None,
     )
     if not c:
@@ -1767,9 +1991,15 @@ def _comment_resolve_make(conn, ask: Ask, plan: dict) -> tuple[str, str, dict[st
            where comment_id = %s returning *""",
         (ask.args.status, person if done else None, done, plan["comment_id"]),
     ).fetchone()
-    ev_ep = min(version_epoch(space, int(art["epoch"])), int(c["epoch"])) if space["kind"] == "private" else int(space["current_epoch"])
+    ev_ep = (
+        min(version_epoch(space, int(art["epoch"])), int(c["epoch"]))
+        if space["kind"] == "private"
+        else int(space["current_epoch"])
+    )
     ev_labels = sorted(set(row["label_ids"] or []) | set(art["label_ids"] or []))
-    hub.publish_space_event(space["space_id"], "comment", epoch=ev_ep, vis_epoch=ev_ep, vis_labels=ev_labels, conn=conn)
+    hub.publish_space_event(
+        space["space_id"], "comment", epoch=ev_ep, vis_epoch=ev_ep, vis_labels=ev_labels, conn=conn
+    )
     return "comment", plan["comment_id"], {"comment_id": plan["comment_id"], "status": ask.args.status}
 
 
@@ -1792,29 +2022,46 @@ def _review_apply_find(conn, ask: Ask) -> dict:
 
 def _review_apply_card(conn, ask: Ask, plan: dict) -> Proposal:
     person = ask.who.principal_id
-    # H3: Ensure everyone in the target room can read everything this task has read before writing review instructions.
     _in_room(conn, ask, plan, ask.labels)
     space, _mem, art, mine = viewer_artifact(conn, plan["space_id"], plan["artifact_id"], person)
     if space.get("archived_at") is not None:
         raise HTTPException(409, "this session is archived")
     mode = review_mode(art)
     if mode not in REVIEW_TEXT_MODES:
-        raise HTTPException(400, "agent review application currently supports inline text/markdown/html/chart/csv/json documents")
+        raise HTTPException(
+            400,
+            "agent review application currently supports inline text/markdown/html/chart/csv/json documents",
+        )
     epoch = int(space["current_epoch"])
     permitted = set(epoch_info(conn, space["space_id"], epoch)["permitted_label_ids"])
     since = _room_file_min_epoch(conn, space)
-    if (space["kind"] == "private" and art["epoch"] < since) or not label_set_readable(art["label_ids"], permitted):
+    if (space["kind"] == "private" and art["epoch"] < since) or not label_set_readable(
+        art["label_ids"], permitted
+    ):
         raise HTTPException(403, "not everyone in this room can see this document")
     found = {
         c["comment_id"]: c
-        for c in load_comments(conn, space["space_id"], [art["series_id"]], min_epoch=since, readers=[mine, permitted], open_only=True, limit=1000)
+        for c in load_comments(
+            conn,
+            space["space_id"],
+            [art["series_id"]],
+            min_epoch=since,
+            readers=[mine, permitted],
+            open_only=True,
+            limit=1000,
+        )
     }
     wanted = list(dict.fromkeys(ask.args.comment_ids))
     if any(i not in found for i in wanted):
         raise HTTPException(409, "some comments were resolved, deleted, or are not accessible to the room")
     return Proposal(
-        [("Document", art.get("title") or art["name"]), ("Comments", f"{len(wanted)} open comment(s)"), ("Room", space["name"])],
-        ask.args.instruction or f"Apply {len(wanted)} review comment(s) to '{art.get('title') or art['name']}'.",
+        [
+            ("Document", art.get("title") or art["name"]),
+            ("Comments", f"{len(wanted)} open comment(s)"),
+            ("Room", space["name"]),
+        ],
+        ask.args.instruction
+        or f"Apply {len(wanted)} review comment(s) to '{art.get('title') or art['name']}'.",
         plan,
         elsewhere=(space["space_id"] != ask.space["space_id"]),
         labels=sorted({*ask.labels, *(art["label_ids"] or []), *comment_labels([found[i] for i in wanted])}),
@@ -1824,7 +2071,6 @@ def _review_apply_card(conn, ask: Ask, plan: dict) -> Proposal:
 def _review_apply_make(conn, ask: Ask, plan: dict) -> tuple[str, str, dict[str, Any]]:
     person = ask.who.principal_id
     wanted = list(dict.fromkeys(ask.args.comment_ids))
-    # H3: Re-verify target room readability and carry task read labels into the review & launched run.
     _in_room(conn, ask, plan, ask.labels)
     space, _mem, art, mine = viewer_artifact(conn, plan["space_id"], plan["artifact_id"], person)
     if space.get("archived_at") is not None:
@@ -1839,13 +2085,23 @@ def _review_apply_make(conn, ask: Ask, plan: dict) -> tuple[str, str, dict[str, 
     since = _room_file_min_epoch(conn, space)
     found = {
         c["comment_id"]: c
-        for c in load_comments(conn, space["space_id"], [art["series_id"]], min_epoch=since, readers=[mine, permitted], open_only=True, limit=1000)
+        for c in load_comments(
+            conn,
+            space["space_id"],
+            [art["series_id"]],
+            min_epoch=since,
+            readers=[mine, permitted],
+            open_only=True,
+            limit=1000,
+        )
     }
     if any(i not in found for i in wanted):
         raise HTTPException(409, "some comments are no longer open")
     comments = [found[i] for i in wanted]
     text = art.get("inline_content") or ""
-    blocks = chart_blocks(text) if mode == "chart" else text_blocks(text, paragraphs=mode in ("markdown", "text"))
+    blocks = (
+        chart_blocks(text) if mode == "chart" else text_blocks(text, paragraphs=mode in ("markdown", "text"))
+    )
     if not blocks:
         raise HTTPException(400, "this document has no text to change")
     size, partial = 0, False
@@ -1873,7 +2129,18 @@ def _review_apply_make(conn, ask: Ask, plan: dict) -> tuple[str, str, dict[str, 
                 """insert into artifact_review
                      (review_id, space_id, epoch, label_ids, series_id, artifact_id, requested_by, role, instruction, comment_ids)
                    values (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s) returning *""",
-                (review_id, space["space_id"], epoch, labels, art["series_id"], art["artifact_id"], person, ask.args.role, ask.args.instruction.strip(), wanted),
+                (
+                    review_id,
+                    space["space_id"],
+                    epoch,
+                    labels,
+                    art["series_id"],
+                    art["artifact_id"],
+                    person,
+                    ask.args.role,
+                    ask.args.instruction.strip(),
+                    wanted,
+                ),
             ).fetchone()
     except psycopg.errors.UniqueViolation as exc:
         raise HTTPException(409, "comments are already being applied to this document") from exc
@@ -1893,12 +2160,16 @@ def _review_apply_make(conn, ask: Ask, plan: dict) -> tuple[str, str, dict[str, 
         extra_spec={"source_taint_label_ids": labels},
     )
     review_signal(conn, review)
-    return "review", review_id, {"review_id": review_id, "artifact_id": art["artifact_id"], "status": review["status"], "comment_count": len(wanted)}
-
-
-# ==============================================================================
-# 8. EXTERNAL FILE SOURCES (1)
-# ==============================================================================
+    return (
+        "review",
+        review_id,
+        {
+            "review_id": review_id,
+            "artifact_id": art["artifact_id"],
+            "status": review["status"],
+            "comment_count": len(wanted),
+        },
+    )
 
 
 class FileSourceImportIn(Input):
@@ -1915,11 +2186,20 @@ def _fs_import_find(conn, ask: Ask) -> dict:
 
 def _fs_import_card(conn, ask: Ask, plan: dict) -> Proposal:
     src = usable_file_source(conn, plan["source_id"], ask.who.principal_id)
-    src_lids = [intern_label(conn, Label.of(any_of=list(src["allowed_groups"])))] if src.get("allowed_groups") else []
+    src_lids = (
+        [intern_label(conn, Label.of(any_of=list(src["allowed_groups"])))]
+        if src.get("allowed_groups")
+        else []
+    )
     needed_labels = sorted({*ask.labels, *src_lids})
     room, seen_by = _in_room(conn, ask, plan, needed_labels)
     return Proposal(
-        [("Source", src["name"]), ("File", plan["at"]), ("Target room", room["name"]), ("Who can see it", seen_by)],
+        [
+            ("Source", src["name"]),
+            ("File", plan["at"]),
+            ("Target room", room["name"]),
+            ("Who can see it", seen_by),
+        ],
         f"Import '{plan['at']}' from {src['name']} into '{room['name']}'.",
         plan,
         elsewhere=(room["space_id"] != ask.space["space_id"]),
@@ -1938,7 +2218,6 @@ def _fs_import_make(conn, ask: Ask, plan: dict) -> tuple[str, str, dict[str, Any
         raise HTTPException(409, "target room is archived")
     if src["kind"] != "folder":
         raise HTTPException(502, "Microsoft 365 import requires CONCLAVE_EDGE_URL to be configured")
-    # H9: Enforce CONCLAVE_FILE_SHARE_ROOTS, attach allowed_groups label, and copy bytes (never link live source path).
     target = _safe_folder_path(str((src.get("settings") or {}).get("path") or ""), plan["at"])
     if not target.is_file():
         raise HTTPException(404, "file not found in folder source")
@@ -1950,7 +2229,11 @@ def _fs_import_make(conn, ask: Ask, plan: dict) -> tuple[str, str, dict[str, Any
     text_sample = ""
     if mime.startswith("text/") or target.suffix.lower() in (".md", ".txt", ".csv", ".json"):
         text_sample = data.decode("utf-8", errors="replace")[:200_000]
-    src_lids = [intern_label(conn, Label.of(any_of=list(src["allowed_groups"])))] if src.get("allowed_groups") else []
+    src_lids = (
+        [intern_label(conn, Label.of(any_of=list(src["allowed_groups"])))]
+        if src.get("allowed_groups")
+        else []
+    )
     labels = classify_and_check_room_content(
         conn,
         space=space,
@@ -1963,7 +2246,6 @@ def _fs_import_make(conn, ask: Ask, plan: dict) -> tuple[str, str, dict[str, Any
         enforce_epoch_on_existing=True,
         include_space_admission=True,
     )
-    # Persist an immutable copy under CONCLAVE_ARTIFACT_BASE (or private temp store) rather than linking the live file.
     base = os.environ.get("CONCLAVE_ARTIFACT_BASE", "").strip()
     if base.startswith("file://"):
         copy_dir = Path(base.removeprefix("file://")) / space["space_id"] / f"epoch-{space['current_epoch']}"
@@ -1992,13 +2274,19 @@ def _fs_import_make(conn, ask: Ask, plan: dict) -> tuple[str, str, dict[str, Any
         label_ids=labels,
         inline_content=text_sample if (text_sample and len(data) <= 512_000) else None,
     )
-    hub.publish_space_event(space["space_id"], "artifact", epoch=int(space["current_epoch"]), vis_epoch=int(space["current_epoch"]), vis_labels=labels, conn=conn)
-    return "artifact", saved["artifact_id"], {"artifact_id": saved["artifact_id"], "name": target.name, "space_id": space["space_id"]}
-
-
-# ==============================================================================
-# 9. DIGEST & NOTIFICATIONS (2)
-# ==============================================================================
+    hub.publish_space_event(
+        space["space_id"],
+        "artifact",
+        epoch=int(space["current_epoch"]),
+        vis_epoch=int(space["current_epoch"]),
+        vis_labels=labels,
+        conn=conn,
+    )
+    return (
+        "artifact",
+        saved["artifact_id"],
+        {"artifact_id": saved["artifact_id"], "name": target.name, "space_id": space["space_id"]},
+    )
 
 
 class DigestMarkIn(Input):
@@ -2019,7 +2307,11 @@ def _digest_mark_card(conn, ask: Ask, plan: dict) -> Proposal:
     if not item:
         raise HTTPException(404, "unknown digest item")
     space, min_epoch, mine = room_scope(conn, item["space_id"], person)
-    if (item["principal_id"] and item["principal_id"] != person) or (space["kind"] == "private" and item["epoch"] < min_epoch) or not label_set_readable(item["label_ids"], mine):
+    if (
+        (item["principal_id"] and item["principal_id"] != person)
+        or (space["kind"] == "private" and item["epoch"] < min_epoch)
+        or not label_set_readable(item["label_ids"], mine)
+    ):
         raise HTTPException(404, "unknown digest item")
     return Proposal(
         [("Digest item", item["title"]), ("New status", ask.args.status)],
@@ -2036,7 +2328,11 @@ def _digest_mark_make(conn, ask: Ask, plan: dict) -> tuple[str, str, dict[str, A
     if not item:
         raise HTTPException(404, "unknown digest item")
     space, min_epoch, mine = room_scope(conn, item["space_id"], person)
-    if (item["principal_id"] and item["principal_id"] != person) or (space["kind"] == "private" and item["epoch"] < min_epoch) or not label_set_readable(item["label_ids"], mine):
+    if (
+        (item["principal_id"] and item["principal_id"] != person)
+        or (space["kind"] == "private" and item["epoch"] < min_epoch)
+        or not label_set_readable(item["label_ids"], mine)
+    ):
         raise HTTPException(404, "unknown digest item")
     conn.execute(
         """insert into digest_user_state (item_id, principal_id, status, updated_at)
@@ -2083,7 +2379,14 @@ def _notif_card(conn, ask: Ask, plan: dict) -> Proposal:
                 except ValueError as exc:
                     raise HTTPException(400, f"invalid HH:MM clock time: {val}") from exc
     return Proposal(
-        [("Action", a.action), ("Scope", plan.get("space_id") or ("All notifications" if a.all else f"{len(a.notification_ids)} item(s)"))],
+        [
+            ("Action", a.action),
+            (
+                "Scope",
+                plan.get("space_id")
+                or ("All notifications" if a.all else f"{len(a.notification_ids)} item(s)"),
+            ),
+        ],
         f"Update your notification settings ({a.action}).",
         plan,
         elsewhere=True,
@@ -2096,7 +2399,15 @@ def _notif_make(conn, ask: Ask, plan: dict) -> tuple[str, str, dict[str, Any]]:
     a = ask.args
     if a.action in ("mark_read", "mark_unread", "clear"):
         mode = {"mark_read": "read", "mark_unread": "unread", "clear": "clear"}[a.action]
-        where, val = ("true", {}) if a.all else (("notification_id = any(%(ids)s)", {"ids": a.notification_ids}) if a.notification_ids else ("false", {}))
+        where, val = (
+            ("true", {})
+            if a.all
+            else (
+                ("notification_id = any(%(ids)s)", {"ids": a.notification_ids})
+                if a.notification_ids
+                else ("false", {})
+            )
+        )
         change = {
             "read": "read_at = coalesce(read_at, now())",
             "unread": "read_at = null",
@@ -2115,7 +2426,6 @@ def _notif_make(conn, ask: Ask, plan: dict) -> tuple[str, str, dict[str, Any]]:
         res = mark_room(conn, person, plan["space_id"], muted=(a.action == "mute_room"))
         return "notifications", plan["space_id"], {"action": a.action, "space_id": plan["space_id"], **res}
 
-    # set_preferences
     old = preferences(conn, person, for_update=True)
     pref = dict(old)
     if a.time_zone:
@@ -2135,16 +2445,25 @@ def _notif_make(conn, ask: Ask, plan: dict) -> tuple[str, str, dict[str, Any]]:
                   quiet_end = %s, brief_enabled = %s, brief_time = %s, next_brief_at = %s
            where principal_id = %s""",
         (
-            pref["time_zone"], pref["quiet_enabled"], pref["quiet_start"], pref["quiet_end"],
-            pref["brief_enabled"], pref["brief_time"], next_brief(pref, datetime.now(UTC)), person,
+            pref["time_zone"],
+            pref["quiet_enabled"],
+            pref["quiet_start"],
+            pref["quiet_end"],
+            pref["brief_enabled"],
+            pref["brief_time"],
+            next_brief(pref, datetime.now(UTC)),
+            person,
         ),
     )
-    return "notifications", person, {"action": "set_preferences", "quiet_enabled": pref["quiet_enabled"], "brief_enabled": pref["brief_enabled"]}
-
-
-# ==============================================================================
-# 10. ADMIN & COMPLIANCE PROPOSALS (2, RBAC-gated + private session only)
-# ==============================================================================
+    return (
+        "notifications",
+        person,
+        {
+            "action": "set_preferences",
+            "quiet_enabled": pref["quiet_enabled"],
+            "brief_enabled": pref["brief_enabled"],
+        },
+    )
 
 
 class AdminProposeFeatureIn(Input):
@@ -2160,7 +2479,9 @@ def _admin_feat_card(conn, ask: Ask, plan: dict) -> Proposal:
     person = ask.who.principal_id
     _require_operator_tool(conn, ask.task, ask.space, "admin.propose_feature_request")
     ensure_feature_catalog(conn)
-    flag = conn.execute("select * from feature_flag where feature_key = %s", (ask.args.feature_key,)).fetchone()
+    flag = conn.execute(
+        "select * from feature_flag where feature_key = %s", (ask.args.feature_key,)
+    ).fetchone()
     if not flag:
         raise HTTPException(404, f"unknown feature {ask.args.feature_key!r}")
     if not (can(conn, person, "features.govern") or is_feature_owner(conn, person, flag)):
@@ -2170,7 +2491,11 @@ def _admin_feat_card(conn, ask: Ask, plan: dict) -> Proposal:
     if ask.args.action == "set_rule" and ask.args.effect not in ("allow", "deny"):
         raise HTTPException(400, "set_rule requires effect ('allow' or 'deny')")
     return Proposal(
-        [("Feature", flag["display_name"]), ("Action", ask.args.action), ("Scope", ask.args.scope_kind or "global")],
+        [
+            ("Feature", flag["display_name"]),
+            ("Action", ask.args.action),
+            ("Scope", ask.args.scope_kind or "global"),
+        ],
         ask.args.reason or f"Submit feature change request ({ask.args.action}) for {flag['display_name']}.",
         plan,
         elsewhere=True,
@@ -2182,7 +2507,9 @@ def _admin_feat_make(conn, ask: Ask, _plan: dict) -> tuple[str, str, dict[str, A
     person = ask.who.principal_id
     _require_operator_tool(conn, ask.task, ask.space, "admin.propose_feature_request")
     ensure_feature_catalog(conn)
-    flag = conn.execute("select * from feature_flag where feature_key = %s for update", (ask.args.feature_key,)).fetchone()
+    flag = conn.execute(
+        "select * from feature_flag where feature_key = %s for update", (ask.args.feature_key,)
+    ).fetchone()
     if not flag:
         raise HTTPException(404, f"unknown feature {ask.args.feature_key!r}")
     if not (can(conn, person, "features.govern") or is_feature_owner(conn, person, flag)):
@@ -2196,15 +2523,23 @@ def _admin_feat_make(conn, ask: Ask, _plan: dict) -> tuple[str, str, dict[str, A
             scope_id = "*"
         elif not scope_id:
             raise HTTPException(400, f"scope_kind {scope_kind!r} requires scope_id")
-        desired = {"scope_kind": scope_kind, "scope_id": scope_id, **({"effect": a.effect} if a.action == "set_rule" else {})}
+        desired = {
+            "scope_kind": scope_kind,
+            "scope_id": scope_id,
+            **({"effect": a.effect} if a.action == "set_rule" else {}),
+        }
 
     policy = flag.get("approval_policy") or DEFAULT_APPROVAL_POLICY
     stages_cfg = list(policy.get("enable_stages") or []) or [{"kind": "owner", "label": "Feature owner"}]
     snapped = [
         {
-            "stage": i + 1, "kind": st["kind"], **({"id": st["id"]} if st.get("id") else {}),
-            "label": st.get("label") or st.get("id") or st["kind"], "status": "pending",
-            "decided_by": None, "decided_at": None,
+            "stage": i + 1,
+            "kind": st["kind"],
+            **({"id": st["id"]} if st.get("id") else {}),
+            "label": st.get("label") or st.get("id") or st["kind"],
+            "status": "pending",
+            "decided_by": None,
+            "decided_at": None,
         }
         for i, st in enumerate(stages_cfg)
     ]
@@ -2219,17 +2554,19 @@ def _admin_feat_make(conn, ask: Ask, _plan: dict) -> tuple[str, str, dict[str, A
         (req_id, a.feature_key, a.action, json.dumps(desired), a.reason, person, json.dumps(snapped)),
     ).fetchone()
     notify_feature_stage_in_tx(conn, row, flag)
-    return "feature_request", req_id, {"request_id": req_id, "feature_key": a.feature_key, "action": a.action, "status": "pending"}
+    return (
+        "feature_request",
+        req_id,
+        {"request_id": req_id, "feature_key": a.feature_key, "action": a.action, "status": "pending"},
+    )
 
 
 class ComplianceProposeIn(Input):
     kind: Literal["wall_crossing", "release"]
-    # wall_crossing fields
     principal_id: OptShort = ""
     space_id: OptShort = ""
     purpose: Annotated[str, StringConstraints(strip_whitespace=True, max_length=1000)] = ""
     duration_hours: int = Field(default=72, ge=1, le=720)
-    # release fields
     source_message_id: OptShort = ""
     target_space_id: OptShort = ""
     redacted_text: Annotated[str, StringConstraints(strip_whitespace=True, max_length=16000)] = ""
@@ -2242,13 +2579,18 @@ def _comp_propose_card(conn, ask: Ask, plan: dict) -> Proposal:
     a = ask.args
     if a.kind == "wall_crossing":
         if not a.principal_id or not a.space_id or len(a.purpose) < 3:
-            raise HTTPException(422, "wall_crossing requires principal_id, space_id, and purpose (min 3 chars)")
-        p_row = conn.execute("select principal_id, display_name, active, is_service from principal where principal_id = %s", (a.principal_id,)).fetchone()
+            raise HTTPException(
+                422, "wall_crossing requires principal_id, space_id, and purpose (min 3 chars)"
+            )
+        p_row = conn.execute(
+            "select principal_id, display_name, active, is_service from principal where principal_id = %s",
+            (a.principal_id,),
+        ).fetchone()
         if not p_row or not p_row["active"] or p_row["is_service"]:
             raise HTTPException(404, f"unknown or inactive principal {a.principal_id}")
-        # M-2: Never expose private room names or act as an existence oracle for private rooms the officer isn't in!
-        # Only display the room's name when it is a division room or a private room the officer already belongs to.
-        sp = conn.execute("select space_id, kind, name from space where space_id = %s", (a.space_id,)).fetchone()
+        sp = conn.execute(
+            "select space_id, kind, name from space where space_id = %s", (a.space_id,)
+        ).fetchone()
         is_member = bool(
             sp
             and conn.execute(
@@ -2256,26 +2598,37 @@ def _comp_propose_card(conn, ask: Ask, plan: dict) -> Proposal:
                 (sp["space_id"], person),
             ).fetchone()
         )
-        space_display = sp["name"] if (sp and (sp["kind"] == "division" or (sp["kind"] == "private" and is_member))) else a.space_id
+        space_display = (
+            sp["name"]
+            if (sp and (sp["kind"] == "division" or (sp["kind"] == "private" and is_member)))
+            else a.space_id
+        )
         return Proposal(
-            [("Request", "Wall-crossing exception"), ("Principal", p_row["display_name"]), ("Space", space_display), ("Duration", f"{a.duration_hours}h")],
+            [
+                ("Request", "Wall-crossing exception"),
+                ("Principal", p_row["display_name"]),
+                ("Space", space_display),
+                ("Duration", f"{a.duration_hours}h"),
+            ],
             a.purpose,
             plan,
             elsewhere=True,
             labels=ask.labels,
         )
-    # release
     if not a.source_message_id or not a.target_space_id or not a.redacted_text or len(a.justification) < 3:
-        raise HTTPException(422, "release requires source_message_id, target_space_id, redacted_text, and justification")
+        raise HTTPException(
+            422, "release requires source_message_id, target_space_id, redacted_text, and justification"
+        )
     src, src_space, _mine = visible_message(conn, a.source_message_id, person)
     if src["kind"] != "agent" or src["body"].get("released"):
         raise HTTPException(404, "unknown source agent message")
     tgt, _ep, _m = room_scope(conn, a.target_space_id, person)
-    # M-6: Check BOTH source message labels AND task read taint (ask.labels) + redacted_text DLP labels against allow_release!
     _eff_ep, src_labels, _rid = effective_thread_visibility(
         conn, src_space, epoch=int(src["epoch"]), label_ids=src["label_ids"] or [], source_message=src
     )
-    combined_rel_labels = sorted({*src_labels, *ask.labels, *classify_text_to_label_ids(conn, [a.redacted_text, a.justification])})
+    combined_rel_labels = sorted(
+        {*src_labels, *ask.labels, *classify_text_to_label_ids(conn, [a.redacted_text, a.justification])}
+    )
     if combined_rel_labels:
         forbidden = conn.execute(
             """select distinct g.group_id from label l
@@ -2284,7 +2637,9 @@ def _comp_propose_card(conn, ask: Ask, plan: dict) -> Proposal:
             (combined_rel_labels,),
         ).fetchall()
         if forbidden:
-            raise HTTPException(403, "Content carrying restricted barrier or deal-wall labels cannot be released.")
+            raise HTTPException(
+                403, "Content carrying restricted barrier or deal-wall labels cannot be released."
+            )
     preview_text = a.redacted_text if len(a.redacted_text) <= 400 else f"{a.redacted_text[:400]}…"
     return Proposal(
         [
@@ -2307,8 +2662,6 @@ def _comp_propose_make(conn, ask: Ask, _plan: dict) -> tuple[str, str, dict[str,
     if a.kind == "wall_crossing":
         sp = conn.execute("select * from space where space_id = %s", (a.space_id,)).fetchone()
         cid = new_id("wc")
-        # Pass 3 #13: Eliminate existence oracle for non-member Compliance — return the identical 200 payload
-        # regardless of whether space_id exists or is personal; only persist a real wall_crossing for valid rooms.
         if sp and sp["kind"] != "personal":
             conn.execute(
                 """insert into wall_crossing (crossing_id, principal_id, space_id, requested_by, purpose, duration_hours)
@@ -2324,8 +2677,9 @@ def _comp_propose_make(conn, ask: Ask, _plan: dict) -> tuple[str, str, dict[str,
     _eff_ep, src_labels, _rid = effective_thread_visibility(
         conn, src_space, epoch=int(src["epoch"]), label_ids=src["label_ids"] or [], source_message=src
     )
-    # M-6: Union task read taint (ask.labels) and redacted_text DLP labels with source message labels!
-    combined_rel_labels = sorted({*src_labels, *ask.labels, *classify_text_to_label_ids(conn, [a.redacted_text, a.justification])})
+    combined_rel_labels = sorted(
+        {*src_labels, *ask.labels, *classify_text_to_label_ids(conn, [a.redacted_text, a.justification])}
+    )
     if combined_rel_labels:
         forbidden = conn.execute(
             """select distinct g.group_id from label l
@@ -2334,7 +2688,9 @@ def _comp_propose_make(conn, ask: Ask, _plan: dict) -> tuple[str, str, dict[str,
             (combined_rel_labels,),
         ).fetchall()
         if forbidden:
-            raise HTTPException(403, "Content carrying restricted barrier or deal-wall labels cannot be released.")
+            raise HTTPException(
+                403, "Content carrying restricted barrier or deal-wall labels cannot be released."
+            )
     rid = new_id("rel")
     row = conn.execute(
         """insert into release_request (
@@ -2343,15 +2699,19 @@ def _comp_propose_make(conn, ask: Ask, _plan: dict) -> tuple[str, str, dict[str,
            )
            values (%s, %s, %s, %s, %s, %s, %s, %s)
            returning *""",
-        (rid, a.source_message_id, src["space_id"], a.target_space_id, person, combined_rel_labels, a.redacted_text, a.justification),
+        (
+            rid,
+            a.source_message_id,
+            src["space_id"],
+            a.target_space_id,
+            person,
+            combined_rel_labels,
+            a.redacted_text,
+            a.justification,
+        ),
     ).fetchone()
     release_requested(conn, row)
     return "release_request", rid, {"release_id": rid, "kind": "release", "status": "pending"}
-
-
-# ==============================================================================
-# REGISTRATION & FASTAPI ROUTER
-# ==============================================================================
 
 
 PLATFORM_ACTION_MAKERS: dict[str, Maker] = {
@@ -2360,8 +2720,12 @@ PLATFORM_ACTION_MAKERS: dict[str, Maker] = {
     "conclave.fork_room": Maker(ForkRoomIn, _fork_card, _fork_make, _fork_find),
     "conclave.update_room": Maker(UpdateRoomIn, _update_room_card, _update_room_make, _update_room_find),
     "conclave.promote_item": Maker(PromoteItemIn, _promote_card, _promote_make, _promote_find),
-    "grids.add_columns": Maker(GridAddColumnsIn, _grid_add_cols_card, _grid_add_cols_make, _grid_add_cols_find),
-    "grids.add_files": Maker(GridAddFilesIn, _grid_add_files_card, _grid_add_files_make, _grid_add_files_find),
+    "grids.add_columns": Maker(
+        GridAddColumnsIn, _grid_add_cols_card, _grid_add_cols_make, _grid_add_cols_find
+    ),
+    "grids.add_files": Maker(
+        GridAddFilesIn, _grid_add_files_card, _grid_add_files_make, _grid_add_files_find
+    ),
     "grids.rerun": Maker(GridRerunIn, _grid_rerun_card, _grid_rerun_make, _grid_rerun_find),
     "grids.stop": Maker(GridStopIn, _grid_stop_card, _grid_stop_make, _grid_stop_find),
     "monitors.update": Maker(MonitorUpdateIn, _mon_update_card, _mon_update_make, _mon_find),
@@ -2369,13 +2733,19 @@ PLATFORM_ACTION_MAKERS: dict[str, Maker] = {
     "monitors.check_now": Maker(MonitorIdIn, _mon_check_now_card, _mon_check_now_make, _mon_find),
     "monitors.follow": Maker(MonitorFollowIn, _mon_follow_card, _mon_follow_make, _mon_find),
     "monitors.delete": Maker(MonitorIdIn, _mon_delete_card, _mon_delete_make, _mon_find),
-    "calculators.propose_promotion": Maker(CalcProposePromotionIn, _calc_promo_card, _calc_promo_make, _calc_promo_find),
+    "calculators.propose_promotion": Maker(
+        CalcProposePromotionIn, _calc_promo_card, _calc_promo_make, _calc_promo_find
+    ),
     "workflows.run": Maker(WorkflowRunIn, _wf_run_card, _wf_run_make, _wf_run_find),
     "memory.pin": Maker(MemoryPinIn, _mem_pin_card, _mem_pin_make, _mem_pin_find),
     "memory.unpin": Maker(MemoryUnpinIn, _mem_unpin_card, _mem_unpin_make, _mem_unpin_find),
     "comments.add": Maker(CommentAddIn, _comment_add_card, _comment_add_make, _comment_add_find),
-    "comments.resolve": Maker(CommentResolveIn, _comment_resolve_card, _comment_resolve_make, _comment_resolve_find),
-    "reviews.apply_comments": Maker(ReviewApplyCommentsIn, _review_apply_card, _review_apply_make, _review_apply_find),
+    "comments.resolve": Maker(
+        CommentResolveIn, _comment_resolve_card, _comment_resolve_make, _comment_resolve_find
+    ),
+    "reviews.apply_comments": Maker(
+        ReviewApplyCommentsIn, _review_apply_card, _review_apply_make, _review_apply_find
+    ),
     "file_sources.import": Maker(FileSourceImportIn, _fs_import_card, _fs_import_make, _fs_import_find),
     "digest.mark": Maker(DigestMarkIn, _digest_mark_card, _digest_mark_make, _digest_mark_find),
     "notifications.manage": Maker(NotificationsManageIn, _notif_card, _notif_make, _notif_find),
@@ -2406,7 +2776,6 @@ def build_platform_actions_router(db: Database) -> APIRouter:
             except HTTPException as exc:
                 raise HTTPException(exc.status_code, reason_of(exc)) from exc
 
-    # Rooms & people
     @router.post("/v1/tasks/{task_id}/conclave/create-room")
     def act_create_room(task_id: str, body: dict[str, Any], _=AgentsOrCoreCaller) -> dict:
         return answer(task_id, "conclave.create_room", body)
@@ -2427,7 +2796,6 @@ def build_platform_actions_router(db: Database) -> APIRouter:
     def act_promote_item(task_id: str, body: dict[str, Any], _=AgentsOrCoreCaller) -> dict:
         return answer(task_id, "conclave.promote_item", body)
 
-    # Grids
     @router.post("/v1/tasks/{task_id}/grids/{grid_id}/add-columns")
     def act_grid_add_columns(task_id: str, grid_id: str, body: dict[str, Any], _=AgentsOrCoreCaller) -> dict:
         return answer(task_id, "grids.add_columns", {**body, "grid_id": grid_id})
@@ -2444,7 +2812,6 @@ def build_platform_actions_router(db: Database) -> APIRouter:
     def act_grid_stop(task_id: str, grid_id: str, body: dict[str, Any], _=AgentsOrCoreCaller) -> dict:
         return answer(task_id, "grids.stop", {**body, "grid_id": grid_id})
 
-    # Monitors
     @router.post("/v1/tasks/{task_id}/monitors/{monitor_id}/update")
     def act_mon_update(task_id: str, monitor_id: str, body: dict[str, Any], _=AgentsOrCoreCaller) -> dict:
         return answer(task_id, "monitors.update", {**body, "monitor_id": monitor_id})
@@ -2465,17 +2832,16 @@ def build_platform_actions_router(db: Database) -> APIRouter:
     def act_mon_delete(task_id: str, monitor_id: str, body: dict[str, Any], _=AgentsOrCoreCaller) -> dict:
         return answer(task_id, "monitors.delete", {**body, "monitor_id": monitor_id})
 
-    # Calculators
     @router.post("/v1/tasks/{task_id}/calculators/{calc_id}/propose-promotion")
-    def act_calc_propose_promotion(task_id: str, calc_id: str, body: dict[str, Any], _=AgentsOrCoreCaller) -> dict:
+    def act_calc_propose_promotion(
+        task_id: str, calc_id: str, body: dict[str, Any], _=AgentsOrCoreCaller
+    ) -> dict:
         return answer(task_id, "calculators.propose_promotion", {**body, "calc_id": calc_id})
 
-    # Workflows
     @router.post("/v1/tasks/{task_id}/workflows/{workflow_id}/run")
     def act_workflow_run(task_id: str, workflow_id: str, body: dict[str, Any], _=AgentsOrCoreCaller) -> dict:
         return answer(task_id, "workflows.run", {**body, "workflow_id": workflow_id})
 
-    # Pinned room memory
     @router.post("/v1/tasks/{task_id}/room-memories/pin")
     def act_memory_pin(task_id: str, body: dict[str, Any], _=AgentsOrCoreCaller) -> dict:
         return answer(task_id, "memory.pin", body)
@@ -2484,22 +2850,24 @@ def build_platform_actions_router(db: Database) -> APIRouter:
     def act_memory_unpin(task_id: str, memory_id: str, body: dict[str, Any], _=AgentsOrCoreCaller) -> dict:
         return answer(task_id, "memory.unpin", {**body, "memory_id": memory_id})
 
-    # Co-review comments & reviews
     @router.post("/v1/tasks/{task_id}/comments/add")
     def act_comment_add(task_id: str, body: dict[str, Any], _=AgentsOrCoreCaller) -> dict:
         return answer(task_id, "comments.add", body)
 
     @router.post("/v1/tasks/{task_id}/comments/{comment_id}/resolve")
-    def act_comment_resolve(task_id: str, comment_id: str, body: dict[str, Any], _=AgentsOrCoreCaller) -> dict:
+    def act_comment_resolve(
+        task_id: str, comment_id: str, body: dict[str, Any], _=AgentsOrCoreCaller
+    ) -> dict:
         return answer(task_id, "comments.resolve", {**body, "comment_id": comment_id})
 
     @router.post("/v1/tasks/{task_id}/reviews/apply-comments")
     def act_review_apply_comments(task_id: str, body: dict[str, Any], _=AgentsOrCoreCaller) -> dict:
         return answer(task_id, "reviews.apply_comments", body)
 
-    # External file sources (H9: execute edge HTTP import OUTSIDE DB tx so edge's callback to core never deadlocks on space lock)
     @router.post("/v1/tasks/{task_id}/file-sources/{source_id}/import")
-    def act_file_source_import(task_id: str, source_id: str, body: dict[str, Any], _=AgentsOrCoreCaller) -> dict:
+    def act_file_source_import(
+        task_id: str, source_id: str, body: dict[str, Any], _=AgentsOrCoreCaller
+    ) -> dict:
         if not os.environ.get("CONCLAVE_EDGE_URL", "").strip():
             return answer(task_id, "file_sources.import", {**body, "source_id": source_id})
         call_id = str(body.get("call_id") or "")
@@ -2508,7 +2876,9 @@ def build_platform_actions_router(db: Database) -> APIRouter:
         args = canonical("file_sources.import", {**body, "source_id": source_id})
         with db.tx() as conn:
             try:
-                cached, ask, plan, ok_row = preflight_carry_out(conn, task_id, "file_sources.import", args, call_id)
+                cached, ask, plan, ok_row = preflight_carry_out(
+                    conn, task_id, "file_sources.import", args, call_id
+                )
                 if cached is not None:
                     return cached
                 assert ask is not None and plan is not None
@@ -2519,7 +2889,6 @@ def build_platform_actions_router(db: Database) -> APIRouter:
                 root_task_id = ask.task["root_task_id"]
                 approval_id = ok_row["approval_id"] if ok_row else ""
                 idem_key = f"{task_id}:{call_id}"
-                # Pass 3 #12: Check durable Postgres artifact idempotency key before invoking edge (covers crashes between edge import and agent_made).
                 existing_art = conn.execute(
                     """select artifact_id, name from artifact
                        where space_id = %s and deleted_at is null
@@ -2532,14 +2901,27 @@ def build_platform_actions_router(db: Database) -> APIRouter:
                         """insert into agent_made (made_id, tool, made_for, task_id, root_task_id, call_id, approval_id, object_kind, object_id)
                            values (%s, %s, %s, %s, %s, %s, %s, 'artifact', %s)
                            on conflict do nothing""",
-                        (new_id("mad"), "file_sources.import", person, task_id, root_task_id, call_id, approval_id, existing_art["artifact_id"]),
+                        (
+                            new_id("mad"),
+                            "file_sources.import",
+                            person,
+                            task_id,
+                            root_task_id,
+                            call_id,
+                            approval_id,
+                            existing_art["artifact_id"],
+                        ),
                     )
                     return _reply(
                         conn,
                         dict(ask.task),
                         "artifact",
                         existing_art["artifact_id"],
-                        extra={"artifact_id": existing_art["artifact_id"], "name": existing_art["name"], "space_id": space["space_id"]},
+                        extra={
+                            "artifact_id": existing_art["artifact_id"],
+                            "name": existing_art["name"],
+                            "space_id": space["space_id"],
+                        },
                         elsewhere=(space["space_id"] != ask.task["space_id"]),
                     )
                 edge_payload = {
@@ -2562,7 +2944,16 @@ def build_platform_actions_router(db: Database) -> APIRouter:
                 """insert into agent_made (made_id, tool, made_for, task_id, root_task_id, call_id, approval_id, object_kind, object_id)
                    values (%s, %s, %s, %s, %s, %s, %s, 'artifact', %s)
                    on conflict do nothing""",
-                (new_id("mad"), "file_sources.import", person, task_id, root_task_id, call_id, approval_id, artifact_id),
+                (
+                    new_id("mad"),
+                    "file_sources.import",
+                    person,
+                    task_id,
+                    root_task_id,
+                    call_id,
+                    approval_id,
+                    artifact_id,
+                ),
             )
             return _reply(
                 conn,
@@ -2573,7 +2964,6 @@ def build_platform_actions_router(db: Database) -> APIRouter:
                 elsewhere=(space["space_id"] != task_snap["space_id"]),
             )
 
-    # Digest & notifications
     @router.post("/v1/tasks/{task_id}/digest/{item_id}/mark")
     def act_digest_mark(task_id: str, item_id: str, body: dict[str, Any], _=AgentsOrCoreCaller) -> dict:
         return answer(task_id, "digest.mark", {**body, "item_id": item_id})
@@ -2582,7 +2972,6 @@ def build_platform_actions_router(db: Database) -> APIRouter:
     def act_notifications_manage(task_id: str, body: dict[str, Any], _=AgentsOrCoreCaller) -> dict:
         return answer(task_id, "notifications.manage", body)
 
-    # Admin & Compliance proposals
     @router.post("/v1/tasks/{task_id}/admin/propose-feature-request")
     def act_admin_propose_feature(task_id: str, body: dict[str, Any], _=AgentsOrCoreCaller) -> dict:
         return answer(task_id, "admin.propose_feature_request", body)

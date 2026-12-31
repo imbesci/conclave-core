@@ -71,7 +71,11 @@ def ensure_scheduler_principal(
     pid = service_principal_id(space_id)
     norm_barriers = sorted({b.strip().lower() for b in (barriers or []) if b and b.strip()}) or ["public"]
     primary_barrier = norm_barriers[0]
-    display = f"{division_id.title()} Brief Scheduler ({space_id})" if division_id else f"Brief Scheduler ({space_id})"
+    display = (
+        f"{division_id.title()} Brief Scheduler ({space_id})"
+        if division_id
+        else f"Brief Scheduler ({space_id})"
+    )
     conn.execute(
         """
         insert into principal (principal_id, display_name, barrier, can_act, active, is_service)
@@ -81,7 +85,6 @@ def ensure_scheduler_principal(
         """,
         (pid, display, primary_barrier),
     )
-    # Keep principal_barrier synchronized with ALL space barriers (not just barriers[0]).
     conn.execute(
         "delete from principal_barrier where principal_id = %s and not (barrier = any(%s))",
         (pid, norm_barriers),
@@ -139,7 +142,6 @@ def _pick_primary_number(line: str) -> tuple[re.Match[str], float, str] | None:
             val = -val
         if not math.isfinite(val):
             continue
-        # Priority: currency + unit (3), currency or unit (2), bare number (1).
         priority = (2 if cur else 0) + (1 if unit else 0)
         cand = (priority, m.start(), m, val, unit)
         if best is None or (cand[0], cand[1]) > (best[0], best[1]):
@@ -167,9 +169,7 @@ def extract_metrics(
         {
             f"{s['server']}:{s['object_ref']}"
             for s in (sources or [])
-            if s.get("server")
-            and s.get("object_ref")
-            and s.get("server") not in _NON_DIFF_SOURCE_SERVERS
+            if s.get("server") and s.get("object_ref") and s.get("server") not in _NON_DIFF_SOURCE_SERVERS
         }
     )[:_MAX_ITEMS]
 
@@ -188,7 +188,6 @@ def extract_metrics(
             if len(items) < _MAX_ITEMS:
                 items.add(ref.lower())
 
-        # Strip leading bullet or numbered-list marker before extracting numeric figures.
         clean_line = _LIST_PREFIX_RE.sub("", line)
         picked = _pick_primary_number(clean_line)
         if picked and len(numbers) < _MAX_NUMBERS:
@@ -211,11 +210,7 @@ def extract_metrics(
 
 
 def _filter_diff_sources(src_list: list[str]) -> list[str]:
-    return [
-        s
-        for s in src_list
-        if not any(s.startswith(f"{srv}:") for srv in _NON_DIFF_SOURCE_SERVERS)
-    ]
+    return [s for s in src_list if not any(s.startswith(f"{srv}:") for srv in _NON_DIFF_SOURCE_SERVERS)]
 
 
 def compute_run_diff(
@@ -292,11 +287,15 @@ def compute_run_diff(
     if added_items:
         reasons.append(f"+{len(added_items)} new finding{'s' if len(added_items) != 1 else ''}")
     if removed_items:
-        reasons.append(f"-{len(removed_items)} resolved/removed finding{'s' if len(removed_items) != 1 else ''}")
+        reasons.append(
+            f"-{len(removed_items)} resolved/removed finding{'s' if len(removed_items) != 1 else ''}"
+        )
     if added_sources:
         reasons.append(f"+{len(added_sources)} new source{'s' if len(added_sources) != 1 else ''} cited")
     if removed_sources:
-        reasons.append(f"-{len(removed_sources)} prior source{'s' if len(removed_sources) != 1 else ''} absent")
+        reasons.append(
+            f"-{len(removed_sources)} prior source{'s' if len(removed_sources) != 1 else ''} absent"
+        )
     for nd in numeric_deltas[:4]:
         if nd["pct_change"] is None:
             reasons.append(f"{nd['metric']}: new ({nd['before']:g} → {nd['after']:g})")
@@ -401,11 +400,14 @@ def finalize_playbook_run(
             run["run_id"],
         ),
     ).fetchone()
-    conn.execute("update playbook set last_run_at = clock_timestamp() where playbook_id = %s", (run["playbook_id"],))
+    conn.execute(
+        "update playbook set last_run_at = clock_timestamp() where playbook_id = %s", (run["playbook_id"],)
+    )
 
-    # Stamp the structured diff metadata right onto the delivered room message so the UI renders change banners.
     if message_id:
-        msg = conn.execute("select body from message where message_id = %s for update", (message_id,)).fetchone()
+        msg = conn.execute(
+            "select body from message where message_id = %s for update", (message_id,)
+        ).fetchone()
         if msg:
             body = dict(msg["body"] or {})
             body["playbook_id"] = run["playbook_id"]
@@ -449,7 +451,6 @@ def _run_visible_to_viewer(conn, r: dict, viewer: str, mine: frozenset[int]) -> 
     if r["space_kind"] == "personal" and r["triggered_by"] != viewer:
         return False
     if r["status"] == "done":
-        # Fail-closed: completed runs must have a delivered message whose labels and epoch the viewer can read.
         if not r.get("delivered_message_id") or r.get("msg_exists") is None:
             return False
         msg_epoch = r.get("msg_epoch")
@@ -459,7 +460,6 @@ def _run_visible_to_viewer(conn, r: dict, viewer: str, mine: frozenset[int]) -> 
         if lids is None:
             return False
         return label_set_readable(lids, mine)
-    # Non-done runs (running / failed / cancelled): still enforce private-room joined_epoch!
     run_epoch = r.get("epoch") if r.get("epoch") is not None else r.get("task_epoch")
     return not (r["space_kind"] == "private" and (run_epoch is None or run_epoch < r["joined_epoch"]))
 
@@ -525,7 +525,6 @@ def build_scheduler_router(db: Database, create_task_fn, post_task_message_fn) -
             pb = conn.execute("select * from playbook where playbook_id = %s", (playbook_id,)).fetchone()
             if not pb:
                 raise HTTPException(404, "unknown playbook")
-            # Always resolve the latest version for this (division_id, slug) on scheduled fires.
             if body.trigger_kind == "scheduled":
                 latest = conn.execute(
                     """
@@ -561,7 +560,6 @@ def build_scheduler_router(db: Database, create_task_fn, post_task_message_fn) -
                         "skipped": True,
                         "reason": "firmwide scheduled playbooks cannot target a division-owned space",
                     }
-                # Respect room concurrency cap cleanly without hard-failing the schedule.
                 pc = latest_platform_config(conn)
                 cap = int(pc["max_concurrent_tasks_per_room"])
                 if space.get("division_id"):
@@ -576,8 +574,11 @@ def build_scheduler_router(db: Database, create_task_fn, post_task_message_fn) -
                     (target_space_id,),
                 ).fetchone()["n"]
                 if active_n >= cap:
-                    # "busy" asks the workflow to come back: there is no place now, but there will be.
-                    return {"skipped": True, "busy": True, "reason": f"room concurrency limit ({cap}) reached"}
+                    return {
+                        "skipped": True,
+                        "busy": True,
+                        "reason": f"room concurrency limit ({cap}) reached",
+                    }
                 requester = ensure_scheduler_principal(
                     conn, target_space_id, space.get("division_id"), space.get("barriers")
                 )
@@ -585,7 +586,10 @@ def build_scheduler_router(db: Database, create_task_fn, post_task_message_fn) -
                 from .features import is_feature_enabled
 
                 if not is_feature_enabled(conn, "playbooks", requester, space_id=target_space_id):
-                    return {"skipped": True, "reason": "Scheduled playbooks feature is disabled for this space"}
+                    return {
+                        "skipped": True,
+                        "reason": "Scheduled playbooks feature is disabled for this space",
+                    }
             else:
                 if not body.triggered_by:
                     raise HTTPException(400, "triggered_by is required for manual playbook runs")
@@ -668,9 +672,7 @@ def build_scheduler_router(db: Database, create_task_fn, post_task_message_fn) -
         }
 
     @router.get("/v1/playbooks/{playbook_id}/runs")
-    def list_playbook_runs(
-        playbook_id: str, viewer: str, limit: int = 20, _=EdgeOrCoreCaller
-    ) -> list[dict]:
+    def list_playbook_runs(playbook_id: str, viewer: str, limit: int = 20, _=EdgeOrCoreCaller) -> list[dict]:
         with db.tx() as conn:
             _require_active(conn, viewer)
             expire_wall_crossings(conn, principal_id=viewer)
@@ -679,7 +681,9 @@ def build_scheduler_router(db: Database, create_task_fn, post_task_message_fn) -
                 raise HTTPException(404, "unknown playbook")
             from .features import is_feature_enabled
 
-            if pb.get("space_id") and not is_feature_enabled(conn, "playbooks", viewer, space_id=pb["space_id"]):
+            if pb.get("space_id") and not is_feature_enabled(
+                conn, "playbooks", viewer, space_id=pb["space_id"]
+            ):
                 raise HTTPException(403, "Scheduled playbooks are disabled by feature flag policy.")
             rows = conn.execute(
                 """

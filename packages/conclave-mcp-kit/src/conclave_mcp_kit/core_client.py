@@ -63,11 +63,20 @@ class CoreClient:
     Epoch lookups are cached briefly; revocation checks bypass the cache.
     """
 
-    def __init__(self, service: str, session_url: str | None = None, policy_url: str | None = None,
-                 transport: httpx.AsyncBaseTransport | None = None) -> None:
+    def __init__(
+        self,
+        service: str,
+        session_url: str | None = None,
+        policy_url: str | None = None,
+        transport: httpx.AsyncBaseTransport | None = None,
+    ) -> None:
         self.service = service
-        self.session_url = (session_url or os.environ.get("CONCLAVE_SESSION_URL", "http://localhost:8101")).rstrip("/")
-        self.policy_url = (policy_url or os.environ.get("CONCLAVE_POLICY_URL", "http://localhost:8102")).rstrip("/")
+        self.session_url = (
+            session_url or os.environ.get("CONCLAVE_SESSION_URL", "http://localhost:8101")
+        ).rstrip("/")
+        self.policy_url = (
+            policy_url or os.environ.get("CONCLAVE_POLICY_URL", "http://localhost:8102")
+        ).rstrip("/")
         self._transport = transport
         self._epochs: dict[tuple[str, int], tuple[float, EpochInfo]] = {}
         self._runtime_cfg: tuple[float, dict[str, Any]] | None = None
@@ -85,14 +94,12 @@ class CoreClient:
             entry = self._clients.get(lid)
             if entry is not None and entry[0] is loop and not entry[1].is_closed:
                 return entry[1]
-            # Drop entries bound to already-closed loops; never close another live loop's in-flight client.
             for k, (lp, _c) in list(self._clients.items()):
                 if lp.is_closed():
                     self._clients.pop(k, None)
             if self._transport is not None:
                 client = httpx.AsyncClient(timeout=10, transport=self._transport)
             else:
-                # Idle connections expire before uvicorn's 5s default keep-alive timeout to avoid stale-socket retries.
                 limits = httpx.Limits(max_connections=64, max_keepalive_connections=32, keepalive_expiry=4.0)
                 client = httpx.AsyncClient(timeout=10, limits=limits)
             self._clients[lid] = (loop, client)
@@ -133,7 +140,9 @@ class CoreClient:
 
     async def record_reads(self, task_id: str, server: str, items: list[dict]) -> None:
         if items:
-            await self._post(f"{self.session_url}/v1/tasks/{task_id}/reads", {"server": server, "items": items})
+            await self._post(
+                f"{self.session_url}/v1/tasks/{task_id}/reads", {"server": server, "items": items}
+            )
 
     async def emit_events(self, events: list[dict[str, Any]]) -> int:
         """Report changed record or document ids and labels to core's event stream (ids and labels only)."""
@@ -151,7 +160,9 @@ class CoreClient:
 
     async def sandbox_scope(self, task_id: str, label_ids: list[int]) -> dict:
         """Which Python session the task belongs to, and whether its person may see everything labeled ``label_ids``."""
-        return await self._post(f"{self.session_url}/v1/tasks/{task_id}/sandbox-scope", {"label_ids": label_ids})
+        return await self._post(
+            f"{self.session_url}/v1/tasks/{task_id}/sandbox-scope", {"label_ids": label_ids}
+        )
 
     async def check_sandbox_scopes(self, scopes: list[dict]) -> list[dict]:
         return (await self._post(f"{self.session_url}/v1/sandbox-scopes/check", {"scopes": scopes}))["scopes"]
@@ -227,19 +238,23 @@ class CoreClient:
         if r.status_code == 403:
             try:
                 detail = r.json().get("detail") or "channel bridge egress denied"
-            except (ValueError, AttributeError):  # not JSON, or not an object
+            except (ValueError, AttributeError):
                 detail = "channel bridge egress denied"
             return {"blocked": detail}
         r.raise_for_status()
         return r.json()
 
     async def flow_allowed(self, label_ids: list[int], readers: list[str]) -> bool:
-        return (await self._post(f"{self.policy_url}/v1/flow-check", {"label_ids": label_ids, "readers": readers}))["allowed"]
+        return (
+            await self._post(f"{self.policy_url}/v1/flow-check", {"label_ids": label_ids, "readers": readers})
+        )["allowed"]
 
     async def create_artifact(self, **record: Any) -> str:
         return (await self._post(f"{self.session_url}/v1/artifacts", record))["artifact_id"]
 
-    async def artifact(self, artifact_id: str, *, task_id: str | None = None, to_revise: bool = False) -> dict:
+    async def artifact(
+        self, artifact_id: str, *, task_id: str | None = None, to_revise: bool = False
+    ) -> dict:
         """``to_revise``: 409 when a newer version was saved, as ``create_artifact`` with this parent would answer."""
         if task_id and to_revise:
             return await self._get(

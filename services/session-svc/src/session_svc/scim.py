@@ -98,6 +98,7 @@ def _assert_can_rebind_oid(prior: dict | None, ext_oid: str) -> None:
             409, "cannot reassign externalId of a principal that has already signed in via Entra ID"
         )
 
+
 SCIM_USER_SCHEMA = "urn:ietf:params:scim:schemas:core:2.0:User"
 SCIM_GROUP_SCHEMA = "urn:ietf:params:scim:schemas:core:2.0:Group"
 SCIM_LIST_SCHEMA = "urn:ietf:params:scim:api:messages:2.0:ListResponse"
@@ -130,7 +131,6 @@ def require_scim_or_core(
 ScimCaller = Depends(require_scim_or_core)
 
 
-# A person as SCIM shows them. `isCompliance` is whether they hold the compliance_admin role.
 _SCIM_PERSON = f"select principal.*, {IS_COMPLIANCE_SQL} as is_compliance from principal"
 
 
@@ -161,8 +161,6 @@ def _sync_scim_barriers(conn, pid: str, desired: list[str], *, op: str = "replac
     norm_op = (op or "replace").strip().lower()
     desired_set = {b.strip().lower() for b in desired if b and b.strip()}
     if norm_op == "add":
-        # R4-N5: Adding a desk barrier (public/private) via SCIM PATCH displaces conflicting directory/manual
-        # desk rows (never acl_push and never opposing deal walls).
         desk_adds = desired_set & _DESK_BARRIERS
         displaced_desks: set[str] = set()
         if desk_adds:
@@ -175,10 +173,9 @@ def _sync_scim_barriers(conn, pid: str, desired: list[str], *, op: str = "replac
                 for r in rows:
                     if str(r["b"]) in conflicts and str(r["source"]) in ("entra", "scim", "manual", "legacy"):
                         displaced_desks.add(str(r["b"]))
-        effective_prior = (
-            table_barriers_of(conn, pid, exclude_sources=("entra", "scim", "manual", "legacy"))
-            | {b for b in prior if b not in displaced_desks}
-        )
+        effective_prior = table_barriers_of(
+            conn, pid, exclude_sources=("entra", "scim", "manual", "legacy")
+        ) | {b for b in prior if b not in displaced_desks}
         assert_no_self_conflicting_barriers(conn, effective_prior | desired_set, prior_barriers=prior)
         if displaced_desks:
             conn.execute(
@@ -199,7 +196,6 @@ def _sync_scim_barriers(conn, pid: str, desired: list[str], *, op: str = "replac
             desk_rems = sorted(desired_set & _DESK_BARRIERS)
             other_rems = sorted(desired_set - _DESK_BARRIERS)
             if desk_rems:
-                # R4-N5: Removing a desk barrier also clears peer-directory Entra desk row so remove+add desk move works.
                 conn.execute(
                     """delete from principal_barrier
                        where principal_id = %s and barrier = any(%s) and source = any(%s)""",
@@ -217,7 +213,6 @@ def _sync_scim_barriers(conn, pid: str, desired: list[str], *, op: str = "replac
                 (pid, ["scim", "legacy"]),
             )
         return table_barriers_of(conn, pid) != prior
-    # Default: replace SCIM/legacy rows and displace conflicting Entra desk rows (H1), preserving acl_push & manual walls (L-c).
     _prior, changed = sync_principal_barriers(
         conn,
         pid,
@@ -342,9 +337,7 @@ def _resolve_existing_scim_pid(
     if not raw:
         return None
     for cand in (raw, raw.lower()):
-        hit = conn.execute(
-            "select principal_id from principal where principal_id = %s", (cand,)
-        ).fetchone()
+        hit = conn.execute("select principal_id from principal where principal_id = %s", (cand,)).fetchone()
         if hit:
             return hit["principal_id"]
     if "@" in raw:
@@ -354,7 +347,6 @@ def _resolve_existing_scim_pid(
         ).fetchone()
         if by_upn:
             return by_upn["principal_id"]
-        # B3: Strip domain ONLY when CONCLAVE_EMAIL_DOMAIN explicitly pins ONE matching corporate domain!
         local, _, domain = norm_upn.partition("@")
         single_dom = _single_email_domain()
         if single_dom and domain.strip() == single_dom and local.strip():
@@ -369,7 +361,6 @@ def _resolve_existing_scim_pid(
 def _deactivate_user(conn, pid: str) -> list[dict]:
     """Deactivating a user in Okta/Entra strips all groups, admin roles & compliance authority, removes them from every
     shared space, cancels all tasks & pending approvals, and rotates affected private room epochs with revocation."""
-    # Global lock order: lock spaces FIRST (sorted space_id), then lock/update principal!
     spaces = conn.execute(
         """select s.* from space s join space_member m using (space_id)
            where m.principal_id = %s
@@ -385,7 +376,9 @@ def _deactivate_user(conn, pid: str) -> list[dict]:
             "insert into entitlement_event (principal_id, group_id, op) values (%s, %s, 'remove')",
             (pid, r["group_id"]),
         )
-    roles = conn.execute("delete from principal_role where principal_id = %s returning role", (pid,)).fetchall()
+    roles = conn.execute(
+        "delete from principal_role where principal_id = %s returning role", (pid,)
+    ).fetchall()
     conn.execute(
         "update principal set active = false, can_act = false, entitlements_updated_at = now() where principal_id = %s",
         (pid,),
@@ -393,9 +386,15 @@ def _deactivate_user(conn, pid: str) -> list[dict]:
     from .helpers import evict_entra_group_cache
 
     evict_entra_group_cache(conn, principal_id=pid)
-    if roles and not conn.execute("select 1 from principal_permission where permission = 'roles.manage' limit 1").fetchone():
-        # Someone who left must lose access whatever they were, so this is said, not refused.
-        log.error("Nobody can manage roles any more. Name the next super admin in CONCLAVE_FIRST_SUPER_ADMIN.")
+    if (
+        roles
+        and not conn.execute(
+            "select 1 from principal_permission where permission = 'roles.manage' limit 1"
+        ).fetchone()
+    ):
+        log.error(
+            "Nobody can manage roles any more. Name the next super admin in CONCLAVE_FIRST_SUPER_ADMIN."
+        )
     cancelled = conn.execute(
         "update task set status = 'cancelled', ended_at = now() where requested_by = %s and status = 'running' returning task_id",
         (pid,),
@@ -408,7 +407,6 @@ def _deactivate_user(conn, pid: str) -> list[dict]:
     changed: list[dict] = []
     for sp in spaces:
         if sp["kind"] == "personal":
-            # They keep the space, not what their groups let agents read in it: coming back starts from no groups.
             info = start_new_epoch(conn, sp, "revocation")
             changed.append({"space_id": sp["space_id"], "epoch": info["epoch"]})
             continue
@@ -504,19 +502,16 @@ def build_scim_router(
         raw_lookup = (path_principal_id or str(body.get("id") or body.get("userName") or "")).strip()
         if not raw_lookup:
             raise HTTPException(400, "userName is required")
-        # B4: Only bind UUID-shaped externalId (Entra objectId); ignore default mailNickname strings!
         ext_oid = _valid_scim_oid(body.get("externalId"))
         raw_upn_src = str(body.get("userName") or raw_lookup).strip()
         default_pid, norm_upn = _normalize_scim_new_pid(raw_upn_src)
         if path_principal_id:
-            # For PUT /Users/{id}, derive new pid from path id if creating.
             default_pid, path_upn = _normalize_scim_new_pid(path_principal_id)
             norm_upn = norm_upn or path_upn
         display_name = str(body.get("displayName") or raw_lookup)
         active = _parse_scim_bool(body["active"], "active") if "active" in body else True
         raw_ext = body.get(CONCLAVE_EXT_SCHEMA)
         ext: dict[str, Any] = raw_ext if isinstance(raw_ext, dict) else {}
-        # Serialize first-sign-in races with `entra_sync` using the exact same sorted advisory tags!
         adv_tags = {f"entra_pid:{default_pid}"}
         if ext_oid:
             adv_tags.add(f"entra_oid:{ext_oid}")
@@ -526,7 +521,6 @@ def build_scim_router(
             with db.tx() as conn:
                 for tag in sorted(adv_tags):
                     conn.execute("select pg_advisory_xact_lock(%s)", (_scim_lock_key(tag),))
-                # LOW-1: Never allow PUT /Users/{id} body.externalId to redirect mutation to another principal!
                 resolved = _resolve_existing_scim_pid(
                     conn,
                     raw_lookup,
@@ -535,7 +529,6 @@ def build_scim_router(
                 )
                 pid = resolved or default_pid
                 _reject_service_principal(conn, pid)
-                # Global lock order (M3): pre-lock spaces FIRST, then lock principal FOR NO KEY UPDATE!
                 _prelock_spaces_for(conn, [pid])
                 prior = conn.execute(
                     f"""select barrier, can_act, {IS_COMPLIANCE_SQL} as is_compliance, active, external_oid, upn, last_entra_iat
@@ -552,7 +545,6 @@ def build_scim_router(
                     ).fetchone()
                     if other_upn:
                         raise HTTPException(409, "userName is already bound to a different principal")
-                # Preserve existing barriers/can_act/is_compliance when SCIM PUT omits the Conclave extension.
                 has_barrier_update = "barriers" in ext or "barrier" in ext
                 can_act = (
                     _parse_scim_bool(ext["canAct"], "canAct")
@@ -564,10 +556,8 @@ def build_scim_router(
                     if "isCompliance" in ext
                     else (bool(prior["is_compliance"]) if prior else False)
                 )
-                # B4 + N1: Allow authoritative SCIM PUT/POST to bind or correct external_oid only before first Entra sign-in.
                 effective_oid = ext_oid if ext_oid is not None else (prior["external_oid"] if prior else None)
                 effective_upn = norm_upn or (prior.get("upn") if prior else None)
-                # Do NOT overwrite principal.barrier ahead of _sync_scim_barriers; DB trigger maintains the scalar mirror (P1-C1/C2).
                 conn.execute(
                     """insert into principal (principal_id, display_name, can_act, active, external_oid, upn)
                        values (%s, %s, %s, %s, %s, %s)
@@ -582,17 +572,15 @@ def build_scim_router(
                 ensure_personal_space(conn, pid)
                 barrier_changed = False
                 if not active:
-                    # R4-N3 / R5-3: Deactivate leavers FIRST so a stale/malformed barrier never keeps a leaver active,
-                    # then still persist valid barriers in an inner savepoint so inactive pre-hires keep their walls!
                     _deactivate_user(conn, pid)
                     if has_barrier_update:
                         try:
                             with conn.transaction():
-                                desired_barriers = _normalize_scim_barriers(ext.get("barrier"), ext.get("barriers"))
+                                desired_barriers = _normalize_scim_barriers(
+                                    ext.get("barrier"), ext.get("barriers")
+                                )
                                 _sync_scim_barriers(conn, pid, desired_barriers, op="replace")
                         except HTTPException as exc:
-                            # R6-1: Only tolerate barrier errors when actively deactivating an existing active leaver!
-                            # New pre-hires and already-inactive accounts with invalid/conflicting walls must fail closed.
                             if prior is None or not prior["active"]:
                                 raise
                             log.warning("leaver barrier sync skipped for %s: %s", pid, exc.detail)
@@ -609,7 +597,8 @@ def build_scim_router(
                 gs = [
                     r["group_id"]
                     for r in conn.execute(
-                        "select group_id from principal_group where principal_id = %s order by group_id", (pid,)
+                        "select group_id from principal_group where principal_id = %s order by group_id",
+                        (pid,),
                     ).fetchall()
                 ]
                 bs = sorted(barriers_of(conn, pid))
@@ -626,9 +615,7 @@ def build_scim_router(
         with db.tx() as conn:
             pid = _resolve_existing_scim_pid(conn, principal_id) or principal_id
             _reject_service_principal(conn, pid)
-            p = conn.execute(
-                f"{_SCIM_PERSON} where principal_id = %s and not is_service", (pid,)
-            ).fetchone()
+            p = conn.execute(f"{_SCIM_PERSON} where principal_id = %s and not is_service", (pid,)).fetchone()
             if not p:
                 raise HTTPException(404, "unknown user")
             gs = [
@@ -665,7 +652,6 @@ def build_scim_router(
         with db.tx() as conn:
             pid = _resolve_existing_scim_pid(conn, principal_id) or principal_id
             _reject_service_principal(conn, pid)
-            # Global lock order: lock spaces FIRST, then lock principal FOR NO KEY UPDATE!
             _prelock_spaces_for(conn, [pid])
             p = conn.execute(
                 "select * from principal where principal_id = %s for no key update", (pid,)
@@ -675,8 +661,6 @@ def build_scim_router(
             prior_barriers = set(barriers_of(conn, pid))
             currently_active = bool(p["active"])
 
-            # R5-5: Check whether this PATCH explicitly deactivates the user so a conflicting/malformed barrier
-            # in any operation order can never roll back a leaver's deactivation!
             final_active = currently_active
             saw_active_false = False
             for op in ops:
@@ -699,7 +683,9 @@ def build_scim_router(
                             desired_b = _normalize_scim_barriers(raw_b, raw_bs)
                             _sync_scim_barriers(conn, pid, desired_b, op=patch_op)
                     except HTTPException as exc:
-                        log.warning("scim patch barrier skipped for deactivating user %s: %s", pid, exc.detail)
+                        log.warning(
+                            "scim patch barrier skipped for deactivating user %s: %s", pid, exc.detail
+                        )
                 else:
                     desired_b = _normalize_scim_barriers(raw_b, raw_bs)
                     _sync_scim_barriers(conn, pid, desired_b, op=patch_op)
@@ -727,7 +713,6 @@ def build_scim_router(
                         _deactivate_user(conn, pid)
                         currently_active = False
                     else:
-                        # HIGH #6: Do NOT silently restore a previously revoked can_act on reactivation!
                         conn.execute(
                             "update principal set active = true where principal_id = %s",
                             (pid,),
@@ -801,9 +786,7 @@ def build_scim_router(
                     if isinstance(val.get(CONCLAVE_EXT_SCHEMA), dict):
                         _apply_ext(val[CONCLAVE_EXT_SCHEMA], patch_op)
                 elif low in ("displayname", "name.formatted") and isinstance(val, str):
-                    conn.execute(
-                        "update principal set display_name = %s where principal_id = %s", (val, pid)
-                    )
+                    conn.execute("update principal set display_name = %s where principal_id = %s", (val, pid))
                 elif low.endswith(":barriers") or low == "barriers":
                     _apply_patch_barrier(None, val if val is not None else [], patch_op)
                 elif low.endswith(":barrier") or low == "barrier":
@@ -861,13 +844,8 @@ def build_scim_router(
             }
         )
         with db.tx() as conn:
-            # Global lock order (M3): serialize concurrent SCIM group ops via advisory lock (never FOR UPDATE
-            # on acg_group, which conflicts with principal_group FK FOR KEY SHARE!), then lock spaces ascending,
-            # then lock principals ascending FOR NO KEY UPDATE!
             conn.execute("select pg_advisory_xact_lock(%s)", (_scim_lock_key(f"scim_group:{gid}"),))
-            resolved_members = sorted(
-                {_resolve_existing_scim_pid(conn, m) or m for m in members_in}
-            )
+            resolved_members = sorted({_resolve_existing_scim_pid(conn, m) or m for m in members_in})
             for pid in resolved_members:
                 _reject_service_principal(conn, pid)
             _prelock_spaces_for(conn, resolved_members)
@@ -933,7 +911,9 @@ def build_scim_router(
             if "members" not in body or body["members"] is None:
                 return _scim_group_resource(g, _group_members(conn, group_id))
         members_in = [m for m in (body.get("members") or []) if isinstance(m, dict) and m.get("value")]
-        return patch_group(group_id, {"Operations": [{"op": "replace", "path": "members", "value": members_in}]})
+        return patch_group(
+            group_id, {"Operations": [{"op": "replace", "path": "members", "value": members_in}]}
+        )
 
     @router.delete("/scim/v2/Groups/{group_id}", status_code=204)
     def delete_group(group_id: str, _=ScimCaller) -> Response:
@@ -946,12 +926,16 @@ def build_scim_router(
             pids = _group_members(conn, group_id)
             _prelock_spaces_for(conn, pids)
             conn.execute(
-                "select 1 from principal where principal_id = any(%s) order by principal_id for no key update", (pids,)
+                "select 1 from principal where principal_id = any(%s) order by principal_id for no key update",
+                (pids,),
             ).fetchall()
             for pid in sorted({*pids, *_group_members(conn, group_id)}):
-                conn.execute("delete from principal_group where principal_id = %s and group_id = %s", (pid, group_id))
                 conn.execute(
-                    "insert into entitlement_event (principal_id, group_id, op) values (%s, %s, 'remove')", (pid, group_id)
+                    "delete from principal_group where principal_id = %s and group_id = %s", (pid, group_id)
+                )
+                conn.execute(
+                    "insert into entitlement_event (principal_id, group_id, op) values (%s, %s, 'remove')",
+                    (pid, group_id),
                 )
                 rescope_principal(conn, pid, "revocation")
         return Response(status_code=204)
@@ -961,15 +945,10 @@ def build_scim_router(
         """Apply RFC 7644 Group PATCH operations (add/remove/replace members) and re-scope affected spaces immediately."""
         ops = body.get("Operations") or []
         with db.tx() as conn:
-            # Serialize concurrent PATCH operations on the same group via advisory lock (never FOR UPDATE on
-            # acg_group, which conflicts with principal_group FK FOR KEY SHARE — M3)!
             conn.execute("select pg_advisory_xact_lock(%s)", (_scim_lock_key(f"scim_group:{group_id}"),))
-            g = conn.execute(
-                "select * from acg_group where group_id = %s", (group_id,)
-            ).fetchone()
+            g = conn.execute("select * from acg_group where group_id = %s", (group_id,)).fetchone()
             if not g:
                 raise HTTPException(404, "unknown group")
-            # Pre-lock ALL spaces impacted by ANY operation in this PATCH in a single global sorted order (M11).
             candidate_pids: set[str] = {
                 r["principal_id"]
                 for r in conn.execute(
@@ -1029,7 +1008,9 @@ def build_scim_router(
                             rescope_principal(
                                 conn,
                                 pid,
-                                "revocation" if group_add_is_revocation(conn, [group_id]) else "entitlement_added",
+                                "revocation"
+                                if group_add_is_revocation(conn, [group_id])
+                                else "entitlement_added",
                             )
                 elif action == "remove":
                     pids: list[str] = []
@@ -1056,7 +1037,6 @@ def build_scim_router(
                     or (not path and isinstance(val, dict) and isinstance(val.get("members"), list))
                 ):
                     member_entries = val if isinstance(val, list) else val["members"]
-                    # LOW-2: Resolve UPN member values cleanly so group `replace` never strips UPN-referenced members!
                     desired = {
                         _resolve_existing_scim_pid(conn, str(e["value"])) or str(e["value"]).strip()
                         for e in member_entries
@@ -1095,7 +1075,9 @@ def build_scim_router(
                         rescope_principal(
                             conn,
                             pid,
-                            "revocation" if group_add_is_revocation(conn, [group_id]) else "entitlement_added",
+                            "revocation"
+                            if group_add_is_revocation(conn, [group_id])
+                            else "entitlement_added",
                         )
             ms = [
                 r["principal_id"]
@@ -1105,8 +1087,6 @@ def build_scim_router(
                 ).fetchall()
             ]
         return _scim_group_resource(g, ms)
-
-    # ------------------------------------------------------------ IdP drift reconciliation
 
     @router.post("/v1/entitlements/reconcile")
     def reconcile_entitlements(body: ReconcileIn, _=EdgeOrCoreCaller) -> dict:
@@ -1130,12 +1110,10 @@ def build_scim_router(
                 item_removed: list[dict] = []
                 item_rescoped: list[dict] = []
                 try:
-                    # H1 / R4-N3 / R4-N4 / R5-2: Isolate each principal in its own SAVEPOINT. Apply deactivation and
-                    # group removals FIRST, then sync barriers BEFORE any grant (to_add / compliance_admin) so a
-                    # refused barrier NEVER grants deal access or creates/reactivates an unbarred principal!
                     with conn.transaction():
                         prior = conn.execute(
-                            "select barrier, active, can_act from principal where principal_id = %s", (item.principal_id,)
+                            "select barrier, active, can_act from principal where principal_id = %s",
+                            (item.principal_id,),
                         ).fetchone()
                         prior_groups = (
                             {
@@ -1148,7 +1126,6 @@ def build_scim_router(
                             if prior
                             else set()
                         )
-                        # R6-4: Preserve prior can_act until barrier sync succeeds so a refused wall never grants can_act=True!
                         init_can_act = (
                             bool(prior["can_act"]) and bool(item.can_act)
                             if prior is not None and item.active
@@ -1170,12 +1147,12 @@ def build_scim_router(
                         ensure_personal_space(conn, item.principal_id)
                         if not item.active:
                             item_rescoped.extend(_deactivate_user(conn, item.principal_id))
-                            # Record any barrier conflict or malformed barrier without rolling back deactivation (R4-N3, R5-3).
-                            # R6-1: New/already-inactive users with bad walls roll back instead of saving an unwalled account!
                             try:
                                 with conn.transaction():
                                     desired_barriers = _normalize_scim_barriers(item.barrier, item.barriers)
-                                    _sync_scim_barriers(conn, item.principal_id, desired_barriers, op="replace")
+                                    _sync_scim_barriers(
+                                        conn, item.principal_id, desired_barriers, op="replace"
+                                    )
                             except HTTPException as exc:
                                 if prior is None or not prior["active"]:
                                     raise
@@ -1205,7 +1182,6 @@ def build_scim_router(
                                     (item.principal_id, gid),
                                 )
                                 item_removed.append({"principal_id": item.principal_id, "group_id": gid})
-                            # R5-2: Sync barriers BEFORE granting new groups, can_act=True, or compliance_admin!
                             barrier_changed = False
                             barrier_failed = False
                             try:
@@ -1215,10 +1191,8 @@ def build_scim_router(
                                         conn, item.principal_id, desired_barriers, op="replace"
                                     )
                             except HTTPException as exc:
-                                # New hire or reactivation with refused/invalid barrier must roll back completely!
                                 if prior is None or not prior["active"]:
                                     raise
-                                # Existing active user: keep revocations above, but NEVER grant new groups/roles/can_act!
                                 to_add = []
                                 barrier_failed = True
                                 log.warning(
@@ -1255,7 +1229,6 @@ def build_scim_router(
                                     added_now.append(gid)
                                     item_added.append({"principal_id": item.principal_id, "group_id": gid})
                                 except psycopg.IntegrityError:
-                                    # R4-N4: Unknown group must not roll back group removals or other principals.
                                     log.warning(
                                         "reconcile unknown group %s for principal %s", gid, item.principal_id
                                     )
@@ -1277,7 +1250,9 @@ def build_scim_router(
                                     )
                                 )
                             elif added_now:
-                                item_rescoped.extend(rescope_principal(conn, item.principal_id, "entitlement_added"))
+                                item_rescoped.extend(
+                                    rescope_principal(conn, item.principal_id, "entitlement_added")
+                                )
                 except HTTPException as exc:
                     log.warning("reconcile failed for principal %s: %s", item.principal_id, exc.detail)
                     errors.append(
@@ -1287,7 +1262,11 @@ def build_scim_router(
                 except psycopg.IntegrityError as exc:
                     log.warning("reconcile integrity error for principal %s: %s", item.principal_id, exc)
                     errors.append(
-                        {"principal_id": item.principal_id, "status": 400, "detail": "invalid principal or group reference"}
+                        {
+                            "principal_id": item.principal_id,
+                            "status": 400,
+                            "detail": "invalid principal or group reference",
+                        }
                     )
                     continue
                 added_memberships.extend(item_added)

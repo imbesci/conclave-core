@@ -81,8 +81,6 @@ def _decide_approval_in_tx(
     from .viewer_access import require_active_principal, viewer_may_read_approval
 
     person = require_active_principal(conn, principal_id)
-    # Lock order: task -> approval (matching cancel_member_work_in_space / deliver / cancel_review).
-    # Expire wall-crossings BEFORE taking any row locks so removing a wall-crossed member can't deadlock.
     meta = conn.execute(
         """select a.task_id, t.space_id from approval a
            join task t using (task_id) where a.approval_id = %s""",
@@ -95,9 +93,7 @@ def _decide_approval_in_tx(
     if not task:
         raise HTTPException(404, "unknown approval")
     expire_pending_approvals(conn, approval_id=approval_id)
-    row = conn.execute(
-        "select * from approval where approval_id = %s for update", (approval_id,)
-    ).fetchone()
+    row = conn.execute("select * from approval where approval_id = %s for update", (approval_id,)).fetchone()
     if not row:
         raise HTTPException(404, "unknown approval")
     if row["status"] != "pending":
@@ -109,7 +105,7 @@ def _decide_approval_in_tx(
         by_them = [s["status"] for s in row.get("stages") or [] if s.get("decided_by") == principal_id]
         if not row.get("stages") and row["approver"] == principal_id:
             by_them = [row["status"]]
-        if said not in by_them:  # the same decision sent twice is fine; a different one must not look recorded
+        if said not in by_them:
             raise HTTPException(409, f"This was already {row['status']}, so your decision was not recorded.")
         return row
     if task["status"] != "running":
@@ -155,8 +151,6 @@ def _decide_approval_in_tx(
         if clean_reason:
             stage_entry["reason"] = clean_reason
         stages[idx] = stage_entry
-        # Stamp authorized_by with the active human with can_act=True who approves an action stage
-        # (preserved if a later Compliance officer signs the final stage).
         auth_by = (
             principal_id
             if (
@@ -173,7 +167,9 @@ def _decide_approval_in_tx(
                 (json.dumps(stages), clean_reason, approval_id),
             ).fetchone()
         elif idx + 1 < len(stages):
-            nobody = nobody_for(conn, {**row, "stages": stages, "authorized_by": row["authorized_by"] or auth_by}, task=task)
+            nobody = nobody_for(
+                conn, {**row, "stages": stages, "authorized_by": row["authorized_by"] or auth_by}, task=task
+            )
             if nobody:
                 raise HTTPException(409, nobody)
             updated = conn.execute(
@@ -205,7 +201,11 @@ def _decide_approval_in_tx(
         words = "Approved" if updated["status"] == "approved" else "Declined"
         settle_approval(conn, updated, f"{words} by {decider}", notify_users=(principal_id,))
     hub.publish_space_event(
-        task["space_id"], "approval", epoch=int(task["epoch"]), thread_root_id=task.get("thread_root_id"), conn=conn
+        task["space_id"],
+        "approval",
+        epoch=int(task["epoch"]),
+        thread_root_id=task.get("thread_root_id"),
+        conn=conn,
     )
     return updated
 
@@ -317,11 +317,14 @@ def build_approvals_router(db: Database) -> APIRouter:
                 if row.get("expires_at"):
                     card["expires_at"] = row["expires_at"].isoformat()
                 post_card(
-                    conn, space=space, task=task, approval=row, label_ids=label_ids,
+                    conn,
+                    space=space,
+                    task=task,
+                    approval=row,
+                    label_ids=label_ids,
                     card={"approval_id": row["approval_id"], "approver": approver, **card},
                 )
         return row
-
 
     @router.get("/v1/approvals/{approval_id}")
     def get_approval(approval_id: str, viewer: str | None = None, _=AppCaller) -> dict:
@@ -337,7 +340,6 @@ def build_approvals_router(db: Database) -> APIRouter:
                 if not viewer_may_read_approval(conn, row, viewer, person=p):
                     raise HTTPException(403, "only an authorized approver may inspect this approval draft")
             return row
-
 
     @router.get("/v1/approvals/{approval_id}/send-check")
     def send_check(approval_id: str, args_digest: str, _=ServiceCaller) -> dict:
@@ -365,8 +367,6 @@ def build_approvals_router(db: Database) -> APIRouter:
                 raise HTTPException(404, "unknown approval")
             if a["status"] != "approved" or not a["tool"].startswith("actions."):
                 raise HTTPException(409, "nothing was sent for this approval")
-            # An approval sends one email, so it has one report: the first. Whatever is reported again changes nothing,
-            # and neither does a report of an email that another approval's report already names.
             try:
                 with conn.transaction():
                     new = conn.execute(
@@ -377,7 +377,7 @@ def build_approvals_router(db: Database) -> APIRouter:
                            returning approval_id""",
                         (body.outbox_id, body.status, why, approval_id, body.outbox_id),
                     ).fetchone()
-            except psycopg.errors.UniqueViolation:  # the same email, reported for another approval at the same moment
+            except psycopg.errors.UniqueViolation:
                 new = None
             if not new:
                 return {"ok": True}
@@ -387,32 +387,51 @@ def build_approvals_router(db: Database) -> APIRouter:
                 "unconfirmed": "The approved email may not have been sent. Check with the recipient before you send it again.",
             }[body.status]
             full = f"{text} {why}".strip()
-            # Whoever sees the approval in the room sees this, and nobody else.
             card = conn.execute(
                 """select epoch, label_ids, thread_root_id from message
                    where kind = 'approval' and task_id = %s and body->>'approval_id' = %s order by created_at desc limit 1""",
                 (a["task_id"], approval_id),
             ).fetchone() or {
-                "epoch": a["epoch"], "thread_root_id": a["thread_root_id"],
+                "epoch": a["epoch"],
+                "thread_root_id": a["thread_root_id"],
                 "label_ids": _context_label_set(conn, _task(conn, a["task_id"])),
             }
             conn.execute(
                 """insert into message (message_id, space_id, epoch, author, kind, body, label_ids, thread_root_id)
                    values (%s, %s, %s, 'system', 'event', %s, %s, %s)""",
-                (new_id("msg"), a["space_id"], card["epoch"], json.dumps({"text": full, "approval_id": approval_id}),
-                 card["label_ids"], card["thread_root_id"]),
-            )  # fmt: skip
+                (
+                    new_id("msg"),
+                    a["space_id"],
+                    card["epoch"],
+                    json.dumps({"text": full, "approval_id": approval_id}),
+                    card["label_ids"],
+                    card["thread_root_id"],
+                ),
+            )
             hub.publish_space_event(
-                a["space_id"], "message", epoch=card["epoch"], thread_root_id=card["thread_root_id"],
-                vis_epoch=card["epoch"], vis_labels=card["label_ids"], conn=conn,
-            )  # fmt: skip
+                a["space_id"],
+                "message",
+                epoch=card["epoch"],
+                thread_root_id=card["thread_root_id"],
+                vis_epoch=card["epoch"],
+                vis_labels=card["label_ids"],
+                conn=conn,
+            )
             room = "" if a["space_kind"] == "personal" else f" ({a['space_name']})"
             notify(
-                conn, [a["approver"]], kind="approval.not_delivered", severity="alert",
-                title=text.partition(".")[0] + room, body=full, link=f"/spaces/{a['space_id']}", space_id=a["space_id"],
-                epoch=card["epoch"], label_ids=card["label_ids"], dedupe_key=f"undelivered:{body.outbox_id}",
+                conn,
+                [a["approver"]],
+                kind="approval.not_delivered",
+                severity="alert",
+                title=text.partition(".")[0] + room,
+                body=full,
+                link=f"/spaces/{a['space_id']}",
+                space_id=a["space_id"],
+                epoch=card["epoch"],
+                label_ids=card["label_ids"],
+                dedupe_key=f"undelivered:{body.outbox_id}",
                 source={"approval_id": approval_id},
-            )  # fmt: skip
+            )
         return {"ok": True}
 
     @router.get("/v1/approvals")
@@ -468,15 +487,17 @@ def build_approvals_router(db: Database) -> APIRouter:
             updated = _decide_approval_in_tx(
                 conn, approval_id, body.principal_id, body.allow, reason=body.reason
             )
-            # M3: Only emit approval_update bridge cards when status/stage actually transitioned!
-            if not prev or prev["status"] != updated["status"] or prev["current_stage"] != updated.get("current_stage"):
+            if (
+                not prev
+                or prev["status"] != updated["status"]
+                or prev["current_stage"] != updated.get("current_stage")
+            ):
                 task = _task(conn, updated["task_id"])
                 space = _space(conn, task["space_id"], for_update=False)
                 publish_approval_to_bridges(
                     conn, space=space, epoch=task["epoch"], approval=updated, is_update=True
                 )
         return updated
-
 
     @router.get("/v1/inbox")
     def inbox(principal_id: str, _=EdgeOrCoreCaller) -> dict:
@@ -488,7 +509,6 @@ def build_approvals_router(db: Database) -> APIRouter:
             expire_wall_crossings(conn, principal_id=principal_id)
             expire_pending_approvals(conn)
             mine = viewer_permitted(conn, principal_id)
-            # Only approvals this person can decide now, so a limit never hides theirs behind other people's.
             div_admin_scopes = sorted(permission_scopes(conn, principal_id, "approvals.division"))
             pending = conn.execute(
                 """
@@ -529,7 +549,6 @@ def build_approvals_router(db: Database) -> APIRouter:
             from .questions_api import open_questions_for
 
             questions = open_questions_for(conn, principal_id, set(mine))
-            # Routine chat turn completions surface via per-room unread indicator dots rather than filling the inbox.
             finished: list[dict] = []
             mention_pattern = _mention_regex(principal_id, person.get("display_name"))
             mention_rows = conn.execute(
@@ -571,7 +590,6 @@ def build_approvals_router(db: Database) -> APIRouter:
             from .features import evaluate_features
 
             eff_features = evaluate_features(conn, principal_id)
-            # Material-change escalations from scheduled & manual desk playbooks (strictly filtered by membership, epoch & labels).
             alert_rows = (
                 conn.execute(
                     """
@@ -615,7 +633,6 @@ def build_approvals_router(db: Database) -> APIRouter:
                 }
                 for r in alert_rows
             ]
-            # Pending feature change requests this person can decide right now (fast-path when empty).
             pending_freq_rows = conn.execute(
                 """
                 select r.*, p.display_name as requested_by_name
@@ -640,7 +657,6 @@ def build_approvals_router(db: Database) -> APIRouter:
                                 "can_decide": True,
                             }
                         )
-            # Pending calculator promotion requests this person can decide right now (metadata only — never fetch snapshots).
             from .calculator_library import can_decide_promotion_stage
             from .calculator_library_api import _scope_label
 
@@ -682,8 +698,6 @@ def build_approvals_router(db: Database) -> APIRouter:
             from .widget_shares import pending_for as widget_shares_for
 
             widget_shares = widget_shares_for(conn, principal_id)
-            # Pending memory change requests (agent removals, room directive upgrades, division publications)
-            # and incoming memory share offers / re-acceptances / N>=2 candidate graduations.
             from .memory_engine import (
                 REPETITION_GRADUATION_SESSIONS,
                 can_decide_memory_change_stage,
@@ -696,7 +710,6 @@ def build_approvals_router(db: Database) -> APIRouter:
             if eff_features.get("memory", True):
                 mem_managed_scopes = permission_scopes(conn, principal_id, "memory.manage")
                 has_global_mem_manage = "*" in mem_managed_scopes
-                # M9: Push candidate narrowing into SQL so >100 global pending requests cannot starve a user's Inbox.
                 pending_mcr_rows = conn.execute(
                     """
                     select r.*, coalesce(p.display_name, r.requested_by) as requested_by_name,

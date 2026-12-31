@@ -37,8 +37,8 @@ class Place:
     """Where a quote was found, with the table scale, currency and column header travelling with it."""
 
     chunk: dict
-    match: str  # exact | close
-    source: str  # the text it was matched in
+    match: str
+    source: str
     table: TableRowContext = field(default_factory=TableRowContext)
 
 
@@ -109,7 +109,7 @@ def _search(chunks: list[dict], quote: str) -> Place | None:
             return Place(c, m, c["text"])
         if m == "close" and close is None:
             close = Place(c, m, c["text"])
-    for a, b in itertools.pairwise(chunks):  # over a section break
+    for a, b in itertools.pairwise(chunks):
         if b["ord"] == a["ord"] + 1:
             joined = f"{a['text']}\n{b['text']}"
             if match_quote(quote, joined) == "exact":
@@ -130,7 +130,6 @@ def _sheet_top_text(text: Any, place: Place) -> str:
     if hasattr(text, "sheet_header"):
         top = text.sheet_header(sname)
         return top if top and top != place.chunk["text"] else ""
-    # Fallback for minimal FileText doubles that expose around() / candidates().
     first_chunks: list[dict] = []
     if hasattr(text, "around"):
         first_chunks.extend(text.around([0]))
@@ -158,16 +157,19 @@ def find_quote(text: FileText, quote: str, page: int | None = None, sheet: str |
                 place = nearby
             else:
                 elsewhere = _search(text.candidates(quote, None), quote)
-                place = elsewhere if elsewhere and elsewhere.match == "exact" else found or nearby or elsewhere
+                place = (
+                    elsewhere if elsewhere and elsewhere.match == "exact" else found or nearby or elsewhere
+                )
     else:
-        place = (sheet and _search(text.candidates(quote, sheet), quote)) or _search(text.candidates(quote, None), quote)
+        place = (sheet and _search(text.candidates(quote, sheet), quote)) or _search(
+            text.candidates(quote, None), quote
+        )
     if place is not None:
         extra = _sheet_top_text(text, place)
         place.table = table_context_for(place.source, quote, extra_header=extra)
     return place
 
 
-# ------------------------------------------------------------------ which cell of a sheet
 def _letter(index: int) -> str:
     out = ""
     index += 1
@@ -210,8 +212,9 @@ def cell_of(place: Place, quote: str, claims: list | None = None) -> tuple[str |
     return name, None
 
 
-# ------------------------------------------------------------------ the check itself
-def wrong_currency(value: Any, column: dict, source: str, *, context: HeaderContext | None = None) -> str | None:
+def wrong_currency(
+    value: Any, column: dict, source: str, *, context: HeaderContext | None = None
+) -> str | None:
     """If ``source`` holds ``value`` in a currency other than the column's unit currency, return that currency code."""
     if column["answer_type"] != "number":
         return None
@@ -226,7 +229,11 @@ def wrong_currency(value: Any, column: dict, source: str, *, context: HeaderCont
         for matched in matching_figures(bare, source_figs):
             if matched.currency and matched.currency != ours_cur:
                 return matched.currency
-            if not matched.currency and matched.header_currencies and ours_cur not in matched.header_currencies:
+            if (
+                not matched.currency
+                and matched.header_currencies
+                and ours_cur not in matched.header_currencies
+            ):
                 return min(matched.header_currencies)
     return None
 
@@ -236,7 +243,10 @@ def value_in(value: Any, column: dict, source: str, *, context: HeaderContext | 
     kind = column["answer_type"]
     if kind == "number":
         text = spell_out(source)
-        return any(figure_supported(f, text, context=context) for f in number_claims(value, column.get("unit") or "", text))
+        return any(
+            figure_supported(f, text, context=context)
+            for f in number_claims(value, column.get("unit") or "", text)
+        )
     if kind == "date":
         written = dates_in(source)
         if str(value) in written or any(d.startswith(f"{value}-") for d in written):
@@ -249,7 +259,9 @@ def value_in(value: Any, column: dict, source: str, *, context: HeaderContext | 
     return None
 
 
-def check_answer(text: FileText, column: dict, answer: dict[str, Any], *, task_id: str | None, notice: str = "") -> Checked:
+def check_answer(
+    text: FileText, column: dict, answer: dict[str, Any], *, task_id: str | None, notice: str = ""
+) -> Checked:
     """Turn one raw answer into a typed, checked one. Raises ``ValueError`` if it isn't the kind of answer asked for."""
     said = answer.get("confidence") if answer.get("confidence") in _LEVELS else "medium"
     flag = str(answer.get("flag") or "").replace("\x00", "").strip()[:300]
@@ -274,7 +286,9 @@ def check_answer(text: FileText, column: dict, answer: dict[str, Any], *, task_i
     for s in (answer.get("sources") or [])[:3]:
         quote = str(s.get("quote") or "").replace("\x00", "").strip()[:1000]
         page = s.get("page") if isinstance(s.get("page"), int) and s["page"] > 0 else None
-        place = find_quote(text, quote, page, str(s.get("sheet") or "").strip()[:200] or None) if quote else None
+        place = (
+            find_quote(text, quote, page, str(s.get("sheet") or "").strip()[:200] or None) if quote else None
+        )
         if not place:
             if quote:
                 missing.append(quote)
@@ -285,23 +299,39 @@ def check_answer(text: FileText, column: dict, answer: dict[str, Any], *, task_i
         sheet, cell = cell_of(place, quote, claims)
         out.evidence.append(
             {
-                "server": "room_files", "object_ref": place.chunk["chunk_id"], "task_id": task_id,
-                "artifact_id": text.artifact_id, "page": found_page, "sheet": sheet, "cell": cell, "quote": quote,
+                "server": "room_files",
+                "object_ref": place.chunk["chunk_id"],
+                "task_id": task_id,
+                "artifact_id": text.artifact_id,
+                "page": found_page,
+                "sheet": sheet,
+                "cell": cell,
+                "quote": quote,
             }
-        )  # fmt: skip
+        )
 
     if not places:
         out.check_flag = NOT_FOUND if missing else "No supporting quote was given"
         out.confidence = "low"
         out.reasons.append(
-            "The words the agent quoted aren't in the file." if missing else "The agent gave no words from the file to back this up."
+            "The words the agent quoted aren't in the file."
+            if missing
+            else "The agent gave no words from the file to back this up."
         )
-        # Keep what was claimed, so a person can see what to look for. It points at the file, not at a passage.
         out.evidence = [
-            {"server": "room_files", "object_ref": text.artifact_id, "task_id": task_id, "artifact_id": text.artifact_id,
-             "page": None, "sheet": None, "cell": None, "quote": q, "missing": True}
+            {
+                "server": "room_files",
+                "object_ref": text.artifact_id,
+                "task_id": task_id,
+                "artifact_id": text.artifact_id,
+                "page": None,
+                "sheet": None,
+                "cell": None,
+                "quote": q,
+                "missing": True,
+            }
             for q in missing[:1]
-        ]  # fmt: skip
+        ]
         return out
 
     quoted = "\n".join(e["quote"] for e in out.evidence)
@@ -335,10 +365,15 @@ def check_answer(text: FileText, column: dict, answer: dict[str, Any], *, task_i
         else:
             level = 0
             out.check_flag = f"The {noun} isn't in the quoted words"
-            out.reasons.append(f"The {noun} isn't in the quoted words, so it may have been worked out or misread.")
+            out.reasons.append(
+                f"The {noun} isn't in the quoted words, so it may have been worked out or misread."
+            )
     out.reasons.append(
-        {"high": "The agent was sure of this answer.", "medium": "The agent was fairly sure of this answer.",
-         "low": "The agent was unsure of this answer."}[said]
-    )  # fmt: skip
+        {
+            "high": "The agent was sure of this answer.",
+            "medium": "The agent was fairly sure of this answer.",
+            "low": "The agent was unsure of this answer.",
+        }[said]
+    )
     out.confidence = _LEVELS[level]
     return out

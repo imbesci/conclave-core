@@ -28,11 +28,11 @@ from .search_query import Query, plain_text
 from .skills import _can_read_skill, _viewer_divisions
 
 AGENT = "agent"
-BATCH = 50  # messages, notes or files read from the index at a time
-MAX_BATCHES = 6  # and how often one search may go back for more
-SECTIONS = 8  # sections looked at in one file
-Key = tuple[datetime, str, str]  # when, the file (for its sections), the row: newest first
-OLDEST_CHECKED = 2000  # how many loose matches are checked for the exact phrase
+BATCH = 50
+MAX_BATCHES = 6
+SECTIONS = 8
+Key = tuple[datetime, str, str]
+OLDEST_CHECKED = 2000
 
 
 @dataclass(frozen=True)
@@ -41,7 +41,7 @@ class Room:
     name: str
     kind: str
     archived: bool
-    since: int  # the first epoch the viewer may see
+    since: int
 
 
 @dataclass(frozen=True)
@@ -63,7 +63,6 @@ def load_viewer(conn, principal_id: str) -> Viewer:
     person = require_active_principal(conn, principal_id)
     if person.get("is_service"):
         raise HTTPException(403, "account is inactive")
-    # An information-barrier exception that has run out ends here and now, as when opening a room.
     expire_wall_crossings(conn, principal_id=principal_id)
     rooms = conn.execute(
         """select s.space_id, s.name, s.kind, s.archived_at is not null as archived, m.joined_epoch
@@ -74,7 +73,11 @@ def load_viewer(conn, principal_id: str) -> Viewer:
         principal_id,
         {
             r["space_id"]: Room(
-                r["space_id"], r["name"], r["kind"], r["archived"], r["joined_epoch"] if r["kind"] == "private" else 0
+                r["space_id"],
+                r["name"],
+                r["kind"],
+                r["archived"],
+                r["joined_epoch"] if r["kind"] == "private" else 0,
             )
             for r in rooms
         },
@@ -132,7 +135,6 @@ class Hit:
     key: Key | None = None
     mark: str = ""
     extra: dict[str, Any] = field(default_factory=dict)
-    # The labels of everything in ``title`` and ``text``. Never sent to the web. None: unknown, so agents don't get it.
     labels: frozenset[int] | None = None
 
 
@@ -141,7 +143,7 @@ class Found:
     hits: list[Hit] = field(default_factory=list)
     next_offset: int | None = None
     next_key: Key | None = None
-    more_by_date: bool = False  # the best of the newest matches were shown; going by date finds the older ones too
+    more_by_date: bool = False
 
 
 @dataclass(frozen=True)
@@ -149,7 +151,7 @@ class Source:
     kind: str
     label: str
     find: Callable[[Any, Ask], Found]
-    by_room: bool = True  # False: the filters for room, person and date have no meaning here, so it is left out
+    by_room: bool = True
 
 
 SOURCES: dict[str, Source] = {}
@@ -159,25 +161,18 @@ def register(source: Source) -> None:
     SOURCES[source.kind] = source
 
 
-# ---------------------------------------------------------------- reading the index
-
-# `x` is a row with space_id, epoch, label_ids and created_at. A few private rooms were joined late; the rest are open
-# from the start, so only those few are looked up.
 _MAY_SEE = """x.space_id = any(%(rooms)s)
   and (x.space_id <> all(%(late)s::text[])
        or x.epoch >= (%(since)s::int[])[array_position(%(late)s::text[], x.space_id)])
   and x.label_ids <@ %(labels)s::int[]"""
-# The check that counts, against the membership table as it is now.
 _IS_MEMBER = """join space_member sm on sm.space_id = x.space_id and sm.principal_id = %(viewer)s
   join space sp on sp.space_id = x.space_id and (sp.kind <> 'private' or x.epoch >= sm.joined_epoch)"""
 
-# An unfinished file of a subagent or a soft-removed artifact is offered nowhere, so an earlier finished version is still the newest one.
 _IS_OFFERED = f"x.deleted_at is null and not exists (select 1 from task t where t.task_id = x.task_id and {LEFT_BY_UNFINISHED_CHILD})"
 
 
 def _limits(ask: Ask, author: str = "x.author") -> str:
     out = ""
-    # One room or person is written as an equality, which lets Postgres read an index in date order.
     if len(ask.room_ids) == 1:
         out += " and x.space_id = (%(rooms)s::text[])[1]"
     if ask.authors is not None and len(ask.authors) == 1:
@@ -236,7 +231,9 @@ def _exact_entries(conn, ask: Ask, kind: str) -> list[dict]:
 Load = Callable[[Any, Ask, list[dict]], list[Hit]]
 
 
-def _collect(conn, ask: Ask, kind: str, load: Load, want: int, key: Key | None) -> tuple[list[Hit], Key | None]:
+def _collect(
+    conn, ask: Ask, kind: str, load: Load, want: int, key: Key | None
+) -> tuple[list[Hit], Key | None]:
     """Hits, newest first, going back for more when some candidates turn out not to be for this viewer.
     Also returns where it stopped, or None when nothing is left."""
     titled = kind == "file"
@@ -266,12 +263,16 @@ def _page(ask: Ask, hits: list[Hit], more: Key | None) -> Found:
         return Found(page, next_key=page[-1].key if cut else more)
     hits.sort(key=lambda h: (h.rank, h.key), reverse=True)
     end = ask.offset + ask.limit
-    return Found(hits[ask.offset : end], next_offset=end if len(hits) > end else None, more_by_date=more is not None)
+    return Found(
+        hits[ask.offset : end], next_offset=end if len(hits) > end else None, more_by_date=more is not None
+    )
 
 
 def _want(ask: Ask) -> int:
     """Best-first pages are cut from one set of candidates; a full results page looks at more of them than the box."""
-    return ask.limit + 1 if ask.newest or not ask.query else (40 if ask.limit <= 10 and not ask.offset else 120)
+    return (
+        ask.limit + 1 if ask.newest or not ask.query else (40 if ask.limit <= 10 and not ask.offset else 120)
+    )
 
 
 def _text_source(kind: str, load: Load) -> Callable[[Any, Ask], Found]:
@@ -284,8 +285,6 @@ def _text_source(kind: str, load: Load) -> Callable[[Any, Ask], Found]:
 
     return find
 
-
-# ---------------------------------------------------------------- messages, answers and notes
 
 def _load_messages(conn, ask: Ask, rows: list[dict]) -> list[Hit]:
     if not rows:
@@ -307,9 +306,9 @@ def _load_messages(conn, ask: Ask, rows: list[dict]) -> list[Hit]:
     for r in found:
         if not ask.viewer.can_read(r["space_id"], r["epoch"], r["label_ids"]):
             continue
-        # A reply is opened through the message it answers, so both have to be readable.
         if r["thread_root_id"] and (
-            r["root_epoch"] is None or not ask.viewer.can_read(r["space_id"], r["root_epoch"], r["root_labels"])
+            r["root_epoch"] is None
+            or not ask.viewer.can_read(r["space_id"], r["root_epoch"], r["root_labels"])
         ):
             continue
         agent = r["kind"] == "agent"
@@ -371,8 +370,6 @@ def _load_notes(conn, ask: Ask, rows: list[dict]) -> list[Hit]:
         )
     return out
 
-
-# ---------------------------------------------------------------- files and artifacts
 
 _FILE_COLUMNS = """x.artifact_id, x.series_id, x.version, x.space_id, x.epoch, x.label_ids, x.title, x.name, x.kind,
   x.uploaded_by, x.page_count, x.created_at, p.display_name as author_name"""
@@ -488,7 +485,6 @@ def _find_files(conn, ask: Ask) -> Found:
         more = max((k for k in (more, stopped) if k), default=None)
     best: dict[str, Hit] = {}
     for h in [*in_text, *named]:
-        # Versions of one document are one result: the newest that matches. A match in its text says more than its name.
         old = best.get(h.extra["series_id"])
         if old is None or h.extra["version"] > old.extra["version"]:
             best[h.extra["series_id"]] = h
@@ -521,8 +517,6 @@ def _say_if_older(conn, ask: Ask, hits: list[Hit]) -> None:
         h.extra["older_version"] = newest.get(h.extra["series_id"], 0) > h.extra["version"]
 
 
-# ---------------------------------------------------------------- skills, rooms and people
-
 def _by_name(ask: Ask, hits: list[Hit]) -> Found:
     hits.sort(key=lambda h: (-h.rank, h.title.lower(), h.id))
     end = ask.offset + ask.limit
@@ -541,7 +535,11 @@ def _find_skills(conn, ask: Ask) -> Found:
             order by updated_at desc limit 200""",
         p,
     ).fetchall()
-    divisions = _viewer_divisions(conn, ask.viewer.principal_id) if any(r["scope"] == "division" for r in rows) else set()
+    divisions = (
+        _viewer_divisions(conn, ask.viewer.principal_id)
+        if any(r["scope"] == "division" for r in rows)
+        else set()
+    )
     out = []
     for r in rows:
         if not _can_read_skill(conn, r, ask.viewer.principal_id, divisions):
@@ -549,27 +547,42 @@ def _find_skills(conn, ask: Ask) -> Found:
         name = f"{r['name']} {r['slug']}"
         about = " ".join([name, r["description"], *r["tags"]])
         named = bool(ask.query) and ask.query.in_name(name)
-        # Any part of its name counts, but only the start of a word in its description.
-        if not ask.query or named or (ask.query.in_name(about) and ask.query.coverage(about) == len(ask.query.groups)):
+        if (
+            not ask.query
+            or named
+            or (ask.query.in_name(about) and ask.query.coverage(about) == len(ask.query.groups))
+        ):
             rank = 4.0 if named else (3.0 if ask.query else 0.0)
             out.append(
-                Hit("skill", r["skill_id"], r["name"], f"/skills/{r['skill_id']}", text=r["description"], rank=rank,
-                    extra={"slug": r["slug"], "scope": r["scope"]})
+                Hit(
+                    "skill",
+                    r["skill_id"],
+                    r["name"],
+                    f"/skills/{r['skill_id']}",
+                    text=r["description"],
+                    rank=rank,
+                    extra={"slug": r["slug"], "scope": r["scope"]},
+                )
             )
     return _by_name(ask, out)
 
 
 def _find_rooms(conn, ask: Ask) -> Found:
     hits = [
-        Hit("room", r.space_id, r.name, f"/spaces/{r.space_id}", space_id=r.space_id,
-            rank=ask.query.rank(r.name, "") if ask.query else 0.0)
+        Hit(
+            "room",
+            r.space_id,
+            r.name,
+            f"/spaces/{r.space_id}",
+            space_id=r.space_id,
+            rank=ask.query.rank(r.name, "") if ask.query else 0.0,
+        )
         for r in ask.viewer.rooms.values()
         if not ask.query or ask.query.in_name(r.name)
     ]
     return _by_name(ask, hits)
 
 
-# People are only ever found among those who share a room with the viewer.
 _SHARES_A_ROOM = """p.active and not p.is_service and p.principal_id in (
   select m.principal_id from space_member m where m.space_id = any(%(rooms)s))"""
 
@@ -580,13 +593,19 @@ def _find_people(conn, ask: Ask) -> Found:
         where += f" and conclave_search_name(p.display_name || ' ' || p.principal_id) like any(%(n{i})s)"
         params[f"n{i}"] = patterns
     rows = conn.execute(
-        f"select p.principal_id, p.display_name from principal p where {where} order by p.display_name limit 2000", params
+        f"select p.principal_id, p.display_name from principal p where {where} order by p.display_name limit 2000",
+        params,
     ).fetchall()
     return _by_name(
         ask,
         [
-            Hit("person", r["principal_id"], r["display_name"], f"/search#from={r['principal_id']}",
-                rank=ask.query.rank(r["display_name"], "") if ask.query else 0.0)
+            Hit(
+                "person",
+                r["principal_id"],
+                r["display_name"],
+                f"/search#from={r['principal_id']}",
+                rank=ask.query.rank(r["display_name"], "") if ask.query else 0.0,
+            )
             for r in rows
             if not ask.query or ask.query.in_name(f"{r['display_name']} {r['principal_id']}")
         ],
@@ -605,7 +624,14 @@ def people_called(conn, viewer: Viewer, name: str, limit: int = 20) -> list[dict
         {"rooms": list(viewer.rooms), "part": f"%{part}%", "start": f"{part}%"},
     ).fetchall()
     exact = [r for r in rows if wanted in (r["display_name"].lower(), r["principal_id"].lower())]
-    return (exact or [r for r in rows if _starts(r["display_name"], wanted) or r["principal_id"].lower().startswith(wanted)])[:limit]
+    return (
+        exact
+        or [
+            r
+            for r in rows
+            if _starts(r["display_name"], wanted) or r["principal_id"].lower().startswith(wanted)
+        ]
+    )[:limit]
 
 
 def past_authors(conn, viewer: Viewer, name: str) -> list[dict]:
@@ -615,7 +641,16 @@ def past_authors(conn, viewer: Viewer, name: str) -> list[dict]:
         "select principal_id, display_name from principal where lower(display_name) like %s or lower(principal_id) = %s limit 50",
         (f"%{wanted.replace('%', '').replace('_', '')}%", wanted),
     ).fetchall()
-    ask = Ask(viewer, Query(), list(viewer.rooms), authors=[r["principal_id"] for r in rows if _starts(r["display_name"], wanted) or r["principal_id"].lower() == wanted])
+    ask = Ask(
+        viewer,
+        Query(),
+        list(viewer.rooms),
+        authors=[
+            r["principal_id"]
+            for r in rows
+            if _starts(r["display_name"], wanted) or r["principal_id"].lower() == wanted
+        ],
+    )
     if not ask.authors:
         return []
     seen = {
@@ -653,8 +688,6 @@ def _starts(name: str, wanted: str) -> bool:
     return low.startswith(wanted) or f" {wanted}" in low
 
 
-# ---------------------------------------------------------------- for other features
-
 def room_records(kind: str, label: str, link: str, rows_sql: str) -> Source:
     """A source for rows that belong to a room. ``rows_sql`` selects id, space_id, epoch, label_ids, title, text,
     author and created_at; ``link`` is the app path with ``{id}`` and ``{space_id}``. Made for tables of thousands of
@@ -685,7 +718,9 @@ def room_records(kind: str, label: str, link: str, rows_sql: str) -> Source:
                 p,
             ).fetchall()
             for r in rows:
-                if ask.viewer.can_read(r["space_id"], r["epoch"], r["label_ids"]) and ask.query.in_name(f"{r['title']} {r['text']}"):
+                if ask.viewer.can_read(r["space_id"], r["epoch"], r["label_ids"]) and ask.query.in_name(
+                    f"{r['title']} {r['text']}"
+                ):
                     hits.append(
                         Hit(
                             kind=kind,
@@ -720,7 +755,9 @@ def _find_scenarios(conn, ask: Ask) -> Found:
     want = _want(ask)
     batch_size = max(want * 2, BATCH)
     base_params: dict[str, Any] = {**ask.params(), "limit": batch_size}
-    base_where = f"{_MAY_SEE} and {_IS_OFFERED} and x.kind = 'scenario'" + _limits(ask, "coalesce(x.uploaded_by, 'agent')")
+    base_where = f"{_MAY_SEE} and {_IS_OFFERED} and x.kind = 'scenario'" + _limits(
+        ask, "coalesce(x.uploaded_by, 'agent')"
+    )
     for i, patterns in enumerate(ask.query.name_patterns()):
         base_where += f""" and (
             conclave_search_name(
@@ -765,11 +802,17 @@ def _find_scenarios(conn, ask: Ask) -> Found:
             title = a["title"] or a["name"]
             meta = a.get("meta") if isinstance(a.get("meta"), dict) else {}
             headline_bits = [
-                f"{h.get('label')}: {h.get('text')}" if h.get("label") and h.get("text") else str(h.get("label") or h.get("text") or "")
+                f"{h.get('label')}: {h.get('text')}"
+                if h.get("label") and h.get("text")
+                else str(h.get("label") or h.get("text") or "")
                 for h in (meta.get("headline") or [])
                 if isinstance(h, dict) and (h.get("label") or h.get("text"))
             ]
-            parts = [str(meta.get("description") or ""), " · ".join(headline_bits), *chunks_by_art.get(a["artifact_id"], [])]
+            parts = [
+                str(meta.get("description") or ""),
+                " · ".join(headline_bits),
+                *chunks_by_art.get(a["artifact_id"], []),
+            ]
             text = plain_text("\n".join(x for x in parts if x))
             haystack = f"{title} {a['name']} {text}"
             if ask.query and not ask.query.in_name(haystack):
@@ -873,8 +916,6 @@ def _find_grids(conn, ask: Ask) -> Found:
                     cols_by_grid.setdefault(c["grid_id"], []).append(f"{c['title']}: {c['question']}")
                     labels_by_grid[c["grid_id"]].update(c["label_ids"] or [])
             ans_by_grid: dict[str, list[str]] = {}
-            # With words to look for, only the answers that have one of them, wherever they are in the grid.
-            # Those with an unwanted word come first, because one is enough to leave the grid out.
             unwanted = ask.query.unwanted_patterns()
             words = [p for g in ask.query.name_patterns() for p in g] + unwanted
             first = "conclave_search_name(ans.display) like any(%(unwanted)s) desc, " if unwanted else ""
@@ -963,8 +1004,16 @@ def _find_monitors(conn, ask: Ask) -> Found:
             if not ask.viewer.can_read(r["space_id"], r["epoch"], r["label_ids"]):
                 continue
             title = r["name"]
-            subjects = [str(s.get("name") or "") for s in (r["subjects"] or []) if isinstance(s, dict) and s.get("name")]
-            figures = [str(f.get("name") or "") for f in (r["figures"] or []) if isinstance(f, dict) and f.get("name")]
+            subjects = [
+                str(s.get("name") or "")
+                for s in (r["subjects"] or [])
+                if isinstance(s, dict) and s.get("name")
+            ]
+            figures = [
+                str(f.get("name") or "")
+                for f in (r["figures"] or [])
+                if isinstance(f, dict) and f.get("name")
+            ]
             bits = []
             if subjects:
                 bits.append("Watching " + ", ".join(subjects[:8]))
@@ -1008,7 +1057,9 @@ def _find_diagrams(conn, ask: Ask) -> Found:
     want = _want(ask)
     batch_size = max(want * 2, BATCH)
     base_params: dict[str, Any] = {**ask.params(), "limit": batch_size}
-    base_where = f"{_MAY_SEE} and {_IS_OFFERED} and x.kind = 'diagram'" + _limits(ask, "coalesce(x.uploaded_by, 'agent')")
+    base_where = f"{_MAY_SEE} and {_IS_OFFERED} and x.kind = 'diagram'" + _limits(
+        ask, "coalesce(x.uploaded_by, 'agent')"
+    )
     for i, patterns in enumerate(ask.query.name_patterns()):
         base_where += f""" and (
             conclave_search_name(

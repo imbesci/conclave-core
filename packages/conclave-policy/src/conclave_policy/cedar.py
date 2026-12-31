@@ -79,9 +79,7 @@ def has_barrier_conflict(
     else:
         p_bars = list(principal_barrier)
     norm_p = {
-        b.strip().lower()
-        for b in p_bars
-        if isinstance(b, str) and b.strip() and b.strip().lower() != "none"
+        b.strip().lower() for b in p_bars if isinstance(b, str) and b.strip() and b.strip().lower() != "none"
     }
     if not norm_p:
         return False
@@ -139,7 +137,11 @@ def _eval_join_policy(
 def _eval_tool_policy(can_act: bool, is_write: bool) -> bool:
     """Evaluate ``conclave.cedar`` UseTool via Cedar once per unique decision vector (4 states)."""
     entities = [
-        {"uid": _uid("User", "_"), "attrs": {"barrier": "none", "barriers": [], "can_act": can_act}, "parents": []},
+        {
+            "uid": _uid("User", "_"),
+            "attrs": {"barrier": "none", "barriers": [], "can_act": can_act},
+            "parents": [],
+        },
         {"uid": _uid("Tool", "_"), "attrs": {"writes": is_write}, "parents": []},
     ]
     request = {

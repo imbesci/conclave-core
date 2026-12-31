@@ -24,9 +24,9 @@ from .events import emit
 from .helpers import _space
 from .live import hub
 
-MAX_FILE_BYTES = 128 * 1024 * 1024  # the edge enforces the limit people see; this only bounds the record
+MAX_FILE_BYTES = 128 * 1024 * 1024
 MAX_PAGES = 20_000
-MAX_INLINE_SECTIONS = 2_000  # sent with the file when it is small enough to read during the upload
+MAX_INLINE_SECTIONS = 2_000
 MAX_SECTIONS = 60_000
 MAX_SECTION_CHARS = 8_000
 MAX_ATTEMPTS = 3
@@ -54,12 +54,18 @@ def _clean(value: Any) -> str:
 def _insert_sections(conn, art: dict, sections: Iterable[dict[str, Any]], *, start: int = 0) -> int:
     rows = []
     for i, s in enumerate(sections):
-        text = _clean(s.get("text")).strip("\r\n")  # leading spaces matter: they keep a table's columns in place
+        text = _clean(s.get("text")).strip("\r\n")
         if text.strip():
             rows.append(
                 (
-                    f"{art['artifact_id']}#{start + i}", art["artifact_id"], art["space_id"], art["epoch"],
-                    s.get("page"), start + i, _clean(s.get("heading"))[:240], text[:MAX_SECTION_CHARS],
+                    f"{art['artifact_id']}#{start + i}",
+                    art["artifact_id"],
+                    art["space_id"],
+                    art["epoch"],
+                    s.get("page"),
+                    start + i,
+                    _clean(s.get("heading"))[:240],
+                    text[:MAX_SECTION_CHARS],
                 )
             )
     if rows:
@@ -81,7 +87,9 @@ def _announce(conn, art: dict, state: str) -> None:
     )
 
 
-def store_text(conn, art: dict, sections: list[dict[str, Any]], *, pending: bool = False, notice: str = "") -> str:
+def store_text(
+    conn, art: dict, sections: list[dict[str, Any]], *, pending: bool = False, notice: str = ""
+) -> str:
     """Record the text that came with a new file, or queue the file to be read. Returns its state.
 
     ``art`` needs artifact_id, space_id, epoch, label_ids, kind and uploaded_by.
@@ -94,7 +102,14 @@ def store_text(conn, art: dict, sections: list[dict[str, Any]], *, pending: bool
     conn.execute(
         """insert into file_text (artifact_id, space_id, state, notice, sections, finished_at)
            values (%s, %s, %s, %s, %s, case when %s then null else now() end)""",
-        (art["artifact_id"], art["space_id"], state, _clean(notice)[:600], len(sections) if count else 0, pending),
+        (
+            art["artifact_id"],
+            art["space_id"],
+            state,
+            _clean(notice)[:600],
+            len(sections) if count else 0,
+            pending,
+        ),
     )
     if not pending:
         _announce(conn, art, state)
@@ -113,7 +128,6 @@ def copy_text(conn, artifact_id: str, new_artifact_id: str, new_space_id: str, e
         "insert into file_page_layout (artifact_id, page, lines) select %s, page, lines from file_page_layout where artifact_id = %s",
         (new_artifact_id, artifact_id),
     )
-    # A file still being read is read again for the copy.
     conn.execute(
         """insert into file_text (artifact_id, space_id, state, error, notice, sections, pages_read, finished_at)
            select %s, %s, case when state = 'reading' then 'waiting' else state end, error, notice, sections, pages_read, finished_at
@@ -125,7 +139,8 @@ def copy_text(conn, artifact_id: str, new_artifact_id: str, new_space_id: str, e
 def text_status(conn, artifact_id: str) -> dict:
     """Where reading has got to. A file without a record was made inside Conclave and has no text to wait for."""
     row = conn.execute(
-        "select state, error, notice, sections, pages_read from file_text where artifact_id = %s", (artifact_id,)
+        "select state, error, notice, sections, pages_read from file_text where artifact_id = %s",
+        (artifact_id,),
     ).fetchone()
     return dict(row) if row else {"state": "ready", "error": "", "notice": "", "sections": 0, "pages_read": 0}
 
@@ -144,7 +159,7 @@ class ClaimIn(BaseModel):
 
 class LayoutIn(BaseModel):
     page: int = Field(ge=1, le=MAX_PAGES)
-    lines: list[tuple[str, float, float, float, float]] = Field(max_length=2_000)  # text, left, top, width, height
+    lines: list[tuple[str, float, float, float, float]] = Field(max_length=2_000)
 
 
 class AppendIn(BaseModel):
@@ -152,7 +167,7 @@ class AppendIn(BaseModel):
     from_ord: int = Field(ge=0, le=MAX_SECTIONS)
     sections: list[SectionIn] = Field(default_factory=list, max_length=MAX_INLINE_SECTIONS)
     pages_read: int = Field(default=0, ge=0, le=1_000_000)
-    layouts: list[LayoutIn] = Field(default_factory=list, max_length=100)  # where the lines of scanned pages are
+    layouts: list[LayoutIn] = Field(default_factory=list, max_length=100)
 
 
 class FinishIn(BaseModel):
@@ -165,8 +180,8 @@ class FinishIn(BaseModel):
 class FailIn(BaseModel):
     claim: str = Field(min_length=1, max_length=80)
     error: str = Field(min_length=1, max_length=400)
-    retry: bool = False  # a passing problem, such as storage being unreachable
-    discard: bool = False  # not a genuine file of its kind, so its bytes must not be handed out
+    retry: bool = False
+    discard: bool = False
 
 
 class ReadAgainIn(BaseModel):
@@ -176,7 +191,6 @@ class ReadAgainIn(BaseModel):
 def build_file_text_router(db: Database) -> APIRouter:
     router = APIRouter()
 
-    # ---------------------------------------------------------------- the background reader
     @router.post("/v1/file-text/claim")
     def claim_file(body: ClaimIn, _=EdgeOrCoreCaller) -> dict:
         """The next file to read, or ``{"file": null}``. Rooms take turns, so one huge upload doesn't hold up the rest."""
@@ -192,7 +206,6 @@ def build_file_text_router(db: Database) -> APIRouter:
                 (MAX_ATTEMPTS, STALE_SECONDS),
             ).fetchall():
                 conn.execute("delete from space_file_chunk where artifact_id = %s", (lost["artifact_id"],))
-                # R3-8: Never downgrade an already-'ready' file to 'failed' if a stale re-read is abandoned.
                 conn.execute(
                     "update artifact set classification_state = 'failed' where artifact_id = %s and classification_state <> 'ready'",
                     (lost["artifact_id"],),
@@ -235,7 +248,9 @@ def build_file_text_router(db: Database) -> APIRouter:
             from .features import is_feature_enabled, is_firm_feature_enabled
 
             if art.get("uploaded_by"):
-                ocr_enabled = is_feature_enabled(conn, "ocr_scans", art["uploaded_by"], space_id=art["space_id"])
+                ocr_enabled = is_feature_enabled(
+                    conn, "ocr_scans", art["uploaded_by"], space_id=art["space_id"]
+                )
             else:
                 ocr_enabled = is_firm_feature_enabled(conn, "ocr_scans")
             hub.publish_space_event(
@@ -252,7 +267,9 @@ def build_file_text_router(db: Database) -> APIRouter:
             }
 
     def _claimed(conn, artifact_id: str, claim: str) -> tuple[dict, dict]:
-        row = conn.execute("select * from file_text where artifact_id = %s for update", (artifact_id,)).fetchone()
+        row = conn.execute(
+            "select * from file_text where artifact_id = %s for update", (artifact_id,)
+        ).fetchone()
         if not row or row["state"] != "reading" or row["claim"] != claim:
             raise HTTPException(409, "someone else is reading this file now")
         art = conn.execute("select * from artifact where artifact_id = %s", (artifact_id,)).fetchone()
@@ -261,7 +278,6 @@ def build_file_text_router(db: Database) -> APIRouter:
     @router.post("/v1/file-text/{artifact_id}/sections")
     def append_sections(artifact_id: str, body: AppendIn, _=EdgeOrCoreCaller) -> dict:
         """Add the next batch. Sending the same batch twice adds it once. An empty batch just says "still reading"."""
-        # R3-M-b: Retry briefly on transient Postgres deadlocks against concurrent promotion/writes.
         for _attempt in range(3):
             try:
                 with db.tx() as conn:
@@ -274,7 +290,6 @@ def build_file_text_router(db: Database) -> APIRouter:
                     _insert_sections(conn, art, [s.model_dump() for s in body.sections], start=body.from_ord)
                     if body.sections:
                         batch_texts = chunk_texts_for_hash(body.sections)
-                        # Keep classification_state='pending' until finish_file screens all sections across batch boundaries (P2-H5).
                         new_labels, changed, _ep_ok = reclassify_artifact_content(
                             conn,
                             art,
@@ -310,33 +325,39 @@ def build_file_text_router(db: Database) -> APIRouter:
 
     @router.post("/v1/file-text/{artifact_id}/finish")
     def finish_file(artifact_id: str, body: FinishIn, _=EdgeOrCoreCaller) -> dict:
-        # R3-M-b: Retry briefly on transient Postgres deadlocks against concurrent promotion/writes.
         for _attempt in range(3):
             try:
                 with db.tx() as conn:
                     row, art = _claimed(conn, artifact_id, body.claim)
                     meta_mips = body.meta.get("sensitivity_labels") if isinstance(body.meta, dict) else None
-                    mip_list = [str(s) for s in meta_mips if isinstance(s, str)] if isinstance(meta_mips, list) else []
+                    mip_list = (
+                        [str(s) for s in meta_mips if isinstance(s, str)]
+                        if isinstance(meta_mips, list)
+                        else []
+                    )
                     raw_sheets = body.meta.get("sheets") if isinstance(body.meta, dict) else None
-                    sheet_names = [str(x) for x in raw_sheets if isinstance(x, str)] if isinstance(raw_sheets, list) else []
-                    # Re-scan ALL extracted chunks together (catching cross-batch splits) + sheet names + MIP sensitivity labels!
+                    sheet_names = (
+                        [str(x) for x in raw_sheets if isinstance(x, str)]
+                        if isinstance(raw_sheets, list)
+                        else []
+                    )
                     all_chunks = conn.execute(
                         "select heading, text from space_file_chunk where artifact_id = %s order by ord",
                         (artifact_id,),
                     ).fetchall()
-                    # R3-3: Canonical interleaved chunk text helper matching uploads.py & stored_files.py!
                     all_texts = chunk_texts_for_hash(all_chunks)
                     state = "ready" if row["sections"] else "no_text"
                     incomplete_meta = bool(
                         isinstance(body.meta, dict)
-                        and (body.meta.get("no_text") or body.meta.get("truncated") or body.meta.get("unreadable_pages"))
+                        and (
+                            body.meta.get("no_text")
+                            or body.meta.get("truncated")
+                            or body.meta.get("unreadable_pages")
+                        )
                     )
                     was_ready = (art.get("classification_state") or "") == "ready"
                     complete_read = state == "ready" and not incomplete_meta
                     try:
-                        # Only promote classification_state to 'ready' when full text was actually extracted AND permitted (P2-H5, P2-N6).
-                        # Unreadable/no_text/truncated initial reads stay uploader-only ('failed'). If re-reading an already-'ready'
-                        # file finds no text/truncation WITHOUT discovering unpermitted labels, keep it 'ready' (P2-N7).
                         new_labels, changed, ep_permitted = reclassify_artifact_content(
                             conn,
                             art,
@@ -353,10 +374,9 @@ def build_file_text_router(db: Database) -> APIRouter:
                                 (artifact_id,),
                             )
                     except HTTPException:
-                        # Unmapped MIP sensitivity label discovered during async extraction -> quarantine & fail closed.
-                        # Share fail_file's shared-URI guard so forked copies never lose their underlying bytes (P2-H6).
                         shared = conn.execute(
-                            "select 1 from artifact where uri = %s and artifact_id <> %s limit 1", (art["uri"], artifact_id)
+                            "select 1 from artifact where uri = %s and artifact_id <> %s limit 1",
+                            (art["uri"], artifact_id),
                         ).fetchone()
                         conn.execute("delete from space_file_chunk where artifact_id = %s", (artifact_id,))
                         conn.execute(
@@ -415,9 +435,12 @@ def build_file_text_router(db: Database) -> APIRouter:
             )
             if not again:
                 conn.execute("delete from space_file_chunk where artifact_id = %s", (artifact_id,))
-                conn.execute("update file_text set sections = 0, pages_read = 0 where artifact_id = %s", (artifact_id,))
+                conn.execute(
+                    "update file_text set sections = 0, pages_read = 0 where artifact_id = %s", (artifact_id,)
+                )
                 shared = conn.execute(
-                    "select 1 from artifact where uri = %s and artifact_id <> %s limit 1", (art["uri"], artifact_id)
+                    "select 1 from artifact where uri = %s and artifact_id <> %s limit 1",
+                    (art["uri"], artifact_id),
                 ).fetchone()
                 if body.discard:
                     conn.execute(
@@ -425,7 +448,6 @@ def build_file_text_router(db: Database) -> APIRouter:
                         (artifact_id,),
                     )
                 elif (art.get("classification_state") or "") != "ready":
-                    # P2-N7: Do not downgrade an already-'ready' file to 'failed' on a transient re-read failure.
                     conn.execute(
                         "update artifact set classification_state = 'failed' where artifact_id = %s",
                         (artifact_id,),
@@ -442,9 +464,10 @@ def build_file_text_router(db: Database) -> APIRouter:
                 return {"state": "failed", "delete_bytes": body.discard and not shared}
             return {"state": "waiting", "delete_bytes": False}
 
-    # ---------------------------------------------------------------- reading a file's text
     @router.get("/v1/spaces/{space_id}/uploads/{artifact_id}/scanned-pages")
-    def scanned_pages(space_id: str, artifact_id: str, viewer: str, page: int | None = None, _=EdgeOrCoreCaller) -> dict:
+    def scanned_pages(
+        space_id: str, artifact_id: str, viewer: str, page: int | None = None, _=EdgeOrCoreCaller
+    ) -> dict:
         """Which pages were read from a picture, and with ``page`` where that page's lines are."""
         with db.tx() as conn:
             readable_file(conn, _space(conn, space_id), artifact_id, viewer)
@@ -478,7 +501,7 @@ def build_file_text_router(db: Database) -> APIRouter:
             found: list[dict] = []
             start = max(0, from_ord or 0)
             if find and find.strip():
-                needle = " ".join(find.replace("\x00", "").split())[:200]  # a table's columns are any number of spaces apart
+                needle = " ".join(find.replace("\x00", "").split())[:200]
                 pattern = needle.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
                 found = conn.execute(
                     """select ord, page, heading from space_file_chunk
@@ -490,7 +513,8 @@ def build_file_text_router(db: Database) -> APIRouter:
                 start = max(0, (after or found)[0]["ord"] - 1) if found else start
             elif page is not None:
                 first = conn.execute(
-                    "select min(ord) as o from space_file_chunk where artifact_id = %s and page >= %s", (artifact_id, page)
+                    "select min(ord) as o from space_file_chunk where artifact_id = %s and page >= %s",
+                    (artifact_id, page),
                 ).fetchone()
                 start = first["o"] if first["o"] is not None else start
             if before_ord is not None:
@@ -530,11 +554,12 @@ def build_file_text_router(db: Database) -> APIRouter:
         with db.tx() as conn:
             space = _space(conn, space_id)
             art = readable_file(conn, space, artifact_id, body.viewer)
-            # P2-N7: Only the uploader can queue a re-read so other members cannot hide someone else's file.
             if art.get("uploaded_by") != body.viewer:
                 raise HTTPException(403, "Only the uploader can re-read this file.")
             if not art["uploaded_by"] or not art["uri"]:
-                raise HTTPException(409, "This file wasn't kept, so it can't be read again. Upload it again instead.")
+                raise HTTPException(
+                    409, "This file wasn't kept, so it can't be read again. Upload it again instead."
+                )
             conn.execute(
                 """insert into file_text (artifact_id, space_id) values (%s, %s)
                    on conflict (artifact_id) do update

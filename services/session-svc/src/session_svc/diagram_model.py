@@ -37,12 +37,13 @@ VALID_ELEMENT_TYPES = frozenset(
 )
 VALID_FILL_STYLES = frozenset({"solid", "hachure", "cross-hatch"})
 VALID_STROKE_STYLES = frozenset({"solid", "dashed", "dotted"})
-VALID_ARROWHEADS = frozenset({None, "arrow", "bar", "dot", "triangle", "diamond", "crowfoot_one", "crowfoot_many"})
+VALID_ARROWHEADS = frozenset(
+    {None, "arrow", "bar", "dot", "triangle", "diamond", "crowfoot_one", "crowfoot_many"}
+)
 VALID_LAYOUTS = frozenset({"lr", "tb", "grid", "none"})
 VALID_TEXT_ALIGNS = frozenset({"left", "center", "right"})
 VALID_VERTICAL_ALIGNS = frozenset({"top", "middle", "bottom"})
 
-# Cohesive light-friendly semantic palette (background, stroke) for clean agent diagrams.
 COLOR_PALETTE: dict[str, tuple[str, str]] = {
     "blue": ("#dbeafe", "#1d4ed8"),
     "sky": ("#e0f2fe", "#0369a1"),
@@ -69,10 +70,8 @@ _SAFE_ID_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,80}$")
 _SAFE_INDEX_RE = re.compile(r"^[A-Za-z0-9]{1,64}$")
 _SAFE_REL_LINK_RE = re.compile(r"^/[A-Za-z0-9._~/?#=&%-]{0,512}$")
 
-# Base-62 digits matching `fractional-indexing` (used by Excalidraw's `syncInvalidIndices`).
 _B62 = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
 
-# Font family IDs in Excalidraw: 5 = Excalifont (hand-drawn), 6 = Nunito, 7 = Lilita, 8 = Comic Shanns, 1 = Virgil, 2 = Helvetica, 3 = Cascadia
 DEFAULT_FONT_FAMILY = 5
 FONT_FAMILIES: dict[str, int] = {
     "hand": 5,
@@ -140,8 +139,7 @@ def fractional_index(seq: int) -> str:
 
 def assign_missing_indices(elements: list[dict[str, Any]]) -> None:
     """Ensure every element has a valid, strictly increasing Excalidraw fractional index while preserving z-order (M7, N5)."""
-    # Preserve existing z-order: elements that already carry valid fractional indices keep their relative index order
-    # even if live ops appended them out of array order (e.g., after a human "Send to back").
+
     def _sort_key(pair: tuple[int, dict[str, Any]]) -> tuple[int, str, int]:
         pos, el = pair
         idx = el.get("index")
@@ -156,7 +154,11 @@ def assign_missing_indices(elements: list[dict[str, Any]]) -> None:
     all_good = True
     for el in elements:
         idx = el.get("index")
-        if not isinstance(idx, str) or not _SAFE_INDEX_RE.fullmatch(idx) or (prev is not None and idx <= prev):
+        if (
+            not isinstance(idx, str)
+            or not _SAFE_INDEX_RE.fullmatch(idx)
+            or (prev is not None and idx <= prev)
+        ):
             all_good = False
             break
         prev = idx
@@ -197,7 +199,6 @@ def validate_diagram_payload(*values: Any, max_depth: int = 32, max_bytes: int =
                 stack.append((v, nd))
         elif isinstance(cur, (list, tuple)):
             nd = depth + 1
-            # Fast-path dense numeric coordinate arrays ([x, y] pairs) without blowing up traversal overhead.
             for item in cur:
                 if isinstance(item, (int, float)) and not isinstance(item, bool):
                     if isinstance(item, float) and not math.isfinite(item):
@@ -426,7 +427,9 @@ def _make_bound_text(
     return el
 
 
-def _border_point(shape: dict[str, Any], target_cx: float, target_cy: float, gap: float = 4.0) -> tuple[float, float]:
+def _border_point(
+    shape: dict[str, Any], target_cx: float, target_cy: float, gap: float = 4.0
+) -> tuple[float, float]:
     """Compute an anchor point on a shape's perimeter facing `(target_cx, target_cy)`."""
     x = float(shape.get("x", 0.0))
     y = float(shape.get("y", 0.0))
@@ -496,7 +499,6 @@ def _auto_layout_nodes(
             pos[nid] = (round(80.0 + c * col_w + (col_w - 84.0 - w) / 2.0, 1), round(80.0 + r * row_h, 1))
         return pos
 
-    # Topological layering via Kahn's algorithm; cycles broken deterministically via first unvisited node.
     adj: dict[str, list[str]] = defaultdict(list)
     indeg: dict[str, int] = {nid: 0 for nid in ids}
     for e in edge_specs:
@@ -551,7 +553,7 @@ def _auto_layout_nodes(
                 pos[nid] = (round(x_cursor, 1), round(y_cursor + (row_h - h) / 2.0, 1))
                 x_cursor += w + gap_secondary
             y_cursor += row_h + gap_primary
-    else:  # default "lr"
+    else:
         x_cursor = 80.0
         for l_idx in sorted(by_layer):
             col = by_layer[l_idx]
@@ -695,7 +697,9 @@ def sanitize_raw_element(raw: Any, *, idx: int = 0) -> dict[str, Any] | None:
         "roundness": _sanitize_roundness(raw.get("roundness")),
         "seed": int(_num(raw.get("seed"), float(_stable_int(el_id, "sd")), lo=0.0, hi=2_147_483_647.0)),
         "version": max(1, int(_num(raw.get("version"), 1.0, lo=1.0, hi=2_000_000_000.0))),
-        "versionNonce": int(_num(raw.get("versionNonce"), float(_stable_int(el_id, "vn")), lo=0.0, hi=2_147_483_647.0)),
+        "versionNonce": int(
+            _num(raw.get("versionNonce"), float(_stable_int(el_id, "vn")), lo=0.0, hi=2_147_483_647.0)
+        ),
         "isDeleted": bool(raw.get("isDeleted", False)),
         "boundElements": bound_elements,
         "updated": int(_num(raw.get("updated"), 1.0, lo=0.0, hi=1e15)),
@@ -717,7 +721,9 @@ def sanitize_raw_element(raw: Any, *, idx: int = 0) -> dict[str, Any] | None:
                 "fontSize": _num(raw.get("fontSize"), 18.0, lo=8.0, hi=160.0),
                 "fontFamily": _resolve_font_family(raw.get("fontFamily")),
                 "textAlign": raw["textAlign"] if raw.get("textAlign") in VALID_TEXT_ALIGNS else "left",
-                "verticalAlign": raw["verticalAlign"] if raw.get("verticalAlign") in VALID_VERTICAL_ALIGNS else "top",
+                "verticalAlign": raw["verticalAlign"]
+                if raw.get("verticalAlign") in VALID_VERTICAL_ALIGNS
+                else "top",
                 "containerId": cid,
                 "autoResize": bool(raw.get("autoResize", True)),
                 "lineHeight": _num(raw.get("lineHeight"), 1.25, lo=0.8, hi=3.0),
@@ -738,7 +744,6 @@ def sanitize_raw_element(raw: Any, *, idx: int = 0) -> dict[str, Any] | None:
         if el_type == "freedraw":
             pres = raw.get("pressures")
             if isinstance(pres, list):
-                # Keep pressures strictly aligned to points length (fixes L3).
                 el["pressures"] = [_num(v, 0.5, lo=0.0, hi=1.0) for v in pres[: len(el["points"])]]
             else:
                 el["pressures"] = []
@@ -747,9 +752,13 @@ def sanitize_raw_element(raw: Any, *, idx: int = 0) -> dict[str, Any] | None:
             el["lastCommittedPoint"] = None
             el["startBinding"] = _sanitize_binding(raw.get("startBinding"))
             el["endBinding"] = _sanitize_binding(raw.get("endBinding"))
-            el["startArrowhead"] = raw.get("startArrowhead") if raw.get("startArrowhead") in VALID_ARROWHEADS else None
+            el["startArrowhead"] = (
+                raw.get("startArrowhead") if raw.get("startArrowhead") in VALID_ARROWHEADS else None
+            )
             default_end = "arrow" if el_type == "arrow" else None
-            el["endArrowhead"] = raw.get("endArrowhead") if raw.get("endArrowhead") in VALID_ARROWHEADS else default_end
+            el["endArrowhead"] = (
+                raw.get("endArrowhead") if raw.get("endArrowhead") in VALID_ARROWHEADS else default_end
+            )
             if el_type == "arrow" and isinstance(raw.get("elbowed"), bool):
                 el["elbowed"] = raw["elbowed"]
             if el_type == "line" and isinstance(raw.get("polygon"), bool):
@@ -838,8 +847,12 @@ def compile_semantic_spec(
             nid = _clean_id(None, "node", used_ids)
             seen_node_ids.add(nid)
 
-        label = str(n.get("label") if n.get("label") is not None else n.get("text") or "").strip()[:MAX_TEXT_LEN]
-        font_size = _num(n.get("fontSize") or n.get("font_size"), 18.0 if ntype != "text" else 20.0, lo=10.0, hi=96.0)
+        label = str(n.get("label") if n.get("label") is not None else n.get("text") or "").strip()[
+            :MAX_TEXT_LEN
+        ]
+        font_size = _num(
+            n.get("fontSize") or n.get("font_size"), 18.0 if ntype != "text" else 20.0, lo=10.0, hi=96.0
+        )
         auto_w, auto_h = _auto_shape_size(ntype, label or nid, font_size)
         w = _num(n.get("width"), auto_w, lo=24.0, hi=4000.0) if n.get("width") is not None else auto_w
         h = _num(n.get("height"), auto_h, lo=20.0, hi=4000.0) if n.get("height") is not None else auto_h
@@ -945,7 +958,9 @@ def compile_semantic_spec(
                     "text": txt,
                     "fontSize": n["fontSize"],
                     "fontFamily": font_family,
-                    "textAlign": str(n.get("textAlign") or "left") if n.get("textAlign") in VALID_TEXT_ALIGNS else "left",
+                    "textAlign": str(n.get("textAlign") or "left")
+                    if n.get("textAlign") in VALID_TEXT_ALIGNS
+                    else "left",
                     "verticalAlign": "top",
                     "containerId": None,
                     "originalText": txt,
@@ -1127,7 +1142,9 @@ def normalize_document(
     edges = raw_doc.get("edges")
     raw_elements = raw_doc.get("elements")
     layout = str(raw_doc.get("layout") or "lr")
-    app_state = raw_doc.get("appState") if isinstance(raw_doc.get("appState"), dict) else raw_doc.get("app_state")
+    app_state = (
+        raw_doc.get("appState") if isinstance(raw_doc.get("appState"), dict) else raw_doc.get("app_state")
+    )
 
     if nodes is not None or edges is not None:
         doc = compile_semantic_spec(
@@ -1203,7 +1220,9 @@ def reconcile_elements_with_sync(
     - Bounds tombstone retention so live edits never exhaust MAX_ELEMENTS (M12).
     """
     merged: list[dict[str, Any]] = base if in_place else [deepcopy(e) for e in base]
-    index_by_id: dict[str, int] = {e["id"]: i for i, e in enumerate(merged) if isinstance(e, dict) and e.get("id")}
+    index_by_id: dict[str, int] = {
+        e["id"]: i for i, e in enumerate(merged) if isinstance(e, dict) and e.get("id")
+    }
     active_count = sum(1 for e in merged if not e.get("isDeleted"))
     tombstone_count = len(merged) - active_count
     changed: list[dict[str, Any]] = []
@@ -1216,7 +1235,6 @@ def reconcile_elements_with_sync(
         orig_version = el["version"]
         eid = el["id"]
         if eid not in index_by_id:
-            # N6: Ignore tombstones for elements that don't exist on the server.
             if el.get("isDeleted"):
                 continue
             clamped = False
@@ -1255,10 +1273,8 @@ def reconcile_elements_with_sync(
                 if clamped or el["version"] != orig_version:
                     sync_back.append(el)
             elif (orig_version, int(el.get("versionNonce", 0))) != (cur_v, int(cur.get("versionNonce", 0))):
-                # N3: Sender had a stale or clamped losing version — send back the authoritative winner so sender converges.
                 sync_back.append(cur)
 
-    # Trim oldest tombstones if live tombstones grow past cap.
     if tombstone_count > MAX_LIVE_TOMBSTONES:
         excess = tombstone_count - MAX_LIVE_TOMBSTONES
         kept: list[dict[str, Any]] = []
@@ -1288,7 +1304,9 @@ def reconcile_elements(
 
 def _bump_version(el: dict[str, Any]) -> None:
     el["version"] = int(el.get("version", 1)) + 1
-    el["versionNonce"] = _stable_int(el["id"], f"bump-{el['version']}-{el.get('x')}-{el.get('y')}-{el.get('text', '')}")
+    el["versionNonce"] = _stable_int(
+        el["id"], f"bump-{el['version']}-{el.get('x')}-{el.get('y')}-{el.get('text', '')}"
+    )
 
 
 def _recompute_bound_arrows(elements: list[dict[str, Any]], moved_ids: set[str]) -> None:
@@ -1374,7 +1392,6 @@ def apply_patch(
                 elements.append(el)
             by_id[eid] = el
 
-    # 1. Remove specified elements (and bound text labels / orphaned arrows) safely.
     if remove_ids:
         to_remove: set[str] = set()
         for rid in remove_ids:
@@ -1391,8 +1408,12 @@ def apply_patch(
                 continue
             sb = el.get("startBinding")
             eb = el.get("endBinding")
-            s_eid = sb.get("elementId") if isinstance(sb, dict) and isinstance(sb.get("elementId"), str) else None
-            e_eid = eb.get("elementId") if isinstance(eb, dict) and isinstance(eb.get("elementId"), str) else None
+            s_eid = (
+                sb.get("elementId") if isinstance(sb, dict) and isinstance(sb.get("elementId"), str) else None
+            )
+            e_eid = (
+                eb.get("elementId") if isinstance(eb, dict) and isinstance(eb.get("elementId"), str) else None
+            )
             if (s_eid and s_eid in to_remove) or (e_eid and e_eid in to_remove):
                 to_remove.add(el["id"])
                 for b in el.get("boundElements") or []:
@@ -1406,7 +1427,6 @@ def apply_patch(
                 for rid in to_remove:
                     _remove_binding_ref(el, rid)
 
-    # 2. Update existing nodes in place (strictly rejecting arrows/lines/freedraw).
     moved_ids: set[str] = set()
     touched_frames: set[str] = set()
     for idx, upd in enumerate(update_nodes or []):
@@ -1435,7 +1455,18 @@ def apply_patch(
         if upd.get("height") is not None:
             target["height"] = _num(upd["height"], target["height"], lo=20.0, hi=4000.0)
             moved_ids.add(nid)
-        if any(k in upd for k in ("color", "backgroundColor", "background_color", "fill", "strokeColor", "stroke_color", "stroke")):
+        if any(
+            k in upd
+            for k in (
+                "color",
+                "backgroundColor",
+                "background_color",
+                "fill",
+                "strokeColor",
+                "stroke_color",
+                "stroke",
+            )
+        ):
             bg, st = _resolve_colors(
                 upd.get("color"),
                 upd.get("backgroundColor") or upd.get("background_color") or upd.get("fill"),
@@ -1506,16 +1537,25 @@ def apply_patch(
                     cand = by_id.get(str(b.get("id") or ""))
                     if cand and not cand.get("isDeleted"):
                         cand["x"] = round(
-                            float(target["x"]) + float(target["width"]) / 2.0 - float(cand.get("width", 40.0)) / 2.0, 2
+                            float(target["x"])
+                            + float(target["width"]) / 2.0
+                            - float(cand.get("width", 40.0)) / 2.0,
+                            2,
                         )
                         cand["y"] = round(
-                            float(target["y"]) + float(target["height"]) / 2.0 - float(cand.get("height", 20.0)) / 2.0, 2
+                            float(target["y"])
+                            + float(target["height"]) / 2.0
+                            - float(cand.get("height", 20.0)) / 2.0,
+                            2,
                         )
                         _bump_version(cand)
         _bump_version(target)
 
-    # 3. Add new nodes (validate frameId and place frame children inside or refit frame).
-    active_boxes = [e for e in elements if not e.get("isDeleted") and not e.get("containerId") and e.get("type") != "arrow"]
+    active_boxes = [
+        e
+        for e in elements
+        if not e.get("isDeleted") and not e.get("containerId") and e.get("type") != "arrow"
+    ]
     base_x = (
         max((float(e.get("x", 0.0)) + float(e.get("width", 0.0)) for e in active_boxes), default=80.0) + 120.0
         if active_boxes
@@ -1540,7 +1580,9 @@ def apply_patch(
                 problems.append(f"add_nodes[{idx}]: invalid id {nid!r}")
                 continue
             if nid in by_id and not by_id[nid].get("isDeleted"):
-                problems.append(f"add_nodes[{idx}]: node id {nid!r} already exists (use update_nodes to modify it)")
+                problems.append(
+                    f"add_nodes[{idx}]: node id {nid!r} already exists (use update_nodes to modify it)"
+                )
                 continue
             used_ids.add(nid)
         else:
@@ -1549,14 +1591,15 @@ def apply_patch(
         if ntype == "frame":
             pending_new_frames.add(nid)
 
-        label = str(n.get("label") if n.get("label") is not None else n.get("text") or "").strip()[:MAX_TEXT_LEN]
+        label = str(n.get("label") if n.get("label") is not None else n.get("text") or "").strip()[
+            :MAX_TEXT_LEN
+        ]
         font_size = _num(n.get("fontSize") or n.get("font_size"), 18.0, lo=10.0, hi=96.0)
         auto_w, auto_h = _auto_shape_size(ntype, label or nid, font_size)
         w = _num(n.get("width"), auto_w, lo=24.0, hi=4000.0) if n.get("width") is not None else auto_w
         h = _num(n.get("height"), auto_h, lo=20.0, hi=4000.0) if n.get("height") is not None else auto_h
         fid = str(n.get("frameId") or n.get("frame_id") or "").strip() or None
 
-        # Place new frame children neatly beside existing children inside that frame if x/y omitted.
         def_x = base_x
         def_y = round(base_y + idx * 116.0, 1)
         if fid and fid in by_id and not by_id[fid].get("isDeleted") and by_id[fid].get("type") == "frame":
@@ -1602,8 +1645,9 @@ def apply_patch(
         elif item["frameId"]:
             touched_frames.add(item["frameId"])
 
-    # Emit new frames before non-frames.
-    for item in [x for x in added_nodes_norm if x["type"] == "frame"] + [x for x in added_nodes_norm if x["type"] != "frame"]:
+    for item in [x for x in added_nodes_norm if x["type"] == "frame"] + [
+        x for x in added_nodes_norm if x["type"] != "frame"
+    ]:
         nid = item["id"]
         ntype = item["type"]
         if ntype == "text":
@@ -1684,15 +1728,15 @@ def apply_patch(
                 _ensure_binding_ref(shape, tid, "text")
                 _put_element(txt_el)
 
-    # Refit any touched frames so newly added or moved children are never clipped by Excalidraw (fixes M14).
     if touched_frames:
-        untouched = {el["id"] for el in elements if el.get("type") == "frame" and el["id"] not in touched_frames}
+        untouched = {
+            el["id"] for el in elements if el.get("type") == "frame" and el["id"] not in touched_frames
+        }
         _fit_frames_to_children(elements, untouched)
         for fid in touched_frames:
             if fid in by_id:
                 _bump_version(by_id[fid])
 
-    # 4. Update existing edges (supports reconnecting `from`/`to` and rejects unknown keys — fixes M14).
     for idx, eu in enumerate(update_edges or []):
         if not isinstance(eu, dict):
             problems.append(f"update_edges[{idx}]: expected an object")
@@ -1709,8 +1753,16 @@ def apply_patch(
         if any(k in eu for k in ("from", "source", "to", "target")):
             old_sb = arrow.get("startBinding")
             old_eb = arrow.get("endBinding")
-            old_src_id = old_sb.get("elementId") if isinstance(old_sb, dict) and isinstance(old_sb.get("elementId"), str) else None
-            old_dst_id = old_eb.get("elementId") if isinstance(old_eb, dict) and isinstance(old_eb.get("elementId"), str) else None
+            old_src_id = (
+                old_sb.get("elementId")
+                if isinstance(old_sb, dict) and isinstance(old_sb.get("elementId"), str)
+                else None
+            )
+            old_dst_id = (
+                old_eb.get("elementId")
+                if isinstance(old_eb, dict) and isinstance(old_eb.get("elementId"), str)
+                else None
+            )
             new_src_id = str(eu.get("from") or eu.get("source") or old_src_id or "").strip()
             new_dst_id = str(eu.get("to") or eu.get("target") or old_dst_id or "").strip()
             src = by_id.get(new_src_id)
@@ -1783,7 +1835,6 @@ def apply_patch(
                 _put_element(txt_el)
         _bump_version(arrow)
 
-    # 5. Add new edges.
     for idx, e in enumerate(add_edges or []):
         if not isinstance(e, dict):
             problems.append(f"add_edges[{idx}]: expected an object")
@@ -1812,7 +1863,9 @@ def apply_patch(
         else:
             eid = _clean_id(None, "edge", used_ids)
         sx, sy, aw, ah, pts = _route_arrow_geometry(src, dst)
-        _, st = _resolve_colors(e.get("color"), None, e.get("strokeColor") or e.get("stroke"), default_stroke="#334155")
+        _, st = _resolve_colors(
+            e.get("color"), None, e.get("strokeColor") or e.get("stroke"), default_stroke="#334155"
+        )
         stroke_style = str(e.get("strokeStyle") or "solid").strip().lower()
         arrow = _base_element(
             el_id=eid,
@@ -1832,8 +1885,12 @@ def apply_patch(
                 "lastCommittedPoint": None,
                 "startBinding": {"elementId": src["id"], "focus": 0, "gap": 5},
                 "endBinding": {"elementId": dst["id"], "focus": 0, "gap": 5},
-                "startArrowhead": e.get("startArrowhead") if e.get("startArrowhead") in VALID_ARROWHEADS else None,
-                "endArrowhead": e.get("endArrowhead") if e.get("endArrowhead") in VALID_ARROWHEADS else "arrow",
+                "startArrowhead": e.get("startArrowhead")
+                if e.get("startArrowhead") in VALID_ARROWHEADS
+                else None,
+                "endArrowhead": e.get("endArrowhead")
+                if e.get("endArrowhead") in VALID_ARROWHEADS
+                else "arrow",
             }
         )
         _ensure_binding_ref(src, eid, "arrow")
@@ -1862,7 +1919,6 @@ def apply_patch(
     if moved_ids:
         _recompute_bound_arrows(elements, moved_ids)
 
-    # Strip tombstones before persisting the new version so deleted elements don't accumulate toward MAX_ELEMENTS (M12).
     active_elements = [e for e in elements if not e.get("isDeleted")]
     if len(active_elements) > MAX_ELEMENTS:
         raise DiagramProblems([f"updated diagram has {len(active_elements)} elements (limit {MAX_ELEMENTS})"])
@@ -1908,7 +1964,9 @@ def summarize_semantic(doc: dict[str, Any]) -> dict[str, Any]:
                 }
             )
         elif etype in ("rectangle", "ellipse", "diamond", "text"):
-            label = str(e.get("text") or "").strip() if etype == "text" else text_by_container.get(e["id"], "")
+            label = (
+                str(e.get("text") or "").strip() if etype == "text" else text_by_container.get(e["id"], "")
+            )
             entry: dict[str, Any] = {
                 "id": e["id"],
                 "type": etype,
@@ -1955,7 +2013,7 @@ def summarize_semantic(doc: dict[str, Any]) -> dict[str, Any]:
 def build_preview(doc: dict[str, Any], *, max_items: int = 80) -> list[dict[str, Any]]:
     """Build a compact schematic preview stored in `meta.preview` so feed cards render thumbnails without `inline_content` (fixes L5)."""
     out: list[dict[str, Any]] = []
-    for el in (doc.get("elements") or []):
+    for el in doc.get("elements") or []:
         if not isinstance(el, dict) or el.get("isDeleted") or el.get("type") == "freedraw":
             continue
         item: dict[str, Any] = {
@@ -2059,11 +2117,9 @@ def dlp_scan_corpus(
     if elements is not None:
         _collect_strings(elements, include_text_concat=True)
         out.append(json.dumps(elements, ensure_ascii=False, separators=(",", ":")))
-    # Catch secrets split across multiple text elements (adjacent AND non-adjacent with decoy boxes in between — H1).
     if len(el_texts) > 1:
         out.append(" ".join(el_texts))
         out.append("".join(el_texts))
-        # Deduplicate short fragments and check ordered pairs so a decoy element between halves cannot evade DLP.
         short_frags: list[str] = []
         seen_frag: set[str] = set()
         for t in el_texts:
@@ -2082,8 +2138,6 @@ def dlp_scan_corpus(
             out.append("\n".join(pairs))
     return out
 
-
-# ------------------------------------------------------------------ Built-in starter templates
 
 _TEMPLATES: list[dict[str, Any]] = [
     {
@@ -2106,9 +2160,19 @@ _TEMPLATES: list[dict[str, Any]] = [
                 {"id": "clients", "type": "rectangle", "label": "Web & Mobile\nClients", "color": "blue"},
                 {"id": "edge", "type": "rectangle", "label": "Edge API &\nAuth Gateway", "color": "indigo"},
                 {"id": "core", "type": "rectangle", "label": "Core Control\nPlane", "color": "green"},
-                {"id": "workers", "type": "rectangle", "label": "Async Workers &\nAgent Runtime", "color": "purple"},
+                {
+                    "id": "workers",
+                    "type": "rectangle",
+                    "label": "Async Workers &\nAgent Runtime",
+                    "color": "purple",
+                },
                 {"id": "db", "type": "ellipse", "label": "PostgreSQL\n(RLS + Audit)", "color": "amber"},
-                {"id": "storage", "type": "ellipse", "label": "Object Storage\n(Artifacts)", "color": "slate"},
+                {
+                    "id": "storage",
+                    "type": "ellipse",
+                    "label": "Object Storage\n(Artifacts)",
+                    "color": "slate",
+                },
             ],
             "edges": [
                 {"from": "clients", "to": "edge", "label": "HTTPS / WS"},
@@ -2131,7 +2195,12 @@ _TEMPLATES: list[dict[str, Any]] = [
             "layout": "lr",
             "nodes": [
                 {"id": "intake", "type": "ellipse", "label": "Draft Proposal", "color": "blue"},
-                {"id": "review", "type": "rectangle", "label": "Desk Review &\nEvidence Check", "color": "slate"},
+                {
+                    "id": "review",
+                    "type": "rectangle",
+                    "label": "Desk Review &\nEvidence Check",
+                    "color": "slate",
+                },
                 {"id": "gate", "type": "diamond", "label": "Policy &\nRisk Pass?", "color": "amber"},
                 {"id": "escalate", "type": "rectangle", "label": "Compliance\nSign-Off", "color": "rose"},
                 {"id": "approved", "type": "ellipse", "label": "Approved &\nPublished", "color": "green"},
@@ -2155,11 +2224,26 @@ _TEMPLATES: list[dict[str, Any]] = [
             "description": "Parent HoldCo, OpCo subsidiaries, and debt waterfall.",
             "layout": "tb",
             "nodes": [
-                {"id": "sponsor", "type": "rectangle", "label": "Equity Sponsor /\nShareholders", "color": "slate"},
-                {"id": "holdco", "type": "rectangle", "label": "TopCo / HoldCo\n(Unsecured Notes)", "color": "amber"},
+                {
+                    "id": "sponsor",
+                    "type": "rectangle",
+                    "label": "Equity Sponsor /\nShareholders",
+                    "color": "slate",
+                },
+                {
+                    "id": "holdco",
+                    "type": "rectangle",
+                    "label": "TopCo / HoldCo\n(Unsecured Notes)",
+                    "color": "amber",
+                },
                 {"id": "opco_us", "type": "rectangle", "label": "US OpCo\n(Senior Secured)", "color": "blue"},
                 {"id": "opco_eu", "type": "rectangle", "label": "EU OpCo\n(Guarantor)", "color": "blue"},
-                {"id": "revolver", "type": "ellipse", "label": "Revolving Credit\nFacility", "color": "green"},
+                {
+                    "id": "revolver",
+                    "type": "ellipse",
+                    "label": "Revolving Credit\nFacility",
+                    "color": "green",
+                },
             ],
             "edges": [
                 {"from": "sponsor", "to": "holdco", "label": "100% Equity"},

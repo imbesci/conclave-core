@@ -46,15 +46,21 @@ MOST_BARS = 12
 NUMBERS = {f["field"] for f in FIELDS if f["type"] == "number"}
 NAMES = {f["field"]: f["label"] for f in FIELDS}
 KIND_NAMES = {k["kind"]: k["label"] for k in KINDS}
-OPS = {"sum": "", "avg": "Average", "weighted_avg": "Weighted average", "min": "Lowest", "max": "Highest", "median": "Median",
-       "count_distinct": "Different"}  # fmt: skip
+OPS = {
+    "sum": "",
+    "avg": "Average",
+    "weighted_avg": "Weighted average",
+    "min": "Lowest",
+    "max": "Highest",
+    "median": "Median",
+    "count_distinct": "Different",
+}
 
 
 class CantKeep(ValueError):
     """Why a question can't be a widget, in words for a person or an agent."""
 
 
-# ------------------------------------------------------------------ what a question may name
 def check_fields(q: WidgetQuery) -> None:
     """The same rules the warehouse has, so a widget that can never load is refused with a reason when it is made."""
 
@@ -80,17 +86,32 @@ def check_fields(q: WidgetQuery) -> None:
         known(f.field, "A filter")
     for r in q.ratios:
         if {r.numerator, r.denominator} - names:
-            raise CantKeep(f"The ratio {r.name!r} has to be of two of the measures: {', '.join(sorted(names))}.")
+            raise CantKeep(
+                f"The ratio {r.name!r} has to be of two of the measures: {', '.join(sorted(names))}."
+            )
     if set(q.share_of_total) - names:
         raise CantKeep(f"share_of_total has to name measures: {', '.join(sorted(names))}.")
     figures = names | {r.name for r in q.ratios} | {f"{s}_share" for s in q.share_of_total}
-    if len(figures) != len(q.measures) + len(q.ratios) + len(q.share_of_total) or figures & {*q.group_by, "period", "row_count"}:
+    if len(figures) != len(q.measures) + len(q.ratios) + len(q.share_of_total) or figures & {
+        *q.group_by,
+        "period",
+        "row_count",
+    }:
         raise CantKeep("Each column needs a name of its own.")
     if q.compare_days:
-        figures |= {f"{m}_{end}" for m in names | {r.name for r in q.ratios} for end in ("prior", "change", "pct_change")}
+        figures |= {
+            f"{m}_{end}"
+            for m in names | {r.name for r in q.ratios}
+            for end in ("prior", "change", "pct_change")
+        }
     if wrong := {h.measure for h in q.having} - figures:
         raise CantKeep(f"having names no such figure: {', '.join(sorted(wrong))}.")
-    if wrong := {s.field for s in q.sort_by} - figures - set(q.group_by) - ({"period"} if q.series_by else set()):
+    if (
+        wrong := {s.field for s in q.sort_by}
+        - figures
+        - set(q.group_by)
+        - ({"period"} if q.series_by else set())
+    ):
         raise CantKeep(f"sort_by names no such column: {', '.join(sorted(wrong))}.")
 
 
@@ -105,7 +126,6 @@ def label_of(q: WidgetQuery, column: str) -> str:
     return f"{OPS[m.op]} {name if name == 'P&L' else name.lower()}" if OPS[m.op] else name
 
 
-# ------------------------------------------------------------------ from an answer
 def _date(text: str) -> date:
     return date.fromisoformat(text.strip())
 
@@ -117,14 +137,18 @@ def draft_from(evidence: dict[str, Any], read_at: datetime) -> dict[str, Any]:
     today = read_at.astimezone(UTC).date()
     on = _date(asked.pop("as_of")) if asked.get("as_of") else today
     if on < today:
-        notes.append(f"The answer was about {on.isoformat()}. This shows the latest figures, and keeps up with them.")
+        notes.append(
+            f"The answer was about {on.isoformat()}. This shows the latest figures, and keeps up with them."
+        )
 
     since, until = asked.pop("start_date", None), asked.pop("end_date", None)
     if asked.get("series_by"):
         end = _date(until) if until else today
         asked["last_days"] = min(max((end - _date(since)).days, 1), 1100) if since else 365
         if since and end < today:
-            notes.append(f"The answer covered {since} to {until}. This covers the same length of time up to today.")
+            notes.append(
+                f"The answer covered {since} to {until}. This covers the same length of time up to today."
+            )
         elif not since:
             notes.append("This covers the last year.")
     if earlier := asked.pop("compare_to", None):
@@ -143,7 +167,10 @@ def draft_from(evidence: dict[str, Any], read_at: datetime) -> dict[str, Any]:
             raise CantKeep("It works out a ratio in a way that a widget can't.")
         if times == 100:
             percent.append(r["name"])
-            if any(h["measure"] in (r["name"], f"{r['name']}_prior", f"{r['name']}_change") for h in asked.get("having", [])):
+            if any(
+                h["measure"] in (r["name"], f"{r['name']}_prior", f"{r['name']}_change")
+                for h in asked.get("having", [])
+            ):
                 raise CantKeep("It leaves out results by a percentage, which a widget can't do.")
         ratios.append({k: v for k, v in r.items() if k != "multiply_by"})
     if ratios:
@@ -152,18 +179,28 @@ def draft_from(evidence: dict[str, Any], read_at: datetime) -> dict[str, Any]:
 
     if len(asked.get("group_by", [])) > 2:
         raise CantKeep("It splits the figures by more than two things, which doesn't fit on a widget.")
-    if len(asked["measures"]) > 6 or len(asked.get("filters", [])) > 10 or len(ratios) > 4 or len(asked.get("having", [])) > 4:
+    if (
+        len(asked["measures"]) > 6
+        or len(asked.get("filters", [])) > 10
+        or len(ratios) > 4
+        or len(asked.get("having", [])) > 4
+    ):
         raise CantKeep("It has more figures or conditions than fit on a widget.")
     try:
         q = WidgetQuery.model_validate(asked)
     except ValidationError:
         raise CantKeep("It asks for something that a widget can't show.") from None
     check_fields(q)
-    # What is used of a limit is a share, whatever the run called it.
     fields = {m.name: m.field for m in q.measures if m.op == "sum"}
-    percent += [r.name for r in q.ratios if (fields.get(r.numerator), fields.get(r.denominator)) == ("exposure", "limit")]
+    percent += [
+        r.name
+        for r in q.ratios
+        if (fields.get(r.numerator), fields.get(r.denominator)) == ("exposure", "limit")
+    ]
 
-    figures = [r.name for r in q.ratios] + [m.name for m in q.measures] + [f"{s}_share" for s in q.share_of_total]
+    figures = (
+        [r.name for r in q.ratios] + [m.name for m in q.measures] + [f"{s}_share" for s in q.share_of_total]
+    )
     value = q.sort_by[0].field if q.sort_by and q.sort_by[0].field in figures else q.measures[0].name
     one = len(figures) == 1
     if q.series_by:
@@ -175,7 +212,9 @@ def draft_from(evidence: dict[str, Any], read_at: datetime) -> dict[str, Any]:
         block, size = "bar", "m"
     else:
         block, size = "table", "m"
-    labels = {name: label_of(q, name) for name in [*(m.name for m in q.measures), *(r.name for r in q.ratios)]}
+    labels = {
+        name: label_of(q, name) for name in [*(m.name for m in q.measures), *(r.name for r in q.ratios)]
+    }
     title = labels.get(value) or label_of(q, value)
     if title == "Records":
         title = KIND_NAMES[q.kind]
@@ -183,12 +222,18 @@ def draft_from(evidence: dict[str, Any], read_at: datetime) -> dict[str, Any]:
         title += " by " + " and ".join(NAMES[g].lower() for g in q.group_by)
     if q.series_by:
         title += " over time"
-    spec = WidgetSpec(type="data", block=block, query=q, value=value, labels=labels, percent=sorted(set(percent)))  # type: ignore[arg-type]
-    return {"title": title[:80], "spec": spec.model_dump(exclude_none=True, exclude_defaults=True) | {"type": "data"},
-            "size": size, "refresh_minutes": 15, "notes": notes}  # fmt: skip
+    spec = WidgetSpec(
+        type="data", block=block, query=q, value=value, labels=labels, percent=sorted(set(percent))
+    )
+    return {
+        "title": title[:80],
+        "spec": spec.model_dump(exclude_none=True, exclude_defaults=True) | {"type": "data"},
+        "size": size,
+        "refresh_minutes": 15,
+        "notes": notes,
+    }
 
 
-# ------------------------------------------------------------------ bodies
 class DraftsIn(BaseModel):
     """The questions behind an answer, or the one named."""
 
@@ -235,7 +280,7 @@ def _agent_spec(body: _Agent, was: dict[str, Any] | None = None) -> WidgetSpec:
     kept = {k: v for k, v in (was or {}).items() if k == "block" or not body.query}
     try:
         spec = WidgetSpec.model_validate({**kept, **given, "type": "data"})
-        assert spec.query  # a data widget has one
+        assert spec.query
         check_fields(spec.query)
     except ValidationError as exc:
         raise HTTPException(422, str(exc.errors()[0]["msg"]).removeprefix("Value error, ")) from None
@@ -244,7 +289,14 @@ def _agent_spec(body: _Agent, was: dict[str, Any] | None = None) -> WidgetSpec:
     unknown = {*spec.percent} - spec.columns()
     if unknown:
         raise HTTPException(422, f"percent names no such column: {', '.join(sorted(unknown))}")
-    return spec.model_copy(update={"labels": {**{c: label_of(spec.query, c) for c in spec.columns() if not c.endswith("_share")}, **spec.labels}})
+    return spec.model_copy(
+        update={
+            "labels": {
+                **{c: label_of(spec.query, c) for c in spec.columns() if not c.endswith("_share")},
+                **spec.labels,
+            }
+        }
+    )
 
 
 def _acting(conn, task_id: str, tool: str) -> tuple[dict, dict]:
@@ -261,9 +313,15 @@ def _labels(conn, task: dict, space: dict, title: str | None, spec: WidgetSpec |
     if hit := _scan_inline_dlp(conn, "\n".join(texts)):
         raise HTTPException(400, f"text blocked by data loss prevention policy ({hit})")
     return classify_and_check_room_content(
-        conn, space=space, actor=task["requested_by"], texts=texts, existing_label_ids=_context_label_set(conn, task),
-        enforce_actor=True, enforce_epoch=False, include_space_admission=False,
-    )  # fmt: skip
+        conn,
+        space=space,
+        actor=task["requested_by"],
+        texts=texts,
+        existing_label_ids=_context_label_set(conn, task),
+        enforce_actor=True,
+        enforce_epoch=False,
+        include_space_admission=False,
+    )
 
 
 def _made(widget_id: str) -> dict[str, Any]:
@@ -286,13 +344,19 @@ def build_widget_making_router(db: Database) -> APIRouter:
                     "select root_task_id from task where task_id = coalesce(%s, (select task_id from message where message_id = %s))",
                     (body.task_id, body.message_id),
                 ).fetchone()
-                refs = [s["object_ref"] for s in _task_sources(conn, run["root_task_id"]) if s.get("widget")] if run else []
+                refs = (
+                    [s["object_ref"] for s in _task_sources(conn, run["root_task_id"]) if s.get("widget")]
+                    if run
+                    else []
+                )
         out = []
         for ref in refs:
             if len(out) == MAX_DRAFTS:
                 break
             try:
-                source = _load_citation_evidence(db, "store1", ref, body.viewer, message_id=body.message_id, task_id=body.task_id)
+                source = _load_citation_evidence(
+                    db, "store1", ref, body.viewer, message_id=body.message_id, task_id=body.task_id
+                )
             except HTTPException:
                 if body.object_ref:
                     raise
@@ -300,7 +364,12 @@ def build_widget_making_router(db: Database) -> APIRouter:
             evidence = source["evidence"]
             about = {"object_ref": ref, "about": str(evidence.get("plain_query") or source["title"])[:400]}
             if not isinstance(evidence.get("query"), dict):
-                out.append({**about, "problem": "This answer is from before widgets could be made from one. Ask again to get one."})
+                out.append(
+                    {
+                        **about,
+                        "problem": "This answer is from before widgets could be made from one. Ask again to get one.",
+                    }
+                )
                 continue
             try:
                 out.append({**about, **draft_from(evidence, source["read_at"])})
@@ -308,22 +377,44 @@ def build_widget_making_router(db: Database) -> APIRouter:
                 out.append({**about, "problem": str(exc)})
         return {"drafts": out}
 
-    # -------------------------------------------------------------- agents
     @router.get("/v1/tasks/{task_id}/widgets")
     def agent_list(task_id: str, _=AgentsOrCoreCaller) -> dict[str, Any]:
         """`widgets.list`: what is on the person's Home. Theirs alone, so not where others would read the answer."""
         with db.tx() as conn:
             task, space = _acting(conn, task_id, "widgets.list")
             if not is_alone(conn, space):
-                raise HTTPException(403, "others are in this session, and Home is private. Ask the person to do this in a session of their own")
+                raise HTTPException(
+                    403,
+                    "others are in this session, and Home is private. Ask the person to do this in a session of their own",
+                )
             owner = task["requested_by"]
             mine = widgets_of(conn, owner, viewer_permitted(conn, owner))
-            log_reads(conn, task, "conclave", [
-                (w["widget_id"], w["label_ids"], {"kind": "widget", "title": w["title"], "private_to_owner": owner}) for w in mine if w["label_ids"]
-            ])  # fmt: skip
-            return {"widgets": [
-                {"widget_id": w["widget_id"], "title": w["title"], "size": w["size"], "refresh_minutes": w["refresh_minutes"], **w["spec"]} for w in mine
-            ]}  # fmt: skip
+            log_reads(
+                conn,
+                task,
+                "conclave",
+                [
+                    (
+                        w["widget_id"],
+                        w["label_ids"],
+                        {"kind": "widget", "title": w["title"], "private_to_owner": owner},
+                    )
+                    for w in mine
+                    if w["label_ids"]
+                ],
+            )
+            return {
+                "widgets": [
+                    {
+                        "widget_id": w["widget_id"],
+                        "title": w["title"],
+                        "size": w["size"],
+                        "refresh_minutes": w["refresh_minutes"],
+                        **w["spec"],
+                    }
+                    for w in mine
+                ]
+            }
 
     @router.post("/v1/tasks/{task_id}/widgets", status_code=201)
     def agent_add(task_id: str, body: AgentWidgetIn, _=AgentsOrCoreCaller) -> dict[str, Any]:
@@ -331,24 +422,45 @@ def build_widget_making_router(db: Database) -> APIRouter:
         with db.tx() as conn:
             task, space = _acting(conn, task_id, "widgets.add")
             spec = _agent_spec(body)
-            return _made(add_widget(
-                conn, task["requested_by"], title=body.title, spec=spec, size=body.size, refresh_minutes=body.refresh_minutes,
-                label_ids=_labels(conn, task, space, body.title, spec),
-            ))  # fmt: skip
+            return _made(
+                add_widget(
+                    conn,
+                    task["requested_by"],
+                    title=body.title,
+                    spec=spec,
+                    size=body.size,
+                    refresh_minutes=body.refresh_minutes,
+                    label_ids=_labels(conn, task, space, body.title, spec),
+                )
+            )
 
     @router.post("/v1/tasks/{task_id}/widgets/{widget_id}")
-    def agent_change(task_id: str, widget_id: str, body: AgentWidgetPatchIn, _=AgentsOrCoreCaller) -> dict[str, Any]:
+    def agent_change(
+        task_id: str, widget_id: str, body: AgentWidgetPatchIn, _=AgentsOrCoreCaller
+    ) -> dict[str, Any]:
         """`widgets.update`: what is given replaces what the widget has. The rest stays."""
         with db.tx() as conn:
             task, space = _acting(conn, task_id, "widgets.update")
             act_as(conn, task["requested_by"])
             was = _own(conn, widget_id, task["requested_by"])
-            asks = body.model_dump(include={"block", "query", "value", "labels", "percent"}, exclude_none=True)
+            asks = body.model_dump(
+                include={"block", "query", "value", "labels", "percent"}, exclude_none=True
+            )
             if asks and was["spec"]["type"] != "data":
-                raise HTTPException(422, "this widget lists the person's own items, so only its title and size can change")
+                raise HTTPException(
+                    422, "this widget lists the person's own items, so only its title and size can change"
+                )
             spec = _agent_spec(body, was["spec"]) if asks else None
             labels = _labels(conn, task, space, body.title, spec) if spec or body.title else None
-            change_widget(conn, was, title=body.title, spec=spec, size=body.size, refresh_minutes=body.refresh_minutes, label_ids=labels)
+            change_widget(
+                conn,
+                was,
+                title=body.title,
+                spec=spec,
+                size=body.size,
+                refresh_minutes=body.refresh_minutes,
+                label_ids=labels,
+            )
             return _made(widget_id)
 
     return router

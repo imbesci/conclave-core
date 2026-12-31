@@ -81,7 +81,6 @@ def _read_head_anchor() -> dict[str, Any] | None:
     except FileNotFoundError:
         return None
     except Exception as exc:
-        # Distinguish S3 NoSuchKey (no anchor written yet) from genuine S3/network/permission failures (M8).
         code = getattr(exc, "response", {}).get("Error", {}).get("Code")
         if code in ("NoSuchKey", "404"):
             return None
@@ -101,7 +100,7 @@ def _deliver_surveillance(
 ) -> bool:
     webhook = os.environ.get("CONCLAVE_SURVEILLANCE_WEBHOOK_URL", "").strip()
     if not webhook:
-        return False  # leave surveillance_sent=false so configuring a webhook later forwards queued batches
+        return False
     comms = []
     for line in jsonl_bytes.decode("utf-8").splitlines():
         if not line.strip():
@@ -145,7 +144,7 @@ def _retry_unsent_surveillance(db: Database) -> int:
                     "update audit_export set surveillance_sent = true where export_id = %s", row["export_id"]
                 )
                 retried += 1
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:
             log.warning("surveillance retry failed for %s: %s", row["export_id"], exc)
     return retried
 
@@ -159,7 +158,6 @@ def export_audit_batch(db: Database) -> dict[str, Any]:
     space_kinds: dict[str, str] = {}
 
     with db.tx() as conn:
-        # Serialize all concurrent exporters (including on an empty table) so prev_hash can never fork.
         conn.execute("select pg_advisory_xact_lock(%s)", (AUDIT_LOCK_KEY,))
         last_export = conn.execute(
             "select batch_seq, export_id, prev_hash, bundle_hash, s3_uri, to_ts from audit_export order by batch_seq desc limit 1"
@@ -167,9 +165,6 @@ def export_audit_batch(db: Database) -> dict[str, Any]:
         prev_hash = last_export["bundle_hash"] if last_export else GENESIS_HASH
         from_ts = last_export["to_ts"] if last_export else None
 
-        # Verify external WORM head anchor BEFORE extending the chain so RDS truncation cannot be masked (M8).
-        # Pass2-#21: Self-heal if head.json failed to write right after the immediately preceding commit,
-        # provided the anchor matches `last_export["prev_hash"]` AND the WORM blob re-hashes identically.
         prior_anchor = _read_head_anchor()
         if prior_anchor is not None and (
             not last_export
@@ -202,14 +197,13 @@ def export_audit_batch(db: Database) -> dict[str, Any]:
                             "application/json",
                         )
                         healed = True
-                except Exception as exc:  # noqa: BLE001
+                except Exception as exc:
                     log.warning("could not self-heal WORM head anchor: %s", exc)
             if not healed:
                 raise RuntimeError(
                     f"refusing audit export: DB head {prev_hash} disagrees with external WORM anchor {prior_anchor.get('bundle_hash')}"
                 )
         elif prior_anchor is None and last_export is not None and last_export["prev_hash"] == GENESIS_HASH:
-            # First batch committed before initial head.json write succeeded: verify blob & heal.
             try:
                 blob = _read_blob(last_export["s3_uri"])
                 if _chain_hash(GENESIS_HASH, blob) == last_export["bundle_hash"]:
@@ -227,10 +221,9 @@ def export_audit_batch(db: Database) -> dict[str, Any]:
                         ).encode("utf-8"),
                         "application/json",
                     )
-            except Exception as exc:  # noqa: BLE001
+            except Exception as exc:
                 log.warning("could not self-heal initial WORM head anchor: %s", exc)
 
-        # Only export rows whose creating transaction has committed strictly before the oldest active snapshot.
         events = conn.execute(
             """
             select seq, stream, record_id, op, record, recorded_at
@@ -313,7 +306,6 @@ def export_audit_batch(db: Database) -> dict[str, Any]:
             }
             result = {"exported": True, **exported_row}
 
-    # Write the external head anchor ONLY AFTER the DB transaction commits (N5).
     if anchor_to_write is not None:
         _write_blob(
             _head_uri(),
@@ -321,7 +313,6 @@ def export_audit_batch(db: Database) -> dict[str, Any]:
             "application/json",
         )
 
-    # Attempt surveillance delivery for the new batch + retry any prior unsent batches.
     if exported_row is not None:
         sent = False
         try:
@@ -333,7 +324,7 @@ def export_audit_batch(db: Database) -> dict[str, Any]:
                     "update audit_export set surveillance_sent = true where export_id = %s",
                     exported_row["export_id"],
                 )
-        except Exception as exc:  # noqa: BLE001 - kept surveillance_sent=false for next retry
+        except Exception as exc:
             log.warning("surveillance webhook failed for %s (will retry): %s", exported_row["export_id"], exc)
         result["surveillance_sent"] = sent
     _retry_unsent_surveillance(db)
@@ -351,7 +342,7 @@ def verify_audit_chain(db: Database, *, verify_blobs: bool = True) -> dict[str, 
         if verify_blobs:
             try:
                 blob = _read_blob(r["s3_uri"])
-            except Exception as exc:  # noqa: BLE001
+            except Exception as exc:
                 return {
                     "valid": False,
                     "checked": checked,
@@ -401,266 +392,795 @@ def _require_compliance_actor(conn, actor: str | None) -> None:
         raise HTTPException(403, "you need the 'see the audit log' permission")
 
 
-# Firm-wide governance streams that never carry personal or private workspace content.
-_GLOBAL_GOVERNANCE_STREAMS: frozenset[str] = frozenset({
-    "platform_config",
-    "division",
-    "connector_config",
-    "principal",
-    "principal_role",
-    "access_role",
-    "access_role_member",  # since 0053 every role is given in `principal_role`; this is what was recorded before
-    # Since 0057 these three are settings in `platform_config` (and `division`). The streams are what was recorded before.
-    "spend_cap",
-    "room_keeping",
-    "feature_flag_settings",
-    "legal_hold",
-    "room_export",
-    "file_source",
-    "entitlement_event",
-    "barrier_conflict",
-    "notification_channel",
-    "notification_delivery",
-    "chat_account",
-    "wall_crossing",
-    "release_request",
-    "token_mint_log",
-    "lineage_access",
-    "citation_access",
-    "calculator_approval_policy",
-})
+_GLOBAL_GOVERNANCE_STREAMS: frozenset[str] = frozenset(
+    {
+        "platform_config",
+        "division",
+        "connector_config",
+        "principal",
+        "principal_role",
+        "access_role",
+        "access_role_member",
+        "spend_cap",
+        "room_keeping",
+        "feature_flag_settings",
+        "legal_hold",
+        "room_export",
+        "file_source",
+        "entitlement_event",
+        "barrier_conflict",
+        "notification_channel",
+        "notification_delivery",
+        "chat_account",
+        "wall_crossing",
+        "release_request",
+        "token_mint_log",
+        "lineage_access",
+        "citation_access",
+        "calculator_approval_policy",
+    }
+)
 
-# Fail-closed fallback for any audited table added later: structural IDs, lifecycle status, actors, timestamps only.
-_DEFAULT_SAFE_FIELDS: frozenset[str] = frozenset({
-    "space_id",
-    "epoch",
-    "label_ids",
-    "status",
-    "kind",
-    "op",
-    "version",
-    "created_by",
-    "updated_by",
-    "actor",
-    "author",
-    "principal_id",
-    "requested_by",
-    "approved_by",
-    "created_at",
-    "updated_at",
-    "ended_at",
-    "finished_at",
-    "started_at",
-    "deleted_at",
-    "task_id",
-    "root_task_id",
-    "message_id",
-    "artifact_id",
-    "series_id",
-})
-
-_SAFE_MESSAGE_BODY_FIELDS: frozenset[str] = frozenset({
-    "kind_detail",
-    "role",
-    "release_id",
-    "released",
-    "no_reshare",
-    "shared_by",
-    "shared_from_message_id",
-    "forked_from_space_id",
-    "forked_from_message_id",
-})
-
-# Explicit allow-list of non-content metadata fields per audited stream for personal, private, or unscoped rows.
-# Any field not listed here (and any table added later) is omitted by default until explicitly allowed.
-_SAFE_FIELDS: dict[str, frozenset[str]] = {
-    "message": frozenset({
-        "message_id", "space_id", "epoch", "author", "kind", "label_ids", "task_id", "thread_root_id", "created_at",
-    }),
-    "memory": frozenset({
-        "memory_id", "space_id", "epoch", "task_id", "source_message_id", "label_ids", "created_by",
-        "pinned", "untrusted", "truncated", "created_at",
-    }),
-    "artifact": frozenset({
-        "artifact_id", "space_id", "epoch", "task_id", "label_ids", "kind", "size_bytes", "uploaded_by",
-        "page_count", "series_id", "version", "parent_artifact_id", "mime_type", "content_sha256",
-        "render_mode", "deleted_at", "deleted_by", "created_at",
-    }),
-    "artifact_comment": frozenset({
-        "comment_id", "artifact_id", "series_id", "space_id", "epoch", "label_ids", "author", "status",
-        "resolved_by", "resolved_at", "created_at", "parent_comment_id", "edited_at", "deleted_at",
-        "settled_by_artifact_id",
-    }),
-    "artifact_review": frozenset({
-        "review_id", "space_id", "epoch", "label_ids", "series_id", "artifact_id", "requested_by", "role",
-        "comment_ids", "status", "new_artifact_id", "attempts", "created_at", "updated_at",
-    }),
-    "calculator_def": frozenset({
-        "calc_id", "scope", "space_id", "group_id", "division_id", "created_epoch", "label_ids",
-        "agent_discoverable", "required_for", "status", "active_version", "origin_calc_id", "is_builtin",
-        "created_by", "updated_by", "created_at", "updated_at",
-    }),
-    "calculator_def_version": frozenset({
-        "calc_version_id", "calc_id", "version", "document_sha256", "approved_request_id",
-        "created_by", "created_at",
-    }),
-    "calculator_promotion_request": frozenset({
-        "request_id", "request_kind", "source_calc_id", "source_version", "target_scope",
-        "target_space_id", "target_group_id", "target_division_id", "target_slug", "target_calc_id",
-        "desired_agent_discoverable", "desired_required_for", "document_sha256", "requested_by", "workflow_id",
-        "current_stage", "allow_self_approve", "reminder_hours", "ttl_hours", "status",
-        "applied_calc_id", "applied_version", "applied_at", "created_at", "updated_at",
-    }),
-    "calculator_approval_policy": frozenset({
-        "policy_id", "target_scope", "division_id", "stages", "allow_self_approve",
-        "reminder_hours", "ttl_hours", "updated_by", "updated_at",
-    }),
-    # A page's title is what somebody wrote, so it stays out. So does the reason for a share.
-    "shared_page": frozenset({
-        "page_id", "space_id", "owner_id", "audience", "current_version", "archived_at", "created_at", "updated_at",
-    }),
-    "widget": frozenset({
-        "widget_id", "owner_id", "share_id", "size", "position", "refresh_minutes", "created_at", "updated_at",
-    }),
-    "widget_share": frozenset({
-        "share_id", "widget_id", "board_id", "kind", "content_sha256", "label_ids", "targets", "requested_by", "current_stage", "reminder_hours",
-        "ttl_hours", "reminded_at", "status", "decided_by", "decided_at", "ended_by", "created_at", "updated_at",
-    }),
-    "shared_page_item": frozenset({
-        "item_id", "page_id", "private_to", "saved_by", "rev", "created_at", "updated_at",
-    }),
-    "shared_page_share": frozenset({
-        "share_id", "page_id", "version", "content_sha256", "targets", "requested_by", "current_stage", "reminder_hours",
-        "ttl_hours", "reminded_at", "status", "decided_by", "decided_at", "ended_by", "created_at", "updated_at",
-    }),
-    "agent_made": frozenset({
-        "made_id", "tool", "made_for", "task_id", "root_task_id", "call_id", "approval_id", "object_kind", "object_id",
+_DEFAULT_SAFE_FIELDS: frozenset[str] = frozenset(
+    {
+        "space_id",
+        "epoch",
+        "label_ids",
+        "status",
+        "kind",
+        "op",
+        "version",
+        "created_by",
+        "updated_by",
+        "actor",
+        "author",
+        "principal_id",
+        "requested_by",
+        "approved_by",
         "created_at",
-    }),
-    # No table: `runs_api.stop` writes these records itself.
+        "updated_at",
+        "ended_at",
+        "finished_at",
+        "started_at",
+        "deleted_at",
+        "task_id",
+        "root_task_id",
+        "message_id",
+        "artifact_id",
+        "series_id",
+    }
+)
+
+_SAFE_MESSAGE_BODY_FIELDS: frozenset[str] = frozenset(
+    {
+        "kind_detail",
+        "role",
+        "release_id",
+        "released",
+        "no_reshare",
+        "shared_by",
+        "shared_from_message_id",
+        "forked_from_space_id",
+        "forked_from_message_id",
+    }
+)
+
+_SAFE_FIELDS: dict[str, frozenset[str]] = {
+    "message": frozenset(
+        {
+            "message_id",
+            "space_id",
+            "epoch",
+            "author",
+            "kind",
+            "label_ids",
+            "task_id",
+            "thread_root_id",
+            "created_at",
+        }
+    ),
+    "memory": frozenset(
+        {
+            "memory_id",
+            "space_id",
+            "epoch",
+            "task_id",
+            "source_message_id",
+            "label_ids",
+            "created_by",
+            "pinned",
+            "untrusted",
+            "truncated",
+            "created_at",
+        }
+    ),
+    "artifact": frozenset(
+        {
+            "artifact_id",
+            "space_id",
+            "epoch",
+            "task_id",
+            "label_ids",
+            "kind",
+            "size_bytes",
+            "uploaded_by",
+            "page_count",
+            "series_id",
+            "version",
+            "parent_artifact_id",
+            "mime_type",
+            "content_sha256",
+            "render_mode",
+            "deleted_at",
+            "deleted_by",
+            "created_at",
+        }
+    ),
+    "artifact_comment": frozenset(
+        {
+            "comment_id",
+            "artifact_id",
+            "series_id",
+            "space_id",
+            "epoch",
+            "label_ids",
+            "author",
+            "status",
+            "resolved_by",
+            "resolved_at",
+            "created_at",
+            "parent_comment_id",
+            "edited_at",
+            "deleted_at",
+            "settled_by_artifact_id",
+        }
+    ),
+    "artifact_review": frozenset(
+        {
+            "review_id",
+            "space_id",
+            "epoch",
+            "label_ids",
+            "series_id",
+            "artifact_id",
+            "requested_by",
+            "role",
+            "comment_ids",
+            "status",
+            "new_artifact_id",
+            "attempts",
+            "created_at",
+            "updated_at",
+        }
+    ),
+    "calculator_def": frozenset(
+        {
+            "calc_id",
+            "scope",
+            "space_id",
+            "group_id",
+            "division_id",
+            "created_epoch",
+            "label_ids",
+            "agent_discoverable",
+            "required_for",
+            "status",
+            "active_version",
+            "origin_calc_id",
+            "is_builtin",
+            "created_by",
+            "updated_by",
+            "created_at",
+            "updated_at",
+        }
+    ),
+    "calculator_def_version": frozenset(
+        {
+            "calc_version_id",
+            "calc_id",
+            "version",
+            "document_sha256",
+            "approved_request_id",
+            "created_by",
+            "created_at",
+        }
+    ),
+    "calculator_promotion_request": frozenset(
+        {
+            "request_id",
+            "request_kind",
+            "source_calc_id",
+            "source_version",
+            "target_scope",
+            "target_space_id",
+            "target_group_id",
+            "target_division_id",
+            "target_slug",
+            "target_calc_id",
+            "desired_agent_discoverable",
+            "desired_required_for",
+            "document_sha256",
+            "requested_by",
+            "workflow_id",
+            "current_stage",
+            "allow_self_approve",
+            "reminder_hours",
+            "ttl_hours",
+            "status",
+            "applied_calc_id",
+            "applied_version",
+            "applied_at",
+            "created_at",
+            "updated_at",
+        }
+    ),
+    "calculator_approval_policy": frozenset(
+        {
+            "policy_id",
+            "target_scope",
+            "division_id",
+            "stages",
+            "allow_self_approve",
+            "reminder_hours",
+            "ttl_hours",
+            "updated_by",
+            "updated_at",
+        }
+    ),
+    "shared_page": frozenset(
+        {
+            "page_id",
+            "space_id",
+            "owner_id",
+            "audience",
+            "current_version",
+            "archived_at",
+            "created_at",
+            "updated_at",
+        }
+    ),
+    "widget": frozenset(
+        {
+            "widget_id",
+            "owner_id",
+            "share_id",
+            "size",
+            "position",
+            "refresh_minutes",
+            "created_at",
+            "updated_at",
+        }
+    ),
+    "widget_share": frozenset(
+        {
+            "share_id",
+            "widget_id",
+            "board_id",
+            "kind",
+            "content_sha256",
+            "label_ids",
+            "targets",
+            "requested_by",
+            "current_stage",
+            "reminder_hours",
+            "ttl_hours",
+            "reminded_at",
+            "status",
+            "decided_by",
+            "decided_at",
+            "ended_by",
+            "created_at",
+            "updated_at",
+        }
+    ),
+    "shared_page_item": frozenset(
+        {
+            "item_id",
+            "page_id",
+            "private_to",
+            "saved_by",
+            "rev",
+            "created_at",
+            "updated_at",
+        }
+    ),
+    "shared_page_share": frozenset(
+        {
+            "share_id",
+            "page_id",
+            "version",
+            "content_sha256",
+            "targets",
+            "requested_by",
+            "current_stage",
+            "reminder_hours",
+            "ttl_hours",
+            "reminded_at",
+            "status",
+            "decided_by",
+            "decided_at",
+            "ended_by",
+            "created_at",
+            "updated_at",
+        }
+    ),
+    "agent_made": frozenset(
+        {
+            "made_id",
+            "tool",
+            "made_for",
+            "task_id",
+            "root_task_id",
+            "call_id",
+            "approval_id",
+            "object_kind",
+            "object_id",
+            "created_at",
+        }
+    ),
     "run_stop": frozenset({"task_id", "space_id", "requested_by", "stopped_by", "reason", "stopped_at"}),
-    "agent_launch": frozenset({
-        "launch_id", "space_id", "requested_by", "role", "purpose", "purpose_ref", "group_key",
-        "group_limit", "status", "task_id", "attempts", "not_before", "claimed_at", "created_at",
-    }),
-    "question_set": frozenset({
-        "set_id", "owner_id", "space_id", "epoch", "label_ids", "updated_by", "created_at", "updated_at",
-    }),
-    "grid": frozenset({
-        "grid_id", "space_id", "epoch", "label_ids", "created_by", "created_at", "updated_at",
-    }),
-    "grid_column": frozenset({
-        "column_id", "grid_id", "space_id", "epoch", "label_ids", "position", "answer_type",
-        "created_by", "updated_by", "created_at", "updated_at",
-    }),
-    "grid_row": frozenset({
-        "row_id", "grid_id", "space_id", "epoch", "label_ids", "artifact_id", "position", "added_by", "created_at",
-    }),
-    "grid_answer": frozenset({
-        "answer_id", "grid_id", "row_id", "column_id", "space_id", "epoch", "label_ids", "attempt",
-        "kind", "stated", "confidence", "agent_flag", "check_flag", "created_by", "task_id", "created_at",
-    }),
-    "grid_export": frozenset({
-        "export_id", "grid_id", "space_id", "epoch", "label_ids", "exported_by", "artifact_id", "created_at",
-    }),
-    "scenario_export": frozenset({
-        "export_id", "scenario_id", "series_id", "space_id", "epoch", "label_ids",
-        "exported_by", "actor", "artifact_id", "created_at",
-    }),
-    "content_check": frozenset({
-        "check_id", "subject_kind", "subject_id", "space_id", "epoch", "label_ids", "content_sha256",
-        "root_task_id", "requested_by", "required", "status", "agent_task_id", "claims_total",
-        "claims_passed", "claims_by_agent", "current", "created_at", "finished_at",
-    }),
-    # Who accepted a failing claim and when, but not `accepted_reason`: that is what they wrote.
-    "content_claim": frozenset({
-        "check_id", "n", "start_at", "end_at", "kind", "verdict", "method", "accepted_by", "accepted_at",
-    }),
-    # Since 0056 an acceptance is columns of `content_claim`. This stream is what was recorded before.
-    "claim_acceptance": frozenset({
-        "acceptance_id", "check_id", "n", "accepted_by", "created_at",
-    }),
-    "desk_approval": frozenset({
-        "desk_approval_id", "subject_kind", "subject_id", "series_id", "space_id", "epoch", "label_ids",
-        "content_sha256", "approved_by", "created_at", "withdrawn_at", "withdrawn_by", "withdrawn_reason",
-    }),
-    "citation_report": frozenset({
-        "report_id", "message_id", "task_id", "space_id", "epoch", "label_ids", "claim_n", "server",
-        "reported_by", "created_at",
-    }),
-    # Since 0056 the setting is columns of `space`. This stream is what was recorded before.
-    "space_verification": frozenset({
-        "space_id", "mode", "changed_by", "changed_at",
-    }),
-    "monitor": frozenset({
-        "monitor_id", "space_id", "epoch", "label_ids", "created_by", "run_as", "state", "schedule",
-        "on_changes", "tell", "post_in_room", "daily_limit", "baseline_at", "next_check_at",
-        "event_due_at", "retry_at", "fail_count", "told_attention", "source_task_id",
-        "source_message_id", "created_at", "updated_at",
-    }),
-    "monitor_check": frozenset({
-        "check_id", "monitor_id", "space_id", "epoch", "label_ids", "trigger", "status",
-        "launch_id", "task_id", "usage", "created_at", "ended_at",
-    }),
-    "monitor_reading": frozenset({
-        "reading_id", "monitor_id", "check_id", "space_id", "epoch", "label_ids", "subject_id",
-        "figure_id", "status", "kind", "currency", "created_at",
-    }),
-    "monitor_alert": frozenset({
-        "alert_id", "monitor_id", "check_id", "space_id", "epoch", "label_ids", "subject_id",
-        "figure_id", "condition_id", "created_at",
-    }),
-    "monitor_draft": frozenset({
-        "draft_id", "space_id", "requested_by", "epoch", "label_ids", "message_id", "status",
-        "launch_id", "task_id", "created_at", "ended_at",
-    }),
-    "approval": frozenset({
-        "approval_id", "task_id", "approver", "tool", "args_digest", "status", "decided_at",
-        "created_at", "policy_id", "stages", "current_stage", "expires_at",
-        "delivery_outbox_id", "delivery_status", "delivery_reported_at",
-    }),
-    "agent_question": frozenset({
-        "question_id", "task_id", "call_id", "workflow_id", "space_id", "epoch", "thread_root_id", "message_id",
-        "label_ids", "kind", "status", "answered_by", "via", "settled_at", "expires_at", "created_at",
-    }),
-    "read_log": frozenset({
-        "id", "task_id", "root_task_id", "label_id", "server", "read_at",
-    }),
-    "sandbox_audit_event": frozenset({
-        "event_id", "space_id", "epoch", "task_id", "root_task_id", "session_id", "session_kind", "sandbox_id",
-        "parent_session_id", "event_kind", "occurred_at", "created_at",
-    }),
-    "skill": frozenset({
-        "skill_id", "scope", "owner_id", "kind", "preferred_role", "enabled",
-        "created_by", "updated_by", "created_at", "updated_at",
-    }),
-    "space": frozenset({
-        "space_id", "kind", "created_by", "barriers", "current_epoch", "created_at",
-        "division_id", "label_mode", "archived_at", "closed_by", "held_at", "held_by",
-        "verification_mode", "verification_changed_by", "verification_changed_at",
-    }),
-    "playbook": frozenset({
-        "playbook_id", "division_id", "space_id", "slug", "version", "role", "schedule_enabled",
-        "created_by", "created_at", "updated_at",
-    }),
-    "playbook_run": frozenset({
-        "run_id", "playbook_id", "playbook_slug", "division_id", "space_id", "task_id", "trigger_kind",
-        "triggered_by", "status", "delivered_message_id", "previous_run_id", "material_change",
-        "started_at", "completed_at", "epoch", "label_ids",
-    }),
-    "channel_binding": frozenset({
-        "binding_id", "space_id", "provider", "post_agent_answers", "post_approvals", "enabled",
-        "created_by", "created_at", "updated_at", "deleted_at",
-    }),
-    "channel_delivery": frozenset({
-        "delivery_id", "binding_id", "space_id", "epoch", "provider", "kind", "reference_id",
-        "status", "created_at",
-    }),
-    "approval_policy": frozenset({
-        "policy_id", "owner_tier", "division_id", "space_kind", "space_id", "tool_pattern",
-        "require_when_untrusted_only", "enabled", "version", "created_by", "created_at",
-        "updated_at", "ttl_minutes", "decide_outside_app",
-    }),
+    "agent_launch": frozenset(
+        {
+            "launch_id",
+            "space_id",
+            "requested_by",
+            "role",
+            "purpose",
+            "purpose_ref",
+            "group_key",
+            "group_limit",
+            "status",
+            "task_id",
+            "attempts",
+            "not_before",
+            "claimed_at",
+            "created_at",
+        }
+    ),
+    "question_set": frozenset(
+        {
+            "set_id",
+            "owner_id",
+            "space_id",
+            "epoch",
+            "label_ids",
+            "updated_by",
+            "created_at",
+            "updated_at",
+        }
+    ),
+    "grid": frozenset(
+        {
+            "grid_id",
+            "space_id",
+            "epoch",
+            "label_ids",
+            "created_by",
+            "created_at",
+            "updated_at",
+        }
+    ),
+    "grid_column": frozenset(
+        {
+            "column_id",
+            "grid_id",
+            "space_id",
+            "epoch",
+            "label_ids",
+            "position",
+            "answer_type",
+            "created_by",
+            "updated_by",
+            "created_at",
+            "updated_at",
+        }
+    ),
+    "grid_row": frozenset(
+        {
+            "row_id",
+            "grid_id",
+            "space_id",
+            "epoch",
+            "label_ids",
+            "artifact_id",
+            "position",
+            "added_by",
+            "created_at",
+        }
+    ),
+    "grid_answer": frozenset(
+        {
+            "answer_id",
+            "grid_id",
+            "row_id",
+            "column_id",
+            "space_id",
+            "epoch",
+            "label_ids",
+            "attempt",
+            "kind",
+            "stated",
+            "confidence",
+            "agent_flag",
+            "check_flag",
+            "created_by",
+            "task_id",
+            "created_at",
+        }
+    ),
+    "grid_export": frozenset(
+        {
+            "export_id",
+            "grid_id",
+            "space_id",
+            "epoch",
+            "label_ids",
+            "exported_by",
+            "artifact_id",
+            "created_at",
+        }
+    ),
+    "scenario_export": frozenset(
+        {
+            "export_id",
+            "scenario_id",
+            "series_id",
+            "space_id",
+            "epoch",
+            "label_ids",
+            "exported_by",
+            "actor",
+            "artifact_id",
+            "created_at",
+        }
+    ),
+    "content_check": frozenset(
+        {
+            "check_id",
+            "subject_kind",
+            "subject_id",
+            "space_id",
+            "epoch",
+            "label_ids",
+            "content_sha256",
+            "root_task_id",
+            "requested_by",
+            "required",
+            "status",
+            "agent_task_id",
+            "claims_total",
+            "claims_passed",
+            "claims_by_agent",
+            "current",
+            "created_at",
+            "finished_at",
+        }
+    ),
+    "content_claim": frozenset(
+        {
+            "check_id",
+            "n",
+            "start_at",
+            "end_at",
+            "kind",
+            "verdict",
+            "method",
+            "accepted_by",
+            "accepted_at",
+        }
+    ),
+    "claim_acceptance": frozenset(
+        {
+            "acceptance_id",
+            "check_id",
+            "n",
+            "accepted_by",
+            "created_at",
+        }
+    ),
+    "desk_approval": frozenset(
+        {
+            "desk_approval_id",
+            "subject_kind",
+            "subject_id",
+            "series_id",
+            "space_id",
+            "epoch",
+            "label_ids",
+            "content_sha256",
+            "approved_by",
+            "created_at",
+            "withdrawn_at",
+            "withdrawn_by",
+            "withdrawn_reason",
+        }
+    ),
+    "citation_report": frozenset(
+        {
+            "report_id",
+            "message_id",
+            "task_id",
+            "space_id",
+            "epoch",
+            "label_ids",
+            "claim_n",
+            "server",
+            "reported_by",
+            "created_at",
+        }
+    ),
+    "space_verification": frozenset(
+        {
+            "space_id",
+            "mode",
+            "changed_by",
+            "changed_at",
+        }
+    ),
+    "monitor": frozenset(
+        {
+            "monitor_id",
+            "space_id",
+            "epoch",
+            "label_ids",
+            "created_by",
+            "run_as",
+            "state",
+            "schedule",
+            "on_changes",
+            "tell",
+            "post_in_room",
+            "daily_limit",
+            "baseline_at",
+            "next_check_at",
+            "event_due_at",
+            "retry_at",
+            "fail_count",
+            "told_attention",
+            "source_task_id",
+            "source_message_id",
+            "created_at",
+            "updated_at",
+        }
+    ),
+    "monitor_check": frozenset(
+        {
+            "check_id",
+            "monitor_id",
+            "space_id",
+            "epoch",
+            "label_ids",
+            "trigger",
+            "status",
+            "launch_id",
+            "task_id",
+            "usage",
+            "created_at",
+            "ended_at",
+        }
+    ),
+    "monitor_reading": frozenset(
+        {
+            "reading_id",
+            "monitor_id",
+            "check_id",
+            "space_id",
+            "epoch",
+            "label_ids",
+            "subject_id",
+            "figure_id",
+            "status",
+            "kind",
+            "currency",
+            "created_at",
+        }
+    ),
+    "monitor_alert": frozenset(
+        {
+            "alert_id",
+            "monitor_id",
+            "check_id",
+            "space_id",
+            "epoch",
+            "label_ids",
+            "subject_id",
+            "figure_id",
+            "condition_id",
+            "created_at",
+        }
+    ),
+    "monitor_draft": frozenset(
+        {
+            "draft_id",
+            "space_id",
+            "requested_by",
+            "epoch",
+            "label_ids",
+            "message_id",
+            "status",
+            "launch_id",
+            "task_id",
+            "created_at",
+            "ended_at",
+        }
+    ),
+    "approval": frozenset(
+        {
+            "approval_id",
+            "task_id",
+            "approver",
+            "tool",
+            "args_digest",
+            "status",
+            "decided_at",
+            "created_at",
+            "policy_id",
+            "stages",
+            "current_stage",
+            "expires_at",
+            "delivery_outbox_id",
+            "delivery_status",
+            "delivery_reported_at",
+        }
+    ),
+    "agent_question": frozenset(
+        {
+            "question_id",
+            "task_id",
+            "call_id",
+            "workflow_id",
+            "space_id",
+            "epoch",
+            "thread_root_id",
+            "message_id",
+            "label_ids",
+            "kind",
+            "status",
+            "answered_by",
+            "via",
+            "settled_at",
+            "expires_at",
+            "created_at",
+        }
+    ),
+    "read_log": frozenset(
+        {
+            "id",
+            "task_id",
+            "root_task_id",
+            "label_id",
+            "server",
+            "read_at",
+        }
+    ),
+    "sandbox_audit_event": frozenset(
+        {
+            "event_id",
+            "space_id",
+            "epoch",
+            "task_id",
+            "root_task_id",
+            "session_id",
+            "session_kind",
+            "sandbox_id",
+            "parent_session_id",
+            "event_kind",
+            "occurred_at",
+            "created_at",
+        }
+    ),
+    "skill": frozenset(
+        {
+            "skill_id",
+            "scope",
+            "owner_id",
+            "kind",
+            "preferred_role",
+            "enabled",
+            "created_by",
+            "updated_by",
+            "created_at",
+            "updated_at",
+        }
+    ),
+    "space": frozenset(
+        {
+            "space_id",
+            "kind",
+            "created_by",
+            "barriers",
+            "current_epoch",
+            "created_at",
+            "division_id",
+            "label_mode",
+            "archived_at",
+            "closed_by",
+            "held_at",
+            "held_by",
+            "verification_mode",
+            "verification_changed_by",
+            "verification_changed_at",
+        }
+    ),
+    "playbook": frozenset(
+        {
+            "playbook_id",
+            "division_id",
+            "space_id",
+            "slug",
+            "version",
+            "role",
+            "schedule_enabled",
+            "created_by",
+            "created_at",
+            "updated_at",
+        }
+    ),
+    "playbook_run": frozenset(
+        {
+            "run_id",
+            "playbook_id",
+            "playbook_slug",
+            "division_id",
+            "space_id",
+            "task_id",
+            "trigger_kind",
+            "triggered_by",
+            "status",
+            "delivered_message_id",
+            "previous_run_id",
+            "material_change",
+            "started_at",
+            "completed_at",
+            "epoch",
+            "label_ids",
+        }
+    ),
+    "channel_binding": frozenset(
+        {
+            "binding_id",
+            "space_id",
+            "provider",
+            "post_agent_answers",
+            "post_approvals",
+            "enabled",
+            "created_by",
+            "created_at",
+            "updated_at",
+            "deleted_at",
+        }
+    ),
+    "channel_delivery": frozenset(
+        {
+            "delivery_id",
+            "binding_id",
+            "space_id",
+            "epoch",
+            "provider",
+            "kind",
+            "reference_id",
+            "status",
+            "created_at",
+        }
+    ),
+    "approval_policy": frozenset(
+        {
+            "policy_id",
+            "owner_tier",
+            "division_id",
+            "space_kind",
+            "space_id",
+            "tool_pattern",
+            "require_when_untrusted_only",
+            "enabled",
+            "version",
+            "created_by",
+            "created_at",
+            "updated_at",
+            "ttl_minutes",
+            "decide_outside_app",
+        }
+    ),
 }
 
 
@@ -717,7 +1237,7 @@ def _sanitize_audit_record(
     ):
         out = dict(record)
         out.pop("signing_secret", None)
-        out.pop("webhook_url", None)  # whoever has it can post in the channel
+        out.pop("webhook_url", None)
         return out
 
     allowed = _SAFE_FIELDS.get(stream, _DEFAULT_SAFE_FIELDS) | {"_trace_id", "trace_id"}
@@ -779,7 +1299,6 @@ def build_audit_router(db: Database) -> APIRouter:
                 clauses.append("exported = %s")
                 params.append(exported)
             if needle:
-                # Never search raw record::text on personal, private, or unknown/future tables.
                 clauses.append(
                     """(
                         record_id ilike %s
@@ -849,14 +1368,15 @@ def build_audit_router(db: Database) -> APIRouter:
                 (*params, cap, off),
             ).fetchall()
 
-            # Resolve parent space membership for indirect streams (content_claim, claim_acceptance, approval, read_log).
-            check_ids = sorted({
-                str(r["record"].get("check_id"))
-                for r in rows
-                if r["stream"] in ("content_claim", "claim_acceptance")
-                and isinstance(r["record"], dict)
-                and r["record"].get("check_id")
-            })
+            check_ids = sorted(
+                {
+                    str(r["record"].get("check_id"))
+                    for r in rows
+                    if r["stream"] in ("content_claim", "claim_acceptance")
+                    and isinstance(r["record"], dict)
+                    and r["record"].get("check_id")
+                }
+            )
             division_check_ids = (
                 {
                     r["check_id"]
@@ -869,13 +1389,15 @@ def build_audit_router(db: Database) -> APIRouter:
                 if check_ids
                 else set()
             )
-            task_ids = sorted({
-                str(r["record"].get("task_id"))
-                for r in rows
-                if r["stream"] in ("approval", "read_log")
-                and isinstance(r["record"], dict)
-                and r["record"].get("task_id")
-            })
+            task_ids = sorted(
+                {
+                    str(r["record"].get("task_id"))
+                    for r in rows
+                    if r["stream"] in ("approval", "read_log")
+                    and isinstance(r["record"], dict)
+                    and r["record"].get("task_id")
+                }
+            )
             division_task_ids = (
                 {
                     r["task_id"]

@@ -23,7 +23,7 @@ from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field, field_validator
 
 from . import (
-    notify_events,  # noqa: F401 - registers the event consumer
+    notify_events,  # noqa: F401
     webpush,
 )
 from .access_watch import WAKE, backstop, watch
@@ -68,7 +68,6 @@ class MarkIn(BaseModel):
     ids: list[str] = Field(default_factory=list, max_length=200)
     all: bool = False
     action: Literal["read", "unread", "clear"] = "read"
-    # Opening the thing itself: everything that told the person about it is read.
     approval_id: str | None = Field(default=None, max_length=100)
     link: str | None = Field(default=None, max_length=500)
 
@@ -85,7 +84,7 @@ class PreferencesIn(BaseModel):
     principal_id: str = Field(min_length=1, max_length=200)
     channels: dict[str, dict[str, bool]] | None = None
     time_zone: str | None = Field(default=None, max_length=60)
-    only_if_unset: bool = False  # the browser offers its own time zone once, and never overrides a choice
+    only_if_unset: bool = False
     quiet_enabled: bool | None = None
     quiet_start: str | None = None
     quiet_end: str | None = None
@@ -114,7 +113,9 @@ class PreferencesIn(BaseModel):
     @classmethod
     def _known(cls, v: dict[str, dict[str, bool]] | None) -> dict[str, dict[str, bool]] | None:
         known = {c for c, _, _ in CATEGORIES}
-        if v is not None and any(c not in known or any(ch not in OUTSIDE for ch in chs) for c, chs in v.items()):
+        if v is not None and any(
+            c not in known or any(ch not in OUTSIDE for ch in chs) for c, chs in v.items()
+        ):
             raise ValueError("unknown category or channel")
         return v
 
@@ -145,11 +146,19 @@ class UnsubscribeIn(BaseModel):
 
 def _shown(n: dict, permitted: frozenset[int]) -> dict[str, Any]:
     return {
-        "notification_id": n["notification_id"], "kind": n["kind"], "category": category_of(n["kind"], n["severity"]),
-        "severity": n["severity"], "title": n["title"],
+        "notification_id": n["notification_id"],
+        "kind": n["kind"],
+        "category": category_of(n["kind"], n["severity"]),
+        "severity": n["severity"],
+        "title": n["title"],
         "body": n["body"] if set(n["label_ids"]) <= permitted else "",
-        "link": n["link"], "count": n["group_count"], "settled": n["settled"], "space_id": n["space_id"],
-        "space_name": n.get("space_name"), "created_at": n["created_at"], "updated_at": n["updated_at"],
+        "link": n["link"],
+        "count": n["group_count"],
+        "settled": n["settled"],
+        "space_id": n["space_id"],
+        "space_name": n.get("space_name"),
+        "created_at": n["created_at"],
+        "updated_at": n["updated_at"],
         "read": n["read_at"] is not None,
     }
 
@@ -159,10 +168,13 @@ def build_notifications_router(db: Database) -> APIRouter:
     router = APIRouter()
     router.include_router(build_chat_router(db))
 
-    # ------------------------------------------------------------------ the list
     @router.get("/v1/notifications")
     def list_notifications(
-        principal_id: str, unread: bool = False, category: str = "", before: str = "", limit: int = 50,
+        principal_id: str,
+        unread: bool = False,
+        category: str = "",
+        before: str = "",
+        limit: int = 50,
         _=EdgeOrCoreCaller,
     ) -> dict:
         limit = max(1, min(limit, 100))
@@ -173,7 +185,6 @@ def build_notifications_router(db: Database) -> APIRouter:
             out: list[dict] = []
             more = True
             vis_cache: dict[tuple[Any, ...], bool] = {}
-            # The category is worked out from the kind, so page on until the answer is full.
             for _i in range(10):
                 rows = conn.execute(
                     f"""select n.*, s.name as space_name from notification n left join space s using (space_id)
@@ -181,7 +192,11 @@ def build_notifications_router(db: Database) -> APIRouter:
                           and (%(at)s::timestamptz is null or (n.updated_at, n.notification_id) < (%(at)s, %(id)s)) and {VISIBLE_SQL}
                         order by n.updated_at desc, n.notification_id desc limit %(limit)s""",
                     {
-                        "pid": principal_id, "unread": unread, "at": cursor[0], "id": cursor[1], "permitted": sorted(permitted),
+                        "pid": principal_id,
+                        "unread": unread,
+                        "at": cursor[0],
+                        "id": cursor[1],
+                        "permitted": sorted(permitted),
                         "limit": limit + 1,
                     },
                 ).fetchall()
@@ -198,7 +213,10 @@ def build_notifications_router(db: Database) -> APIRouter:
             items = [_shown(n, permitted) for n in out[:limit]]
             if len(out) > limit:
                 cursor, more = (out[limit - 1]["updated_at"], out[limit - 1]["notification_id"]), True
-        return {"items": items, "next": f"{cursor[0].isoformat()}~{cursor[1]}" if more and cursor[0] else None}
+        return {
+            "items": items,
+            "next": f"{cursor[0].isoformat()}~{cursor[1]}" if more and cursor[0] else None,
+        }
 
     @router.post("/v1/notifications/mark")
     def mark(body: MarkIn, _=EdgeOrCoreCaller) -> dict:
@@ -208,11 +226,15 @@ def build_notifications_router(db: Database) -> APIRouter:
         elif body.ids:
             where, value = "notification_id = any(%(ids)s)", {"ids": body.ids}
         elif body.approval_id:
-            where, value = "source ->> 'approval_id' = %(a)s and source ? 'approval_id'", {"a": body.approval_id}
+            where, value = (
+                "source ->> 'approval_id' = %(a)s and source ? 'approval_id'",
+                {"a": body.approval_id},
+            )
         elif body.link:
             where, value = "link = %(link)s", {"link": body.link}
         change = {
-            "read": "read_at = coalesce(read_at, now())", "unread": "read_at = null",
+            "read": "read_at = coalesce(read_at, now())",
+            "unread": "read_at = null",
             "clear": "cleared_at = now(), read_at = coalesce(read_at, now())",
         }[body.action]
         still = {"read": "read_at is null", "unread": "read_at is not null", "clear": "true"}[body.action]
@@ -238,7 +260,6 @@ def build_notifications_router(db: Database) -> APIRouter:
                 hub.publish_space_event(user_channel(body.principal_id), "read", conn=conn)
         return {"changed": len(rows)}
 
-    # ------------------------------------------------------------------ rooms and badges
     @router.get("/v1/unread")
     def unread(principal_id: str, _=EdgeOrCoreCaller) -> dict:
         with db.tx() as conn:
@@ -251,7 +272,12 @@ def build_notifications_router(db: Database) -> APIRouter:
         with db.tx() as conn:
             _me(conn, body.principal_id)
             return mark_room(
-                conn, body.principal_id, space_id, message_id=body.message_id, unread=body.unread, muted=body.muted,
+                conn,
+                body.principal_id,
+                space_id,
+                message_id=body.message_id,
+                unread=body.unread,
+                muted=body.muted,
                 thread_root_id=body.thread_root_id,
             )
 
@@ -271,7 +297,9 @@ def build_notifications_router(db: Database) -> APIRouter:
                        where m.principal_id = %s""",
                     (viewer,),
                 ).fetchall()
-                floors = {r["space_id"]: (int(r["joined_epoch"]) if r["kind"] == "private" else 0) for r in rows}
+                floors = {
+                    r["space_id"]: (int(r["joined_epoch"]) if r["kind"] == "private" else 0) for r in rows
+                }
                 floors[user_channel(viewer)] = 0
                 floors[GLOBAL_FEATURES_CHANNEL] = 0
                 return floors, viewer_permitted(conn, viewer)
@@ -301,7 +329,7 @@ def build_notifications_router(db: Database) -> APIRouter:
 
         async def _gen():
             check_every, keepalive_every = 5.0, 10.0
-            unsure = False  # something was held back for a label that may be newer than the last check
+            unsure = False
             last_check, last_sent, anyway_after = checked_at, clock.monotonic(), backstop()
             unwake = watch.wake(viewer, q)
             try:
@@ -310,15 +338,17 @@ def build_notifications_router(db: Database) -> APIRouter:
                     evs: list[dict] = []
                     try:
                         evs.append(await asyncio.wait_for(q.get(), timeout=2.0))
-                        await asyncio.sleep(0.15)  # a burst becomes one event
+                        await asyncio.sleep(0.15)
                         while not q.empty():
                             evs.append(q.get_nowait())
                     except TimeoutError:
                         pass
                     what = {_visible_what(ev, floors_now[0], permitted_now[0]) for ev in evs}
                     now = clock.monotonic()
-                    # A label made since the last look changes nobody's access, so nobody tells us.
-                    unsure = unsure or any(ev.get("_vis_labels") and not label_set_readable(ev["_vis_labels"], permitted_now[0]) for ev in evs)
+                    unsure = unsure or any(
+                        ev.get("_vis_labels") and not label_set_readable(ev["_vis_labels"], permitted_now[0])
+                        for ev in evs
+                    )
                     if (
                         watch.due(viewer, last_check, alone_every=check_every, backstop=anyway_after)
                         or ("rooms" in what and not watch.fresh())
@@ -335,11 +365,11 @@ def build_notifications_router(db: Database) -> APIRouter:
                             follow(set(new_floors))
                             what.add("rooms")
                         elif new_permitted != permitted_now[0]:
-                            what |= {"rooms", "pending"}  # perhaps also for something that was held back
+                            what |= {"rooms", "pending"}
                         floors_now[0], permitted_now[0] = new_floors, new_permitted
                         what |= {_visible_what(ev, new_floors, new_permitted) for ev in evs}
                     if "pending" in what:
-                        what.add("rooms")  # a room that waits for somebody is shown so
+                        what.add("rooms")
                     what.discard("")
                     if what:
                         last_sent = clock.monotonic()
@@ -352,34 +382,50 @@ def build_notifications_router(db: Database) -> APIRouter:
                 unsub()
 
         return StreamingResponse(
-            _gen(), media_type="text/event-stream", headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"}
+            _gen(),
+            media_type="text/event-stream",
+            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
         )
 
-    # ------------------------------------------------------------------ settings
     def _settings(conn, principal_id: str) -> dict:
-        pref, firm, reach = preferences(conn, principal_id), firm_channels(conn), reachable(conn, principal_id)
+        pref, firm, reach = (
+            preferences(conn, principal_id),
+            firm_channels(conn),
+            reachable(conn, principal_id),
+        )
         accounts = {
             r["provider"]: r["external_name"]
             for r in conn.execute(
-                "select provider, external_name from chat_account where principal_id = %s and unlinked_at is null", (principal_id,)
+                "select provider, external_name from chat_account where principal_id = %s and unlinked_at is null",
+                (principal_id,),
             ).fetchall()
         }
         return {
             "categories": [
-                {"id": c, "name": name, "channels": {ch: wants(pref, c, ch) for ch in OUTSIDE}} for c, name, _ in CATEGORIES
+                {"id": c, "name": name, "channels": {ch: wants(pref, c, ch) for ch in OUTSIDE}}
+                for c, name, _ in CATEGORIES
             ],
-            # Only what this installation offers. What isn't set up or was switched off is simply not there.
             "channels": [
-                {"id": ch, "reachable": reach[ch], "account": accounts.get(ch, ""),
-                 "bot_name": (firm[ch]["chat"] or {}).get("bot_name", "")}
-                for ch in OUTSIDE if firm[ch]["usable"]
+                {
+                    "id": ch,
+                    "reachable": reach[ch],
+                    "account": accounts.get(ch, ""),
+                    "bot_name": (firm[ch]["chat"] or {}).get("bot_name", ""),
+                }
+                for ch in OUTSIDE
+                if firm[ch]["usable"]
             ],
             "push_key": webpush.public_key() if firm["push"]["usable"] else None,
-            "time_zone": pref["time_zone"], "quiet_enabled": pref["quiet_enabled"],
-            "quiet_start": f"{pref['quiet_start']:%H:%M}", "quiet_end": f"{pref['quiet_end']:%H:%M}",
-            "urgent_in_quiet": pref["urgent_in_quiet"], "brief_enabled": pref["brief_enabled"],
-            "brief_time": f"{pref['brief_time']:%H:%M}", "brief_days": pref["brief_days"],
-            "brief_channels": [c for c in pref["brief_channels"] if c in OUTSIDE], "brief_when_empty": pref["brief_when_empty"],
+            "time_zone": pref["time_zone"],
+            "quiet_enabled": pref["quiet_enabled"],
+            "quiet_start": f"{pref['quiet_start']:%H:%M}",
+            "quiet_end": f"{pref['quiet_end']:%H:%M}",
+            "urgent_in_quiet": pref["urgent_in_quiet"],
+            "brief_enabled": pref["brief_enabled"],
+            "brief_time": f"{pref['brief_time']:%H:%M}",
+            "brief_days": pref["brief_days"],
+            "brief_channels": [c for c in pref["brief_channels"] if c in OUTSIDE],
+            "brief_when_empty": pref["brief_when_empty"],
             "next_brief_at": pref["next_brief_at"] if pref["brief_enabled"] else None,
         }
 
@@ -405,7 +451,8 @@ def build_notifications_router(db: Database) -> APIRouter:
                     new["time_zone"] = tz
             if "channels" in new:
                 new["channels"] = {
-                    c: {**(old["channels"].get(c) or {}), **chosen} for c, chosen in {**old["channels"], **new["channels"]}.items()
+                    c: {**(old["channels"].get(c) or {}), **chosen}
+                    for c, chosen in {**old["channels"], **new["channels"]}.items()
                 }
             for key in ("quiet_start", "quiet_end", "brief_time"):
                 if key in new:
@@ -419,9 +466,19 @@ def build_notifications_router(db: Database) -> APIRouter:
                           brief_channels = %s, brief_when_empty = %s, next_brief_at = %s
                    where principal_id = %s""",
                 (
-                    json.dumps(pref["channels"]), pref["time_zone"], pref["quiet_enabled"], pref["quiet_start"], pref["quiet_end"],
-                    pref["urgent_in_quiet"], pref["brief_enabled"], pref["brief_time"], pref["brief_days"], pref["brief_channels"],
-                    pref["brief_when_empty"], next_brief(pref, datetime.now(UTC)), body.principal_id,
+                    json.dumps(pref["channels"]),
+                    pref["time_zone"],
+                    pref["quiet_enabled"],
+                    pref["quiet_start"],
+                    pref["quiet_end"],
+                    pref["urgent_in_quiet"],
+                    pref["brief_enabled"],
+                    pref["brief_time"],
+                    pref["brief_days"],
+                    pref["brief_channels"],
+                    pref["brief_when_empty"],
+                    next_brief(pref, datetime.now(UTC)),
+                    body.principal_id,
                 ),
             )
             return _settings(conn, body.principal_id)
@@ -435,10 +492,11 @@ def build_notifications_router(db: Database) -> APIRouter:
             from .features import is_feature_enabled
 
             if not is_feature_enabled(conn, "external_notifications", body.principal_id):
-                raise HTTPException(403, "External notification channels are disabled by feature flag policy.")
+                raise HTTPException(
+                    403, "External notification channels are disabled by feature flag policy."
+                )
             if not firm_channels(conn)["push"]["usable"]:
                 raise HTTPException(409, "push notifications are not available")
-            # A browser has one subscription: whoever signs in on it last owns it.
             row = conn.execute(
                 """insert into push_subscription (subscription_id, principal_id, endpoint, p256dh, auth, device)
                    values (%s, %s, %s, %s, %s, %s)
@@ -446,7 +504,7 @@ def build_notifications_router(db: Database) -> APIRouter:
                      auth = excluded.auth, device = excluded.device returning subscription_id""",
                 (new_id("psh"), body.principal_id, body.endpoint, body.p256dh, body.auth, body.device),
             ).fetchone()
-            conn.execute(  # an old browser that never answers must not pile up
+            conn.execute(
                 """delete from push_subscription where principal_id = %s and subscription_id not in (
                      select subscription_id from push_subscription where principal_id = %s
                      order by coalesce(last_ok_at, created_at) desc limit 10)""",
@@ -458,7 +516,8 @@ def build_notifications_router(db: Database) -> APIRouter:
     def remove_push(body: PushIn, _=EdgeOrCoreCaller) -> dict:
         with db.tx() as conn:
             n = conn.execute(
-                "delete from push_subscription where principal_id = %s and endpoint = %s", (body.principal_id, body.endpoint)
+                "delete from push_subscription where principal_id = %s and endpoint = %s",
+                (body.principal_id, body.endpoint),
             ).rowcount
         return {"removed": n}
 
@@ -495,7 +554,6 @@ def build_notifications_router(db: Database) -> APIRouter:
                 )
         return {"what": row["what"]}
 
-    # ------------------------------------------------------------------ the firm's rules
     @router.get("/v1/notification-channels")
     def list_channels(viewer: str, _=EdgeOrCoreCaller) -> dict:
         with db.tx() as conn:
@@ -510,7 +568,9 @@ def build_notifications_router(db: Database) -> APIRouter:
             }
 
     @router.patch("/v1/notification-channels/{channel}")
-    def patch_channel(channel: Literal["push", "email", "teams"], body: ChannelIn, _=EdgeOrCoreCaller) -> dict:
+    def patch_channel(
+        channel: Literal["push", "email", "teams"], body: ChannelIn, _=EdgeOrCoreCaller
+    ) -> dict:
         with db.tx() as conn:
             require_permission(conn, body.actor, "notifications.manage")
             conn.execute(
@@ -526,7 +586,9 @@ def build_notifications_router(db: Database) -> APIRouter:
         """Whether this policy's approvals may be decided in Teams. Only the policy's owner can say so."""
         with db.tx() as conn:
             _require_active(conn, body.actor)
-            p = conn.execute("select * from approval_policy where policy_id = %s for update", (policy_id,)).fetchone()
+            p = conn.execute(
+                "select * from approval_policy where policy_id = %s for update", (policy_id,)
+            ).fetchone()
             if not p:
                 raise HTTPException(404, "unknown approval policy")
             if not _owns_policy(conn, body.actor, p):
@@ -570,14 +632,13 @@ def _cursor(before: str) -> tuple[datetime | None, str]:
     return when, ident[:100]
 
 
-# What changes the list of rooms: "run" and "room", like "approval", come from triggers (migration 0047).
 ROOM_KINDS = frozenset({"message", "epoch", "epoch_rotated", "question", "run", "room", "renamed"})
 
 
 def _what(ev: dict) -> str:
     """Which part of the page to refresh. '' for changes that touch no badge."""
     if ev is WAKE:
-        return "rooms"  # which rooms one may join also goes by one's groups, barrier and wall-crossings
+        return "rooms"
     kind = str(ev.get("kind") or "")
     sid = str(ev.get("space_id") or "")
     if sid == GLOBAL_FEATURES_CHANNEL or kind == "features":

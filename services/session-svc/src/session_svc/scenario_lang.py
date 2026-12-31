@@ -32,11 +32,10 @@ from typing import Any
 MAX_CHARS = 600
 MAX_NODES = 240
 MAX_DEPTH = 24
-# Walking one node of one formula for one period is a step. A run that needs more than this is refused, not left to spin.
 MAX_STEPS = 400_000
 
-EPOCH = dt.date(1899, 12, 30)  # so that a date is the same number here and in Excel
-MIN_DAY, MAX_DAY = 61, 109_574  # 1 March 1900 (Excel's calendar is wrong before it) to 31 December 2199
+EPOCH = dt.date(1899, 12, 30)
+MIN_DAY, MAX_DAY = 61, 109_574
 
 Node = tuple
 
@@ -57,8 +56,6 @@ class Failure:
     at: str = ""
 
 
-# --------------------------------------------------------------------------------------------- reading
-
 _TOKEN_RE = re.compile(
     r"""\s*(?:
       (?P<num>(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?)(?P<unit>\s*%|\s?bps\b)?
@@ -68,12 +65,13 @@ _TOKEN_RE = re.compile(
     )""",
     re.VERBOSE,
 )
-_TIDY = str.maketrans({"×": "*", "÷": "/", "−": "-", "–": "-", "≤": "\x01", "≥": "\x02", "≠": "\x03", "“": '"', "”": '"'})
+_TIDY = str.maketrans(
+    {"×": "*", "÷": "/", "−": "-", "–": "-", "≤": "\x01", "≥": "\x02", "≠": "\x03", "“": '"', "”": '"'}
+)
 _SAME_OP = {"**": "^", "==": "=", "<>": "!="}
 _COMPARE = {"=", "!=", "<", "<=", ">", ">="}
 KEYWORDS = {"and", "or", "not", "true", "false", "if", "prev", "period", "periods"}
 
-# name -> (fewest, most) arguments
 FUNCTIONS: dict[str, tuple[int, int]] = {
     "if": (3, 3), "and": (1, 20), "or": (1, 20), "not": (1, 1), "prev": (2, 2),
     "sum": (1, 20), "avg": (1, 20), "min": (1, 20), "max": (1, 20),
@@ -84,7 +82,7 @@ FUNCTIONS: dict[str, tuple[int, int]] = {
     "date": (3, 3), "year": (1, 1), "month": (1, 1), "day": (1, 1), "edate": (2, 2), "yearfrac": (2, 2),
 }  # fmt: skip
 FLEXIBLE = {"sum", "avg", "min", "max"}
-WHOLE = {"npv", "irr", "xirr", "at", "first", "last"}  # these always read every period
+WHOLE = {"npv", "irr", "xirr", "at", "first", "last"}
 _OTHER_NAMES = {
     "average": "avg", "mean": "avg", "log": "ln", "power": "pow", "iff": "if", "iferror": "if", "ifs": "if",
     "index": "at", "vlookup": "lookup", "xlookup": "lookup", "roundup": "ceil", "rounddown": "floor", "int": "floor",
@@ -109,8 +107,16 @@ def _tokens(text: str) -> list[tuple[str, Any, str]]:
         m = _TOKEN_RE.match(src, pos)
         if not m or m.end() == pos:
             bad = src[pos:].strip()[:1]
-            hint = {"&": "; write `and`", "|": "; write `or`", "$": "; leave out currency signs", "[": "; use at(name, 3) for one period",
-                    ".": "; names have no dots", "%": "; a percent sign goes straight after a number", "?": "; write if(test, then, otherwise)", ";": "; separate arguments with commas"}.get(bad, "")  # fmt: skip
+            hint = {
+                "&": "; write `and`",
+                "|": "; write `or`",
+                "$": "; leave out currency signs",
+                "[": "; use at(name, 3) for one period",
+                ".": "; names have no dots",
+                "%": "; a percent sign goes straight after a number",
+                "?": "; write if(test, then, otherwise)",
+                ";": "; separate arguments with commas",
+            }.get(bad, "")
             raise FormulaError(f"can't read `{bad}`{hint}")
         raw = m[0].strip()
         if m["num"] is not None:
@@ -118,12 +124,20 @@ def _tokens(text: str) -> list[tuple[str, Any, str]]:
             if len(digits) > 1 and digits[0] == "0" and digits[1].isdigit():
                 raise FormulaError(f"can't read `{digits}`; write large numbers without commas, like 1000000")
             if m.end() < len(src) and (src[m.end()].isalpha() or src[m.end()] == "_"):
-                raise FormulaError(f"can't read `{raw}{src[m.end()]}…`; names can't start with a digit, and units belong on the input")
+                raise FormulaError(
+                    f"can't read `{raw}{src[m.end()]}…`; names can't start with a digit, and units belong on the input"
+                )
             unit = (m["unit"] or "").strip()
             value = float(digits)
             if not math.isfinite(value):
                 raise FormulaError(f"`{digits}` is too large")
-            out.append(("num", value / 100 if unit == "%" else value / 10_000 if unit == "bps" else value, digits + unit))
+            out.append(
+                (
+                    "num",
+                    value / 100 if unit == "%" else value / 10_000 if unit == "bps" else value,
+                    digits + unit,
+                )
+            )
         elif m["name"] is not None:
             out.append(("name", m["name"].lower(), raw))
         elif m["op"]:
@@ -163,7 +177,9 @@ class _Reader:
     def expect(self, op: str, where: str) -> None:
         if not self.is_op(op):
             t = self.peek()
-            raise FormulaError(f"expected `{op}` {where}" + (f", found `{t[2]}`" if t else ", but the formula ends there"))
+            raise FormulaError(
+                f"expected `{op}` {where}" + (f", found `{t[2]}`" if t else ", but the formula ends there")
+            )
         self.i += 1
 
     def expression(self) -> Node:
@@ -286,13 +302,18 @@ class _Reader:
         if value in ("period", "periods"):
             return self.node(value)
         if value in KEYWORDS:
-            raise FormulaError(f"`{value}` needs brackets" if value in FUNCTIONS else f"didn't expect `{raw}`")
+            raise FormulaError(
+                f"`{value}` needs brackets" if value in FUNCTIONS else f"didn't expect `{raw}`"
+            )
         return self.node("name", value)
 
     def call(self, name: str) -> Node:
         if name not in FUNCTIONS:
             other = _OTHER_NAMES.get(name)
-            raise FormulaError(f"there is no function `{name}`" + (f"; use `{other}`" if other else _suggest(name, FUNCTIONS)))
+            raise FormulaError(
+                f"there is no function `{name}`"
+                + (f"; use `{other}`" if other else _suggest(name, FUNCTIONS))
+            )
         self.i += 1
         args: list[Node] = []
         if not self.is_op(")"):
@@ -305,7 +326,9 @@ class _Reader:
         if not low <= len(args) <= high:
             wanted = str(low) if low == high else f"at least {low}" if high == 20 else f"{low} to {high}"
             extra = " (the second is its value before the first period)" if name == "prev" else ""
-            raise FormulaError(f"`{name}` takes {wanted} argument{'' if wanted == '1' else 's'}{extra}, not {len(args)}")
+            raise FormulaError(
+                f"`{name}` takes {wanted} argument{'' if wanted == '1' else 's'}{extra}, not {len(args)}"
+            )
         return self.node("call", name, tuple(args))
 
 
@@ -328,17 +351,14 @@ def parse(text: str) -> Node:
     return tree
 
 
-# --------------------------------------------------------------------------------------------- checking
-
-
 @dataclass(frozen=True)
 class Name:
     """What the checker knows about a name: its kind of value, and whether it has one value per period."""
 
-    kind: str  # number | bool | text | table
+    kind: str
     per_period: bool = False
-    options: tuple[str, ...] = ()  # the choices of a text input, or a table's keys
-    table_key: str = ""  # number | text, for tables
+    options: tuple[str, ...] = ()
+    table_key: str = ""
 
 
 @dataclass
@@ -395,8 +415,14 @@ def check(tree: Node, names: dict[str, Name], *, per_period: bool, has_periods: 
         got = walk(node, each)
         if got != kind:
             words = {"number": "a number", "bool": "a yes/no test", "text": "a choice"}
-            extra = "; use if(test, 1, 0) to turn a test into a number" if (kind, got) == ("number", "bool") else ""
-            extra = "; compare it with something, e.g. `x > 0`" if (kind, got) == ("bool", "number") else extra
+            extra = (
+                "; use if(test, 1, 0) to turn a test into a number"
+                if (kind, got) == ("number", "bool")
+                else ""
+            )
+            extra = (
+                "; compare it with something, e.g. `x > 0`" if (kind, got) == ("bool", "number") else extra
+            )
             raise FormulaError(f"{what} must be {words[kind]}, not {words[got]}{extra}")
 
     def every(node: Node, what: str) -> None:
@@ -408,7 +434,7 @@ def check(tree: Node, names: dict[str, Name], *, per_period: bool, has_periods: 
         else:
             want(node, "number", False, what)
 
-    reading: list[bool] = []  # non-empty while inside an argument that is read for every period
+    reading: list[bool] = []
 
     def note(n: str) -> None:
         if names[n].per_period and reading:
@@ -496,14 +522,18 @@ def check(tree: Node, names: dict[str, Name], *, per_period: bool, has_periods: 
             return "bool"
         if fn == "prev":
             if args[0][0] != "name":
-                raise FormulaError("`prev` takes a name; put the calculation in its own per-period formula first")
+                raise FormulaError(
+                    "`prev` takes a name; put the calculation in its own per-period formula first"
+                )
             n = args[0][1]
             if n not in names:
                 raise FormulaError(f"unknown name `{n}`{_suggest(n, names)}")
             if not each:
                 raise FormulaError("`prev` only means something in a per-period formula")
             if not names[n].per_period or names[n].kind != "number":
-                raise FormulaError(f"`{n}` has one value, not one for each period, so it has no previous period")
+                raise FormulaError(
+                    f"`{n}` has one value, not one for each period, so it has no previous period"
+                )
             (uses.whole if reading else uses.before).add(n)
             want(args[1], "number", each, "the starting value of `prev`")
             return "number"
@@ -511,11 +541,16 @@ def check(tree: Node, names: dict[str, Name], *, per_period: bool, has_periods: 
             t = args[0]
             if t[0] != "name" or t[1] not in names or names[t[1]].kind != "table":
                 tables = [n for n, i in names.items() if i.kind == "table"]
-                raise FormulaError("`lookup` needs one of the calculator's tables first" + (f": {', '.join(tables)}" if tables else ""))
+                raise FormulaError(
+                    "`lookup` needs one of the calculator's tables first"
+                    + (f": {', '.join(tables)}" if tables else "")
+                )
             uses.tables.add(t[1])
             got = walk(args[1], each)
             if got != names[t[1]].table_key:
-                raise FormulaError(f"the key for `{t[1]}` must be {'a choice' if names[t[1]].table_key == 'text' else 'a number'}")
+                raise FormulaError(
+                    f"the key for `{t[1]}` must be {'a choice' if names[t[1]].table_key == 'text' else 'a number'}"
+                )
             if got == "text":
                 missing = [o for o in names[args[1][1]].options if o not in names[t[1]].options]
                 if missing:
@@ -548,7 +583,9 @@ def check(tree: Node, names: dict[str, Name], *, per_period: bool, has_periods: 
         if fn == "round" and len(args) == 2:
             digits = args[1][1] if args[1][0] == "neg" else args[1]
             if digits[0] != "num" or not digits[1].is_integer() or digits[1] > 12:
-                raise FormulaError("the decimals in `round` must be a plain whole number up to 12, like round(x, 2)")
+                raise FormulaError(
+                    "the decimals in `round` must be a plain whole number up to 12, like round(x, 2)"
+                )
         for a in args:
             want(a, "number", each, f"each value in `{fn}`")
         return "number"
@@ -557,9 +594,6 @@ def check(tree: Node, names: dict[str, Name], *, per_period: bool, has_periods: 
     if kind == "text":
         raise FormulaError("the result must be a number or a yes/no test")
     return kind, uses
-
-
-# --------------------------------------------------------------------------------------------- arithmetic
 
 
 def same_number(a: float, b: float) -> bool:
@@ -573,7 +607,7 @@ def round_half_away(x: float, digits: int = 0) -> float:
     scaled = abs(x) * scale if digits >= 0 else abs(x) / scale
     if scaled >= 1e15:
         return x
-    shown = Context(prec=15, rounding=ROUND_HALF_UP).create_decimal(scaled)  # formatting would round halves to even
+    shown = Context(prec=15, rounding=ROUND_HALF_UP).create_decimal(scaled)
     whole = math.floor(float(shown) + 0.5)
     out = whole / scale if digits >= 0 else whole * scale
     return -out if x < 0 else out
@@ -676,9 +710,9 @@ def _solve(f: Callable[[float], float], grid: list[float], unique: bool) -> floa
     return (lo + hi) / 2
 
 
-_MIN_LOG_RATE = -math.log(100.0)  # rate = -99%
-_MAX_LOG_RATE = math.log(10_000.0)  # rate = +999,900%
-_FACTORS = [10.0 ** (-4.0 + 6.0 * i / 400) for i in range(401)]  # 0.0001 to 100 (+999,900% to -99%)
+_MIN_LOG_RATE = -math.log(100.0)
+_MAX_LOG_RATE = math.log(10_000.0)
+_FACTORS = [10.0 ** (-4.0 + 6.0 * i / 400) for i in range(401)]
 _LOG_RATES = [_MIN_LOG_RATE + (_MAX_LOG_RATE - _MIN_LOG_RATE) * i / 400 for i in range(401)]
 
 
@@ -739,7 +773,6 @@ def xirr(flows: list[float], days: list[float]) -> float:
     longest = years[-1]
 
     def worth(u: float) -> float:
-        # Only the sign matters. Measuring from the far end when the rate is negative keeps every power below 1.
         origin = longest if u < 0 else 0.0
         total = 0.0
         for v, y in zip(ordered_flows, years, strict=True):
@@ -774,9 +807,6 @@ def _pv(rate: float, n: float, pmt: float, fv: float) -> float:
 def _fv(rate: float, n: float, pmt: float, pv: float) -> float:
     g = _growth(rate, n)
     return -(pv + pmt * n) if g == 0 else -(pv * (g + 1) + pmt * g / rate)
-
-
-# --------------------------------------------------------------------------------------------- walking
 
 
 @dataclass(frozen=True)

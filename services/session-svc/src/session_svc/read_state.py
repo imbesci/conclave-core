@@ -16,10 +16,9 @@ from .compliance import expire_wall_crossings
 from .live import hub
 from .notify import user_channel
 
-CAP = 100  # shown as "99+"
+CAP = 100
 FEED_KINDS = ("chat", "task", "agent")
 
-# The person must still be in the room and able to read every label on the notification, regardless of text.
 VISIBLE_SQL = """(n.space_id is null or exists (
   select 1 from space_member vm join space vs using (space_id)
   where vm.space_id = n.space_id and vm.principal_id = n.principal_id
@@ -41,7 +40,9 @@ def member_floor(conn, space_id: str, principal_id: str) -> int:
     return int(row["joined_epoch"]) if row["kind"] == "private" else 0
 
 
-def room_counts(conn, principal_id: str, permitted: frozenset[int], space_id: str | None = None) -> list[dict]:
+def room_counts(
+    conn, principal_id: str, permitted: frozenset[int], space_id: str | None = None
+) -> list[dict]:
     return conn.execute(
         """
         select sm.space_id, coalesce(r.muted, false) as muted, coalesce(r.marked_unread, false) as marked_unread,
@@ -79,7 +80,8 @@ def summary(conn, principal_id: str) -> dict[str, Any]:
     expire_wall_crossings(conn, principal_id=principal_id)
     permitted = viewer_permitted(conn, principal_id)
     rooms = [
-        r for r in room_counts(conn, principal_id, permitted)
+        r
+        for r in room_counts(conn, principal_id, permitted)
         if r["unread"] or r["mentions"] or r["muted"] or r["marked_unread"]
     ]
     rows = conn.execute(
@@ -89,7 +91,9 @@ def summary(conn, principal_id: str) -> dict[str, Any]:
         {"pid": principal_id, "permitted": sorted(permitted), "lim": CAP * 2},
     ).fetchall()
     vis_cache: dict[tuple[Any, ...], bool] = {}
-    visible_rows = [r for r in rows if approval_notification_visible(conn, r, for_delivery=False, cache=vis_cache)]
+    visible_rows = [
+        r for r in rows if approval_notification_visible(conn, r, for_delivery=False, cache=vis_cache)
+    ]
     capped = visible_rows[:CAP]
     approval_n = sum(
         1 for r in capped if r["kind"] in APPROVAL_REQUEST_KINDS and not (r.get("settled") or "").strip()
@@ -98,8 +102,14 @@ def summary(conn, principal_id: str) -> dict[str, Any]:
 
 
 def mark_room(
-    conn, principal_id: str, space_id: str, *, message_id: str | None = None, unread: bool = False,
-    muted: bool | None = None, thread_root_id: str | None = None,
+    conn,
+    principal_id: str,
+    space_id: str,
+    *,
+    message_id: str | None = None,
+    unread: bool = False,
+    muted: bool | None = None,
+    thread_root_id: str | None = None,
 ) -> dict:
     """Read up to ``message_id`` (or to now), mark unread from ``message_id`` (or from the last message), or mute."""
     floor = member_floor(conn, space_id, principal_id)
@@ -158,10 +168,12 @@ def mark_room(
             _read_mentions(conn, principal_id, space_id, up_to=at)
     hub.publish_space_event(user_channel(principal_id), "read", conn=conn)
     rows = room_counts(conn, principal_id, frozenset(permitted), space_id)
-    return rows[0] if rows else {"space_id": space_id, "unread": 0, "mentions": 0}  # an archived session has no badge
+    return rows[0] if rows else {"space_id": space_id, "unread": 0, "mentions": 0}
 
 
-def _read_mentions(conn, principal_id: str, space_id: str, *, up_to=None, thread_root_id: str | None = None) -> None:
+def _read_mentions(
+    conn, principal_id: str, space_id: str, *, up_to=None, thread_root_id: str | None = None
+) -> None:
     """Seeing the message also reads what told the person about it."""
     if thread_root_id:
         seen = conn.execute(

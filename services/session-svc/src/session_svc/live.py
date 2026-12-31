@@ -27,13 +27,13 @@ from conclave_labels import label_set_readable
 log = logging.getLogger("conclave.session.live")
 
 MAX_DRAFT_CHARS = 131_072
-MAX_ACTIVITIES_PER_AGENT = 40  # each agent keeps its own latest steps, so busy ones never push out another's
+MAX_ACTIVITIES_PER_AGENT = 40
 MAX_TOTAL_ACTIVITIES = 200
 MAX_SUBAGENTS = 100
 ENDED = ("done", "failed", "cancelled")
-DRAFT_TTL_SECONDS = 3600.0  # a step can be silent for long; the end of a run clears its draft at once
+DRAFT_TTL_SECONDS = 3600.0
 CLOSED_TOMBSTONE_TTL_SECONDS = 120.0
-PRESENCE_TTL_SECONDS = 40.0  # for a page that doesn't say how often it reports; else two and a half times that
+PRESENCE_TTL_SECONDS = 40.0
 TYPING_TTL_SECONDS = 6.0
 SWEEP_INTERVAL_SECONDS = 5.0
 NOTIFY_CHANNEL = "conclave_live"
@@ -63,14 +63,14 @@ class TaskStreamDraft:
     vis_labels: list[int] = field(default_factory=list)
     text: str = ""
     thinking: str = ""
-    thinking_before: str = ""  # the reasoning of the model's earlier turns, kept in front of the present one
+    thinking_before: str = ""
     activities: list[dict[str, Any]] = field(default_factory=list)
-    subagents: dict[str, dict[str, Any]] = field(default_factory=dict)  # by the subagent's task id, oldest first
-    subagent_steps: dict[str, set[str]] = field(default_factory=dict)  # every step counted, also those no longer listed
+    subagents: dict[str, dict[str, Any]] = field(default_factory=dict)
+    subagent_steps: dict[str, set[str]] = field(default_factory=dict)
     steers: list[dict[str, Any]] = field(default_factory=list)
-    writing: dict[str, Any] | None = None  # the tool call the model is still writing: {"tool", "lines"}
-    phase: str = ""  # the kind of the last frame, so whoever opens the page later sees what is going on now
-    started_at: str | None = None  # when the run began, not when its first frame came
+    writing: dict[str, Any] | None = None
+    phase: str = ""
+    started_at: str | None = None
     seq: int = 0
     updated_at: float = field(default_factory=time.monotonic)
 
@@ -115,22 +115,32 @@ class TaskStreamDraft:
             "agent_task_id": agent,
         }
         for key, limit in (
-            ("parent_task_id", 120), ("child_task_id", 120), ("title", 120), ("args_preview", 400), ("detail", 1200),
-            ("error", 1200), ("started_at", 64), ("ended_at", 64),
-        ):  # fmt: skip
+            ("parent_task_id", 120),
+            ("child_task_id", 120),
+            ("title", 120),
+            ("args_preview", 400),
+            ("detail", 1200),
+            ("error", 1200),
+            ("started_at", 64),
+            ("ended_at", 64),
+        ):
             if event.get(key):
                 entry[key] = str(event[key])[:limit]
         if entry["status"] in ENDED:
             entry.setdefault("ended_at", now)
         else:
-            entry.pop("ended_at", None)  # it goes on
+            entry.pop("ended_at", None)
         for idx, existing in enumerate(self.activities):
             if existing["step_id"] == step_id and existing["agent_task_id"] == agent:
                 for key in ("args_preview", "child_task_id"):
                     if existing.get(key):
                         entry.setdefault(key, existing[key])
-                # What it is called and when it got in line, began and ended is settled the first time it is said.
-                for key in ("title", "queued_at", "started_at", *(("ended_at",) if entry["status"] in ENDED else ())):
+                for key in (
+                    "title",
+                    "queued_at",
+                    "started_at",
+                    *(("ended_at",) if entry["status"] in ENDED else ()),
+                ):
                     if existing.get(key):
                         entry[key] = existing[key]
                 self.activities[idx] = entry
@@ -140,7 +150,7 @@ class TaskStreamDraft:
             self._trim_activities(agent)
         if entry["status"] != "queued":
             entry.setdefault("started_at", now)
-        elif not entry.get("started_at"):  # one that worked before is only back in line
+        elif not entry.get("started_at"):
             entry.setdefault("queued_at", now)
         began = event.get("_child_created_at") or now
         if from_subagent:
@@ -164,7 +174,13 @@ class TaskStreamDraft:
     def _subagent(self, task_id: str, parent: str | None) -> dict[str, Any]:
         sub = self.subagents.get(task_id)
         if sub is None:
-            sub = {"task_id": task_id, "parent_task_id": parent or self.task_id, "role": "", "status": "running", "step_count": 0}
+            sub = {
+                "task_id": task_id,
+                "parent_task_id": parent or self.task_id,
+                "role": "",
+                "status": "running",
+                "step_count": 0,
+            }
             self.subagents[task_id] = sub
             if len(self.subagents) > MAX_SUBAGENTS:
                 oldest = next(iter(self.subagents))
@@ -177,7 +193,6 @@ class TaskStreamDraft:
         sub = self._subagent(entry["child_task_id"], self.task_id)
         sub["role"] = entry["tool"].partition(".")[2] or sub["role"]
         if sub["status"] in ENDED and sub.get("spawned_from_step_id") not in (None, entry["step_id"]):
-            # Another call for the same subagent: its lead gave it more to do.
             sub["status"] = "running"
             sub.pop("ended_at", None)
         sub["spawned_from_step_id"] = entry["step_id"]
@@ -237,7 +252,6 @@ def strip_internal(event: dict[str, Any]) -> dict[str, Any]:
 @dataclass
 class _PresenceEntry:
     display_name: str
-    # Multi-tab reference map: client_id -> last_seen_monotonic
     clients: dict[str, float] = field(default_factory=dict)
 
 
@@ -248,17 +262,14 @@ class LiveHub:
         self.origin_id = uuid.uuid4().hex[:12]
         self._lock = threading.Lock()
         self._drafts: dict[str, dict[str, TaskStreamDraft]] = defaultdict(dict)
-        # Tombstones for terminally cleared tasks (done/cancelled/failed) so late in-flight frames never resurrect drafts.
         self._closed_tasks: dict[str, float] = {}
-        # Ephemeral room presence (never defaultdict, so misses/leaves never allocate empty space entries — M11):
-        # space_id -> { principal_id: _PresenceEntry }
         self._presence: dict[str, dict[str, _PresenceEntry]] = {}
-        # Ephemeral room typing: space_id -> { principal_id: (display_name, expires_at_monotonic, thread_root_id, vis_epoch, vis_labels) }
         self._typing: dict[str, dict[str, tuple[str, float, str | None, int | None, list[int]]]] = {}
         self._last_sweep = time.monotonic()
         self._last_spillover_prune = 0.0
-        # space_id -> set of (loop, asyncio.Queue)
-        self._subs: dict[str, set[tuple[asyncio.AbstractEventLoop, asyncio.Queue[dict[str, Any]]]]] = defaultdict(set)
+        self._subs: dict[str, set[tuple[asyncio.AbstractEventLoop, asyncio.Queue[dict[str, Any]]]]] = (
+            defaultdict(set)
+        )
         self._pg_stop = threading.Event()
         self._pg_lock = threading.Lock()
         self._pg_thread: threading.Thread | None = None
@@ -267,8 +278,10 @@ class LiveHub:
     def ensure_pg_listener(self) -> None:
         """Restart the cross-replica PG LISTEN thread if it ever exited unexpectedly (fixes C3)."""
         with self._pg_lock:
-            if self._pg_conn_factory is not None and not self._pg_stop.is_set() and (
-                self._pg_thread is None or not self._pg_thread.is_alive()
+            if (
+                self._pg_conn_factory is not None
+                and not self._pg_stop.is_set()
+                and (self._pg_thread is None or not self._pg_thread.is_alive())
             ):
                 self._start_pg_listener_locked(self._pg_conn_factory)
 
@@ -300,10 +313,7 @@ class LiveHub:
                             except Exception:
                                 log.debug("diagram hub resync trigger failed", exc_info=True)
                         connected_once = True
-                        # Keep ONE connection open across notifies(timeout=2.0) windows (H3).
                         while not self._pg_stop.is_set():
-                            # Taken in full before any is handled: the connection is locked while it hands them out, so
-                            # loading a spilled frame meanwhile would wait forever.
                             for note in list(conn.notifies(timeout=2.0, stop_after=1)):
                                 if self._pg_stop.is_set():
                                     break
@@ -314,7 +324,6 @@ class LiveHub:
                                     continue
                                 if not isinstance(payload, dict):
                                     continue
-                                # Skip notifications emitted by this same pod to prevent double delivery (H2).
                                 if payload.get("origin") == self.origin_id:
                                     continue
                                 payload.pop("origin", None)
@@ -375,7 +384,6 @@ class LiveHub:
                                     else:
                                         self._dispatch_local(sid, payload, from_pg=True)
                                 except Exception:
-                                    # Isolate bad payload so LISTEN loop never dies (C3).
                                     log.exception("live pg listener failed to dispatch %s event", ptype)
                             self._sweep_stale()
                             try:
@@ -384,7 +392,7 @@ class LiveHub:
                                 diagram_hub.sweep_stale()
                             except Exception:
                                 log.debug("diagram hub sweep failed", exc_info=True)
-                except Exception as exc:  # noqa: BLE001  also a failed AWS sign-in: nothing else would start this thread again
+                except Exception as exc:
                     if not self._pg_stop.is_set():
                         log.warning("live pg listener reconnecting in %.1fs: %s", backoff, exc)
                         self._pg_stop.wait(backoff)
@@ -645,12 +653,14 @@ class LiveHub:
         if conn is not None:
             after_commit(
                 conn,
-                lambda sid=space_id, pid=principal_id, dn=display_name, on=online, c=cid: self._apply_presence_local(
-                    sid, pid, dn, online=on, client_id=c, ttl=ttl
+                lambda sid=space_id, pid=principal_id, dn=display_name, on=online, c=cid: (
+                    self._apply_presence_local(sid, pid, dn, online=on, client_id=c, ttl=ttl)
                 ),
             )
             return self.active_presence(space_id)
-        return self._apply_presence_local(space_id, principal_id, display_name, online=online, client_id=cid, ttl=ttl)
+        return self._apply_presence_local(
+            space_id, principal_id, display_name, online=online, client_id=cid, ttl=ttl
+        )
 
     def update_typing(
         self,
@@ -678,8 +688,10 @@ class LiveHub:
         if conn is not None:
             after_commit(
                 conn,
-                lambda sid=space_id, pid=principal_id, dn=display_name, ty=typing, th=thread_root_id, ve=vis_epoch, vl=list(vis_labels or []): self._apply_typing_local(
-                    sid, pid, dn, typing=ty, thread_root_id=th, vis_epoch=ve, vis_labels=vl
+                lambda sid=space_id, pid=principal_id, dn=display_name, ty=typing, th=thread_root_id, ve=vis_epoch, vl=list(vis_labels or []): (
+                    self._apply_typing_local(
+                        sid, pid, dn, typing=ty, thread_root_id=th, vis_epoch=ve, vis_labels=vl
+                    )
                 ),
             )
             return self.active_typing(space_id)
@@ -729,7 +741,6 @@ class LiveHub:
                 self._closed_tasks[task_id] = time.monotonic()
             return True
 
-        # Reject late/in-flight frames for terminally completed/cancelled/failed tasks (M9).
         closed_at = self._closed_tasks.get(task_id)
         if closed_at is not None:
             if time.monotonic() - closed_at <= CLOSED_TOMBSTONE_TTL_SECONDS:
@@ -738,7 +749,6 @@ class LiveHub:
 
         draft = self._drafts.get(space_id, {}).get(task_id)
         if kind == "subagent":
-            # How a subagent ended, for those who watch its run. It starts no draft and touches nothing of the lead's.
             sub = draft.subagents.get(str(event.get("child_task_id") or "")) if draft else None
             if not sub or sub["status"] in ENDED:
                 return False
@@ -749,7 +759,9 @@ class LiveHub:
             event["run_started_at"] = draft.started_at
             draft.updated_at = time.monotonic()
             return True
-        from_subagent = bool(event.get("parent_task_id")) or (event.get("agent_task_id") or task_id) != task_id
+        from_subagent = (
+            bool(event.get("parent_task_id")) or (event.get("agent_task_id") or task_id) != task_id
+        )
         if from_subagent and kind != "activity":
             return False
         ev_vis_epoch = event.get("_vis_epoch")
@@ -775,19 +787,15 @@ class LiveHub:
                 )
             if ev_vis_labels:
                 draft.vis_labels = sorted(set(draft.vis_labels) | set(ev_vis_labels))
-        # For pages that are open since before the run began and so never get a snapshot of it.
         event["run_started_at"] = draft.started_at
 
         if from_subagent:
-            # The draft is the lead's: a subagent adds its steps and leaves the words, the phase and the counter alone.
             draft.updated_at = time.monotonic()
             draft.add_activity(event, from_subagent=True)
-            # An open page lists only the latest steps, so it can't tell a new one from one it no longer has.
             event["step_count"] = draft.subagents[str(event.get("agent_task_id") or task_id)]["step_count"]
             return True
 
         seq = int(event.get("seq") or 0)
-        # Reject duplicate or out-of-order token/thinking frames (seq <= draft.seq) so deltas are strictly idempotent (H2).
         if kind in ("token", "thinking", "writing") and seq and seq <= draft.seq:
             return False
         if seq and seq > draft.seq:
@@ -800,7 +808,10 @@ class LiveHub:
         if kind != "steer":
             draft.phase = str(kind)
             if kind == "writing":
-                w: dict[str, Any] = {"tool": str(event.get("tool") or ""), "lines": int(event.get("lines") or 0)}
+                w: dict[str, Any] = {
+                    "tool": str(event.get("tool") or ""),
+                    "lines": int(event.get("lines") or 0),
+                }
                 if event.get("chars") is not None:
                     w["chars"] = int(event["chars"])
                 if isinstance(event.get("preview"), str) and event["preview"]:
@@ -814,7 +825,6 @@ class LiveHub:
             elif isinstance(event.get("delta"), str):
                 draft.text = (event["delta"] if reset else draft.text + event["delta"])[:MAX_DRAFT_CHARS]
         elif kind == "thinking":
-            # Each model turn starts its reasoning afresh. The earlier turns stay, as they do on an open page.
             if reset:
                 draft.thinking_before = f"{draft.thinking}\n\n" if draft.thinking else ""
                 draft.thinking = draft.thinking_before
@@ -834,7 +844,11 @@ class LiveHub:
                         draft.steers[idx] = {
                             "steer_id": steer_id,
                             "author": str(event.get("author") or existing.get("author") or ""),
-                            "text": str(event.get("text") if event.get("text") is not None else existing.get("text") or "")[:2000],
+                            "text": str(
+                                event.get("text")
+                                if event.get("text") is not None
+                                else existing.get("text") or ""
+                            )[:2000],
                             "applied": bool(existing.get("applied")) or applied,
                         }
                         updated = True
@@ -874,15 +888,12 @@ class LiveHub:
             if len(raw.encode("utf-8")) <= 7000:
                 conn.execute("select pg_notify(%s, %s)", (NOTIFY_CHANNEL, raw))
             else:
-                # Spill frames >7KB to transient UNLOGGED storage and notify peers by frame_id so
-                # multi-replica EKS deployments never silently drop large stream payloads.
                 frame_id = f"lf_{uuid.uuid4().hex[:20]}"
                 space_id = str(event.get("space_id") or "")
                 conn.execute(
                     "insert into live_frame_spillover (frame_id, space_id, payload) values (%s, %s, %s::jsonb)",
                     (frame_id, space_id, raw),
                 )
-                # Keep spillover table tiny without scanning/deleting on every single >7KB frame.
                 now_mono = time.monotonic()
                 if now_mono - self._last_spillover_prune >= 30.0:
                     self._last_spillover_prune = now_mono
@@ -1012,9 +1023,9 @@ class LiveHub:
             event["started_at"] = utc_iso(started_at)
         if ended_at:
             event["ended_at"] = utc_iso(ended_at)
-        event["_at"] = utc_iso()  # one clock for every replica
+        event["_at"] = utc_iso()
         if kind in ("activity", "subagent"):
-            event["server_time"] = event["_at"]  # so a page whose own clock is off can still tell how long things take
+            event["server_time"] = event["_at"]
         if run_started_at:
             event["_run_started_at"] = run_started_at
         if child_created_at:
@@ -1168,7 +1179,6 @@ class LiveHub:
 
         return q, _unsub
 
-
     def subscribe_changes(
         self, channels: set[str]
     ) -> tuple[asyncio.Queue[dict[str, Any]], Callable[[set[str]], None], Callable[[], None]]:
@@ -1197,7 +1207,7 @@ class LiveHub:
 
 
 class _ChangesOnly(asyncio.Queue):
-    def full(self) -> bool:  # a full queue already says "look again"; dropping the newest loses nothing
+    def full(self) -> bool:
         return False
 
     def put_nowait(self, item: dict[str, Any]) -> None:

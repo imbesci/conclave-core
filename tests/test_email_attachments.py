@@ -15,17 +15,34 @@ def email(apps, tmp_path):
     desk = f.group("desk", "Desk")
     ana, ben = f.principal("ana", "Ana", groups=[desk]), f.principal("ben", "Ben", groups=[desk])
     role = f"mailer_{f.tag}"
-    ok(f.s.post("/v1/agent-definitions", json={"role": role, "version": 1, "tools": ["actions.email_send"], "description": "test"}))
+    ok(
+        f.s.post(
+            "/v1/agent-definitions",
+            json={"role": role, "version": 1, "tools": ["actions.email_send"], "description": "test"},
+        )
+    )
     room = f.space(ana, [ben], name="Deal")
 
-    def send(name: str, data: bytes | None, *, stored: str = "Nothing to see", inline: str | None = None) -> dict:
+    def send(
+        name: str, data: bytes | None, *, stored: str = "Nothing to see", inline: str | None = None
+    ) -> dict:
         art = f.upload(room, ana, name, kind="text", text=stored)
         path = tmp_path / f"{uuid.uuid4().hex}-{name}"
         path.write_bytes(data or b"")
-        f.sql("update artifact set uri = %s, inline_content = %s where artifact_id = %s", f"file://{path}", inline, art)
+        f.sql(
+            "update artifact set uri = %s, inline_content = %s where artifact_id = %s",
+            f"file://{path}",
+            inline,
+            art,
+        )
         task = f.task(room, ana, role=role)["task_id"]
         args = {"to": [ben], "subject": "Hello", "body": "See attached", "attachments": [art]}
-        return ok(f.s.post("/v1/tasks/check-tool-approval", json={"task_id": task, "tool": "actions.email_send", "args": args}))
+        return ok(
+            f.s.post(
+                "/v1/tasks/check-tool-approval",
+                json={"task_id": task, "tool": "actions.email_send", "args": args},
+            )
+        )
 
     return send
 
@@ -41,15 +58,22 @@ KEY = "AKIAIOSFODNN7EXAMPLE"
 
 
 def test_a_clean_file_waits_for_approval(email):
-    for got in (email("Memo.docx", docx("Quarterly summary")), email("Chart.html", None, inline="<p>Quarterly summary</p>")):
+    for got in (
+        email("Memo.docx", docx("Quarterly summary")),
+        email("Chart.html", None, inline="<p>Quarterly summary</p>"),
+    ):
         assert got["status"] == "approval_required", got
 
 
-@pytest.mark.parametrize("send", [
-    lambda email: email("Memo.docx", docx(KEY)),
-    lambda email: email("Page.html", None, inline=f"<p>{KEY}</p>"),
-    lambda email: email("Scan.png", b"\x89PNG\r\n\x1a\n", stored=f"Read from the picture: {KEY}"),
-], ids=["a word cut by formatting", "a page made here", "words read from a scan"])  # fmt: skip
+@pytest.mark.parametrize(
+    "send",
+    [
+        lambda email: email("Memo.docx", docx(KEY)),
+        lambda email: email("Page.html", None, inline=f"<p>{KEY}</p>"),
+        lambda email: email("Scan.png", b"\x89PNG\r\n\x1a\n", stored=f"Read from the picture: {KEY}"),
+    ],
+    ids=["a word cut by formatting", "a page made here", "words read from a scan"],
+)
 def test_a_secret_stops_it(email, send):
     got = send(email)
     assert got["status"] == "declined" and "blocked by DLP" in got["reason"]
@@ -59,4 +83,7 @@ def test_a_secret_stops_it(email, send):
 def test_a_file_that_cannot_be_read_is_not_sent_and_says_why(email, name):
     got = email(name, b"cut short")
     assert got["status"] == "declined"
-    assert got["reason"] == f"{name} can't be checked for sensitive content, so it can't be sent: it is damaged or password protected."
+    assert (
+        got["reason"]
+        == f"{name} can't be checked for sensitive content, so it can't be sent: it is damaged or password protected."
+    )

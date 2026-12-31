@@ -210,7 +210,12 @@ def _restart_schedules(conn, workflow_id: str) -> None:
     ).fetchall():
         conn.execute(
             "update workflow_trigger set next_run_at = %s, updated_at = now() where trigger_id = %s",
-            (next_cron_time(t["cron_expr"], t["timezone"] or "America/New_York", after=now, raise_if_none=False), t["trigger_id"]),
+            (
+                next_cron_time(
+                    t["cron_expr"], t["timezone"] or "America/New_York", after=now, raise_if_none=False
+                ),
+                t["trigger_id"],
+            ),
         )
 
 
@@ -220,18 +225,21 @@ def _can_view_workflow(conn, wf: dict, viewer: str) -> bool:
             return True
         if can_any(conn, viewer, "automations.manage", "audit.view", division_id=wf["division_id"]):
             return True
-        div = conn.execute("select group_ids from division where division_id = %s", (wf["division_id"],)).fetchone()
+        div = conn.execute(
+            "select group_ids from division where division_id = %s", (wf["division_id"],)
+        ).fetchone()
         if not div:
             return False
         user_groups = {
             r["group_id"]
-            for r in conn.execute("select group_id from principal_group where principal_id = %s", (viewer,)).fetchall()
+            for r in conn.execute(
+                "select group_id from principal_group where principal_id = %s", (viewer,)
+            ).fetchall()
         }
         return bool(set(div["group_ids"] or []) & user_groups)
     if wf["scope"] == "user":
         return wf.get("owner_principal_id") == viewer and may_read_draft(conn, wf, viewer)
     if wf["scope"] == "space":
-        # Live room membership is required even for the workflow owner (H4).
         if not wf.get("space_id"):
             return False
         return bool(
@@ -294,7 +302,6 @@ def _filter_run_for_viewer(
 ) -> dict | None:
     """Apply membership, private-room joined_epoch, and IFC label filtering to a workflow_run row (H4)."""
     if not is_member:
-        # Non-member admins see metadata only (status/timing) — never room summaries!
         return {**run, "summary": "", "error": ""}
     if space_kind == "private" and (run.get("epoch") is None or int(run["epoch"]) < min_epoch):
         return None
@@ -345,7 +352,9 @@ def _build_workflow_prompt(
             serialized = json.dumps(compact, default=str)[:14_000]
             parts.append(f"Triggering event(s):\n```json\n{serialized}\n```")
     if wf.get("instructions"):
-        parts.append("Execute your workflow instructions thoroughly and deliver a concise summary of what you found and did.")
+        parts.append(
+            "Execute your workflow instructions thoroughly and deliver a concise summary of what you found and did."
+        )
     return "\n\n".join(parts)
 
 
@@ -387,21 +396,22 @@ def launch_workflow_run(
     space_id = wf.get("space_id")
     if not space_id:
         raise HTTPException(400, "workflow has no target space")
-    # A person's own workflow starts fresh in a session of its own each time. Not on events, which can come many times an
-    # hour, and not when the result goes to the digest or inbox, since the session would stay empty.
     fresh = wf["scope"] == "user" and trigger_kind != "event" and wf["output_mode"] == "room"
     space = conn.execute("select * from space where space_id = %s", (space_id,)).fetchone()
-    # Otherwise their own workspace opens again for the run, as it does for a question from Teams.
     home = wf["scope"] == "user" and space_id == f"personal_{wf.get('owner_principal_id')}"
     if not space or (space.get("archived_at") is not None and not home and not fresh):
-        raise HTTPException(409, "The room or session this workflow runs in is archived or closed. Open it again to run it.")
+        raise HTTPException(
+            409, "The room or session this workflow runs in is archived or closed. Open it again to run it."
+        )
 
     if wf["run_as"] == "space_service":
         if space["kind"] != "division":
             raise HTTPException(403, "space_service workflows may only run in division spaces")
         if wf.get("division_id") and space.get("division_id") != wf["division_id"]:
             raise HTTPException(403, "workflow division does not match target space")
-        requested_by = ensure_scheduler_principal(conn, space_id, space.get("division_id"), space.get("barriers"))
+        requested_by = ensure_scheduler_principal(
+            conn, space_id, space.get("division_id"), space.get("barriers")
+        )
     else:
         owner = wf.get("owner_principal_id")
         if not owner:
@@ -414,20 +424,23 @@ def launch_workflow_run(
         if not mem:
             raise HTTPException(403, "workflow owner is no longer a member of the target space")
         if not may_read_draft(conn, wf, owner):
-            raise HTTPException(403, "this workflow was written from information that its owner may no longer see")
+            raise HTTPException(
+                403, "this workflow was written from information that its owner may no longer see"
+            )
         requested_by = owner
         if fresh:
             space = _session_for_run(conn, wf, trigger_kind)
             space_id = space["space_id"]
         elif home:
-            conn.execute("update space set archived_at = null where space_id = %s and archived_at is not null", (space_id,))
+            conn.execute(
+                "update space set archived_at = null where space_id = %s and archived_at is not null",
+                (space_id,),
+            )
 
     event_label_ids: list[int] = []
     if event_ids:
         event_label_ids = [int(lid) for ev in bus_events_by_id(conn, event_ids) for lid in ev["label_ids"]]
-    # An agent that wrote it from labelled information counts for the run as if it had read that itself.
     event_label_ids = sorted({*event_label_ids, *wf["label_ids"], *(extra_label_ids or [])})
-    # N2: Screen manual workflow input against group DLP rules and attach resulting labels before queuing!
     if manual_input and manual_input.strip():
         from .content_guard import classify_and_check_room_content
 
@@ -471,7 +484,12 @@ def launch_workflow_run(
     )
 
     prompt = _build_workflow_prompt(
-        conn, wf, trigger_kind=trigger_kind, event_ids=event_ids, untrusted=untrusted, manual_input=manual_input
+        conn,
+        wf,
+        trigger_kind=trigger_kind,
+        event_ids=event_ids,
+        untrusted=untrusted,
+        manual_input=manual_input,
     )
     allowed_tools = list(wf.get("allowed_tools") or []) or None
     launch_id = enqueue_workflow_run(
@@ -518,7 +536,11 @@ def finalize_workflow_run(
     if not row:
         return None
     eff_summary = summary[:4000] if store_summary else ""
-    eff_labels = sorted({int(x) for x in (label_ids or [])}) if label_ids is not None else list(row.get("label_ids") or [])
+    eff_labels = (
+        sorted({int(x) for x in (label_ids or [])})
+        if label_ids is not None
+        else list(row.get("label_ids") or [])
+    )
     updated = conn.execute(
         """
         update workflow_run
@@ -539,9 +561,10 @@ def finalize_workflow_run(
                from workflow_agent w left join space s using (space_id) where w.workflow_id = %s""",
             (row["workflow_id"],),
         ).fetchone()
-        # A run in a session of its own is announced where the workflow belongs, so the person's other workflows hear of it.
         at_home = bool(wf and wf["scope"] == "user" and wf["space_id"] and wf["space_id"] != row["space_id"])
-        tainted = bool(row.get("untrusted_trigger") or task_has_untrusted_reads(conn, task_id, exempt_history=False))
+        tainted = bool(
+            row.get("untrusted_trigger") or task_has_untrusted_reads(conn, task_id, exempt_history=False)
+        )
         conn.execute(
             """
             insert into domain_event (
@@ -605,8 +628,13 @@ def _hydrate_workflows(conn, rows: list[dict], *, viewer: str) -> list[dict]:
             is_mem, sp_kind, min_ep = _viewer_space_floor(conn, r.get("space_id"), viewer)
             lr = _filter_run_for_viewer(lr, is_member=is_mem, space_kind=sp_kind, min_epoch=min_ep, mine=mine)
         out.append(
-            {**r, "triggers": trigs_by_wf.get(r["workflow_id"], []), "last_run": lr, "agent_made_for": by_agent.get(r["workflow_id"]),
-             "can_manage": _can_manage_workflow(conn, r, viewer)}
+            {
+                **r,
+                "triggers": trigs_by_wf.get(r["workflow_id"], []),
+                "last_run": lr,
+                "agent_made_for": by_agent.get(r["workflow_id"]),
+                "can_manage": _can_manage_workflow(conn, r, viewer),
+            }
         )
     return out
 
@@ -659,7 +687,11 @@ def make_workflow(conn, body: WorkflowIn, *, label_ids: list[int] | None = None)
             raise HTTPException(400, "space does not belong to specified division")
         require_permission(conn, body.actor, "automations.manage", division_id=div_id)
         run_as = "space_service"
-        approver_mode = body.approver_mode if body.approver_mode in ("division_admin", "space_member") else "division_admin"
+        approver_mode = (
+            body.approver_mode
+            if body.approver_mode in ("division_admin", "space_member")
+            else "division_admin"
+        )
 
     from .content_guard import check_text_dlp_global, classify_and_check_room_content
 
@@ -774,8 +806,9 @@ def build_workflows_router(db: Database) -> APIRouter:
                 require_enabled_model(latest_platform_config(conn), body.model_id)
             eff_approver = body.approver_mode if body.approver_mode is not None else wf["approver_mode"]
             if wf["run_as"] == "space_service" and eff_approver == "owner":
-                raise HTTPException(400, "division workflows must use approver_mode 'division_admin' or 'space_member'")
-            # What an agent wrote stays version 1, a draft to read first, until it is turned on.
+                raise HTTPException(
+                    400, "division workflows must use approver_mode 'division_admin' or 'space_member'"
+                )
             still_draft = (
                 wf["version"] == 1
                 and not wf["enabled"]
@@ -802,7 +835,9 @@ def build_workflows_router(db: Database) -> APIRouter:
                         enforce_actor=True,
                         enforce_epoch=True,
                         enforce_epoch_on_existing=False,
-                        include_space_admission=(sp_row["kind"] == "private" and bool(sp_row.get("admission"))),
+                        include_space_admission=(
+                            sp_row["kind"] == "private" and bool(sp_row.get("admission"))
+                        ),
                     )
             else:
                 check_text_dlp_global(conn, texts=wf_texts, actor=body.actor)
@@ -845,7 +880,6 @@ def build_workflows_router(db: Database) -> APIRouter:
                 ),
             ).fetchone()
             if body.enabled is False:
-                # Cancel queued/running launches and runs cleanly when pausing a workflow (M5).
                 cancel_runs(conn, group_key=f"workflow:{workflow_id}")
                 conn.execute(
                     "update workflow_run set status = 'cancelled', completed_at = now() where workflow_id = %s and status in ('queued', 'running')",
@@ -876,7 +910,6 @@ def build_workflows_router(db: Database) -> APIRouter:
                 raise HTTPException(403, "Autonomous workflows are disabled by feature flag policy.")
             if not _can_manage_workflow(conn, wf, actor):
                 raise HTTPException(403, "not authorized to delete this workflow")
-            # Cancel all queued/running launches and tasks BEFORE deleting the workflow row (M5).
             cancel_runs(conn, group_key=f"workflow:{workflow_id}")
             conn.execute("delete from workflow_agent where workflow_id = %s", (workflow_id,))
         return {"deleted": True, "workflow_id": workflow_id}
@@ -886,7 +919,9 @@ def build_workflows_router(db: Database) -> APIRouter:
         """1-click instantiate a reusable template workflow into a personal, room, or division workflow agent."""
         with db.tx() as conn:
             require_active_principal(conn, body.actor)
-            tpl = conn.execute("select * from workflow_agent where workflow_id = %s", (workflow_id,)).fetchone()
+            tpl = conn.execute(
+                "select * from workflow_agent where workflow_id = %s", (workflow_id,)
+            ).fetchone()
             if not tpl or tpl["scope"] != "template" or not _can_view_workflow(conn, tpl, body.actor):
                 raise HTTPException(404, "unknown workflow template")
             from .features import is_feature_enabled
@@ -930,7 +965,11 @@ def build_workflows_router(db: Database) -> APIRouter:
                     raise HTTPException(400, "space does not belong to specified division")
                 require_permission(conn, body.actor, "automations.manage", division_id=div_id)
                 run_as = "space_service"
-                approver_mode = body.approver_mode if body.approver_mode in ("division_admin", "space_member") else "division_admin"
+                approver_mode = (
+                    body.approver_mode
+                    if body.approver_mode in ("division_admin", "space_member")
+                    else "division_admin"
+                )
 
             wid = new_id("wf")
             row = conn.execute(
@@ -990,7 +1029,9 @@ def build_workflows_router(db: Database) -> APIRouter:
         with db.tx() as conn:
             actor_row = require_active_principal(conn, body.actor)
             expire_wall_crossings(conn, principal_id=body.actor)
-            wf = conn.execute("select * from workflow_agent where workflow_id = %s", (workflow_id,)).fetchone()
+            wf = conn.execute(
+                "select * from workflow_agent where workflow_id = %s", (workflow_id,)
+            ).fetchone()
             if not wf or not _can_view_workflow(conn, wf, body.actor):
                 raise HTTPException(404, "unknown workflow")
             from .features import is_feature_enabled
@@ -998,7 +1039,6 @@ def build_workflows_router(db: Database) -> APIRouter:
             if not is_feature_enabled(conn, "workflows", body.actor, space_id=wf.get("space_id")):
                 raise HTTPException(403, "Autonomous workflows are disabled by feature flag policy.")
             is_manager = _can_manage_workflow(conn, wf, body.actor)
-            # H2: Only the owner may manually trigger owner-run workflows (never let Member B run as Member A!).
             if wf["run_as"] == "owner":
                 if not is_manager:
                     raise HTTPException(403, "only the workflow owner may run this workflow")
@@ -1010,7 +1050,6 @@ def build_workflows_router(db: Database) -> APIRouter:
                 ).fetchone()
             ):
                 raise HTTPException(403, "not authorized to run this workflow")
-            # M10: Rate-limit manual runs per workflow to prevent queue flooding.
             recent_manual = conn.execute(
                 """select count(*)::int as n from workflow_run
                    where workflow_id = %s and trigger_kind = 'manual'
@@ -1019,7 +1058,6 @@ def build_workflows_router(db: Database) -> APIRouter:
             ).fetchone()["n"]
             if recent_manual >= MAX_MANUAL_RUNS_PER_HOUR:
                 raise HTTPException(429, f"manual run limit ({MAX_MANUAL_RUNS_PER_HOUR}/hour) reached")
-            # H1: Manual input from a non-manager or non-can_act caller marks the run untrusted so Tier 1 auto_internal cannot fire!
             manual_untrusted = bool(
                 wf["run_as"] == "space_service"
                 and body.input.strip()
@@ -1043,7 +1081,9 @@ def build_workflows_router(db: Database) -> APIRouter:
         with db.tx() as conn:
             require_active_principal(conn, viewer)
             expire_wall_crossings(conn, principal_id=viewer)
-            wf = conn.execute("select * from workflow_agent where workflow_id = %s", (workflow_id,)).fetchone()
+            wf = conn.execute(
+                "select * from workflow_agent where workflow_id = %s", (workflow_id,)
+            ).fetchone()
             if not wf or not _can_view_workflow(conn, wf, viewer):
                 raise HTTPException(404, "unknown workflow")
             from .features import is_feature_enabled
@@ -1058,7 +1098,9 @@ def build_workflows_router(db: Database) -> APIRouter:
             ).fetchall()
             out: list[dict] = []
             for r in rows:
-                filtered = _filter_run_for_viewer(r, is_member=is_mem, space_kind=sp_kind, min_epoch=min_ep, mine=mine)
+                filtered = _filter_run_for_viewer(
+                    r, is_member=is_mem, space_kind=sp_kind, min_epoch=min_ep, mine=mine
+                )
                 if filtered is not None:
                     out.append(filtered)
             return out
@@ -1068,7 +1110,9 @@ def build_workflows_router(db: Database) -> APIRouter:
         with db.tx() as conn:
             require_active_principal(conn, viewer)
             expire_wall_crossings(conn, principal_id=viewer)
-            wf = conn.execute("select * from workflow_agent where workflow_id = %s", (workflow_id,)).fetchone()
+            wf = conn.execute(
+                "select * from workflow_agent where workflow_id = %s", (workflow_id,)
+            ).fetchone()
             if not wf or not _can_view_workflow(conn, wf, viewer):
                 raise HTTPException(404, "unknown workflow")
             from .features import is_feature_enabled
@@ -1076,7 +1120,6 @@ def build_workflows_router(db: Database) -> APIRouter:
             if not is_feature_enabled(conn, "workflows", viewer, space_id=wf.get("space_id")):
                 raise HTTPException(403, "Autonomous workflows are disabled by feature flag policy.")
             is_mem, sp_kind, min_ep = _viewer_space_floor(conn, wf.get("space_id"), viewer)
-            # Non-member admins cannot inspect room-scoped workflow state (H4).
             if not is_mem:
                 return []
             mine = viewer_permitted(conn, viewer)
@@ -1087,10 +1130,9 @@ def build_workflows_router(db: Database) -> APIRouter:
             return [
                 r
                 for r in rows
-                if (sp_kind != "private" or int(r["epoch"]) >= min_ep) and label_set_readable(r["label_ids"], mine)
+                if (sp_kind != "private" or int(r["epoch"]) >= min_ep)
+                and label_set_readable(r["label_ids"], mine)
             ]
-
-    # ------------------------------------------------------------ task-scoped persistent state tools
 
     def _task_workflow_scope(conn, task_id: str, tool: str) -> tuple[dict, dict, dict, set[int], int]:
         task = _task(conn, task_id)
@@ -1113,7 +1155,9 @@ def build_workflows_router(db: Database) -> APIRouter:
         min_ep = _room_file_min_epoch(conn, space) if space["kind"] == "private" else 0
         return task, wf, space, set(ep["permitted_label_ids"]), min_ep
 
-    def _record_state_read_taint(conn, task: dict, wf_id: str, key: str, label_ids: list[int], untrusted: bool) -> None:
+    def _record_state_read_taint(
+        conn, task: dict, wf_id: str, key: str, label_ids: list[int], untrusted: bool
+    ) -> None:
         taint_lids = sorted({int(x) for x in label_ids})
         if untrusted and not taint_lids:
             taint_lids = [int(intern_label(conn, Label()))]
@@ -1152,9 +1196,10 @@ def build_workflows_router(db: Database) -> APIRouter:
                 seen_labels.update(int(x) for x in (r["label_ids"] or []))
                 if r.get("untrusted"):
                     any_untrusted = True
-            # Record IFC & untrusted taint for listed keys so key names cannot launder labels (L5).
             if seen_labels or any_untrusted:
-                _record_state_read_taint(conn, task, wf["workflow_id"], "*", sorted(seen_labels), any_untrusted)
+                _record_state_read_taint(
+                    conn, task, wf["workflow_id"], "*", sorted(seen_labels), any_untrusted
+                )
         return {"workflow_id": wf["workflow_id"], "keys": visible}
 
     @router.get("/v1/tasks/{task_id}/workflow-state/{state_key}")
@@ -1173,14 +1218,25 @@ def build_workflows_router(db: Database) -> APIRouter:
                 or not label_set_readable(row["label_ids"], permitted)
             ):
                 return {"found": False, "key": state_key, "value": None}
-            # Carry BOTH IFC labels AND untrusted taint forward into read_log (H1, H4)!
             _record_state_read_taint(
-                conn, task, wf["workflow_id"], state_key, list(row["label_ids"] or []), bool(row.get("untrusted"))
+                conn,
+                task,
+                wf["workflow_id"],
+                state_key,
+                list(row["label_ids"] or []),
+                bool(row.get("untrusted")),
             )
-            return {"found": True, "key": row["state_key"], "value": row["value"], "updated_at": row["updated_at"]}
+            return {
+                "found": True,
+                "key": row["state_key"],
+                "value": row["value"],
+                "updated_at": row["updated_at"],
+            }
 
     @router.put("/v1/tasks/{task_id}/workflow-state/{state_key}")
-    def task_put_workflow_state(task_id: str, state_key: str, body: WorkflowStatePutIn, _=ServiceCaller) -> dict:
+    def task_put_workflow_state(
+        task_id: str, state_key: str, body: WorkflowStatePutIn, _=ServiceCaller
+    ) -> dict:
         if not _STATE_KEY_RE.fullmatch(state_key):
             raise HTTPException(400, "invalid state_key")
         raw = json.dumps(body.value, default=str)
@@ -1198,12 +1254,15 @@ def build_workflows_router(db: Database) -> APIRouter:
                     (wf["workflow_id"],),
                 ).fetchone()["n"]
                 if count >= MAX_STATE_KEYS_PER_WORKFLOW:
-                    raise HTTPException(400, f"workflow state key limit ({MAX_STATE_KEYS_PER_WORKFLOW}) reached")
+                    raise HTTPException(
+                        400, f"workflow state key limit ({MAX_STATE_KEYS_PER_WORKFLOW}) reached"
+                    )
             lids = _context_label_set(conn, task)
             if not label_set_readable(lids, permitted):
                 raise HTTPException(403, "task context labels exceed epoch scope")
             is_untrusted = bool(
-                wf.get("untrusted_trigger") or task_has_untrusted_reads(conn, task["root_task_id"], exempt_history=False)
+                wf.get("untrusted_trigger")
+                or task_has_untrusted_reads(conn, task["root_task_id"], exempt_history=False)
             )
             row = conn.execute(
                 """
@@ -1227,7 +1286,9 @@ def build_workflows_router(db: Database) -> APIRouter:
         if not _STATE_KEY_RE.fullmatch(state_key):
             raise HTTPException(400, "invalid state_key")
         with db.tx() as conn:
-            _task_row, wf, _space, _permitted, _min_ep = _task_workflow_scope(conn, task_id, "workflow_state.delete")
+            _task_row, wf, _space, _permitted, _min_ep = _task_workflow_scope(
+                conn, task_id, "workflow_state.delete"
+            )
             conn.execute(
                 "delete from workflow_state where workflow_id = %s and state_key = %s",
                 (wf["workflow_id"], state_key),

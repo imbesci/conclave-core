@@ -50,7 +50,6 @@ def test_worked_example_from_the_design():
     for label, (per_person, strict_expected) in cases.items():
         assert readable_by_audience(label, room) is per_person, label
         assert readable_by_audience(label, strict) is strict_expected, label
-    # Declared division audiences always reject non-empty none_of (future joiners may hold excluded groups).
     assert not readable_by_audience(Label.of(all_of=["1"], none_of=["5"]), Audience.declared([["1"]]))
 
 

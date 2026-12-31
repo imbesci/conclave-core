@@ -29,7 +29,6 @@ def test_l2_group_cache_leases_soft_stale_hard_cutoff_and_scim_eviction(core):
     oid = "oid-egc-alice-001"
     now_iat = int(time.time()) - 10
 
-    # 1. Cold miss: first replica claims the sync lease, concurrent second replica sees lease_active=True!
     m1 = core.post(
         "/v1/auth/entra-groups/lookup",
         json={"external_oid": oid, "soft_ttl_seconds": 900, "hard_ttl_seconds": 1200, "lease_seconds": 30},
@@ -44,11 +43,10 @@ def test_l2_group_cache_leases_soft_stale_hard_cutoff_and_scim_eviction(core):
         json={"external_oid": oid, "soft_ttl_seconds": 900, "hard_ttl_seconds": 1200, "lease_seconds": 30},
     )
     assert m2.status_code == 200
-    assert m2.json()["status"] == "expired"  # placeholder row has expires_at = epoch 0
+    assert m2.json()["status"] == "expired"
     assert m2.json()["should_refresh"] is False
     assert m2.json()["lease_active"] is True
 
-    # 2. entra-sync writes groups + L2 cache (20m hard TTL) and clears refresh lease.
     sy = core.post(
         "/v1/auth/entra-sync",
         json={
@@ -65,7 +63,6 @@ def test_l2_group_cache_leases_soft_stale_hard_cutoff_and_scim_eviction(core):
     )
     assert sy.status_code == 200, sy.text
 
-    # 3. Fresh lookup (< 15m): returns cached raw_groups, principal_id, last_entra_iat, should_refresh=False.
     f1 = core.post(
         "/v1/auth/entra-groups/lookup",
         json={"external_oid": oid, "soft_ttl_seconds": 900, "hard_ttl_seconds": 1200, "lease_seconds": 30},
@@ -77,8 +74,6 @@ def test_l2_group_cache_leases_soft_stale_hard_cutoff_and_scim_eviction(core):
     assert f1["should_refresh"] is False
     assert f1["ttl_remaining"] > 1100
 
-    # 4. Soft stale-while-revalidate window (16m old, 4m remaining):
-    #    Replica A wins should_refresh=True; Replica B immediately gets stale_ok with should_refresh=False!
     _sql(
         """update entra_group_cache
               set fetched_at = now() - interval '16 minutes',
@@ -105,7 +100,6 @@ def test_l2_group_cache_leases_soft_stale_hard_cutoff_and_scim_eviction(core):
     assert s2["should_refresh"] is False
     assert s2["lease_active"] is True
 
-    # Releasing with a WRONG lease token does NOT clear the active lease (fenced CAS!).
     lease_tok = s1["lease_token"]
     assert lease_tok
     core.post(
@@ -118,7 +112,6 @@ def test_l2_group_cache_leases_soft_stale_hard_cutoff_and_scim_eviction(core):
     ).json()
     assert still_leased["should_refresh"] is False and still_leased["lease_active"] is True
 
-    # Releasing with the matching lease token allows another replica to claim it immediately.
     core.post(
         "/v1/auth/entra-groups/store",
         json={"external_oid": oid, "release_lease": True, "lease_token": lease_tok},
@@ -129,16 +122,19 @@ def test_l2_group_cache_leases_soft_stale_hard_cutoff_and_scim_eviction(core):
     ).json()
     assert s3["status"] == "stale_ok" and s3["should_refresh"] is True
 
-    # Restricted /store rejects positive writes (400).
     assert (
         core.post(
             "/v1/auth/entra-groups/store",
-            json={"external_oid": oid, "raw_groups": ["guid-egc-entry"], "ttl_seconds": 60, "negative": False},
+            json={
+                "external_oid": oid,
+                "raw_groups": ["guid-egc-entry"],
+                "ttl_seconds": 60,
+                "negative": False,
+            },
         ).status_code
         == 400
     )
 
-    # H-2: entra-sync with group_source='jwt' NEVER populates L2 cache.
     jwt_oid = "oid-egc-jwt-only-003"
     core.post(
         "/v1/auth/entra-sync",
@@ -153,10 +149,10 @@ def test_l2_group_cache_leases_soft_stale_hard_cutoff_and_scim_eviction(core):
             "token_iat": now_iat,
         },
     ).raise_for_status()
-    assert core.post("/v1/auth/entra-groups/lookup", json={"external_oid": jwt_oid}).json()["status"] == "miss"
+    assert (
+        core.post("/v1/auth/entra-groups/lookup", json={"external_oid": jwt_oid}).json()["status"] == "miss"
+    )
 
-    # H-4: Early-return path in entra-sync (stale token_iat < entitlements_updated_at with no widening delta)
-    # MUST still write fresh Graph snapshot into L2 and clear the refresh lease!
     _sql(
         """update principal set entitlements_updated_at = now() + interval '5 minutes' where principal_id = 'egc_alice'"""
     )
@@ -180,10 +176,10 @@ def test_l2_group_cache_leases_soft_stale_hard_cutoff_and_scim_eviction(core):
     assert h4_sync.status_code == 200, h4_sync.text
     after_h4 = core.post("/v1/auth/entra-groups/lookup", json={"external_oid": oid}).json()
     assert after_h4["status"] == "fresh" and after_h4["lease_active"] is False
-    _sql("update principal set entitlements_updated_at = now() - interval '1 hour' where principal_id = 'egc_alice'")
+    _sql(
+        "update principal set entitlements_updated_at = now() - interval '1 hour' where principal_id = 'egc_alice'"
+    )
 
-    # M-6: Storing negative=True for an existing principal flags principal.entry_denied in core (403 on core routes),
-    # and a later allowed entra-sync clears entry_denied cleanly.
     core.post(
         "/v1/auth/entra-groups/store",
         json={"external_oid": oid, "raw_groups": [], "ttl_seconds": 60, "negative": True},
@@ -204,7 +200,6 @@ def test_l2_group_cache_leases_soft_stale_hard_cutoff_and_scim_eviction(core):
     ).raise_for_status()
     assert core.get("/v1/spaces", params={"principal_id": "egc_alice"}).status_code == 200
 
-    # 5. Hard cutoff (21m old): returns expired with EMPTY raw_groups (never serves stale groups past 20m!).
     _sql(
         """update entra_group_cache
               set fetched_at = now() - interval '21 minutes',
@@ -222,7 +217,6 @@ def test_l2_group_cache_leases_soft_stale_hard_cutoff_and_scim_eviction(core):
     assert ex["ttl_remaining"] == 0.0
     assert ex["should_refresh"] is True
 
-    # 6. Negative cache for entry-denied caller NEVER creates a principal row.
     neg_oid = "oid-egc-denied-002"
     core.post(
         "/v1/auth/entra-groups/store",
@@ -233,8 +227,6 @@ def test_l2_group_cache_leases_soft_stale_hard_cutoff_and_scim_eviction(core):
     assert neg["principal_id"] is None
     assert _sql("select 1 from principal where external_oid = %s", neg_oid) == []
 
-    # 7. Instant SCIM eviction: re-populate L2, then SCIM-remove group -> cache row deleted immediately;
-    #    SCIM-deactivate user -> lookup immediately refuses 403!
     core.post(
         "/v1/auth/entra-sync",
         json={

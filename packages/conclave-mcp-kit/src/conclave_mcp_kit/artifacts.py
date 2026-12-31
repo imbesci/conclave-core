@@ -41,7 +41,9 @@ class ArtifactStore:
     """
 
     def __init__(self, base: str | None = None) -> None:
-        self.base = (base or os.environ.get("CONCLAVE_ARTIFACT_BASE", "file:///tmp/conclave-artifacts")).rstrip("/")
+        self.base = (
+            base or os.environ.get("CONCLAVE_ARTIFACT_BASE", "file:///tmp/conclave-artifacts")
+        ).rstrip("/")
 
     def _key(self, space: str, epoch: int, name: str) -> str:
         return f"{space}/e{epoch}/{uuid.uuid4().hex[:12]}-{Path(name).name}"
@@ -55,7 +57,9 @@ class ArtifactStore:
         parsed = urlparse(uri)
         if parsed.scheme == "file":
             path = Path(parsed.path)
-            await asyncio.to_thread(lambda: (path.parent.mkdir(parents=True, exist_ok=True), path.write_bytes(data)))
+            await asyncio.to_thread(
+                lambda: (path.parent.mkdir(parents=True, exist_ok=True), path.write_bytes(data))
+            )
         elif parsed.scheme == "s3":
             ctx = base64.b64encode(json.dumps({"space_id": space}).encode()).decode()
             await asyncio.to_thread(_s3_put_object, parsed.netloc, parsed.path.lstrip("/"), data, ctx)

@@ -30,7 +30,6 @@ from urllib.parse import urlsplit
 
 from opentelemetry import trace
 
-# Safe metadata-only domain fields allowed on both structured logs and OTel spans.
 SAFE_DOMAIN_KEYS: frozenset[str] = frozenset(
     {
         "service",
@@ -71,8 +70,6 @@ SAFE_DOMAIN_KEYS: frozenset[str] = frozenset(
     }
 )
 
-# Safe telemetry / usage metric keys that contain words like "token", "body", or "message"
-# (e.g., input_tokens, token_budget, body_bytes, message_count) and must NOT be redacted.
 SAFE_METRIC_KEYS: frozenset[str] = frozenset(
     {
         "tokens",
@@ -99,7 +96,6 @@ SENSITIVE_KEY_RE = re.compile(
     re.IGNORECASE,
 )
 
-# Match DSN passwords including empty-username DSNs like redis://:pw@host
 _DSN_PASSWORD_RE = re.compile(r"([a-zA-Z][a-zA-Z0-9+.\-]*://[^:\s/@]*:)[^@\s/]+(@)")
 _WEBHOOK_PATH_RE = re.compile(r"(/(?:webhookb2|webhooks|IncomingWebhook|hooks))/[^\s\"'?#]+", re.IGNORECASE)
 _URL_QUERY_IN_TEXT_RE = re.compile(r"(https?://[^\s\"'<>)}\]?#]+)\?[^\s\"'<>)}\]#]+")
@@ -125,7 +121,6 @@ SECRET_VALUE_RE = re.compile(
 )
 
 _UUID_SEG_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
-# Generic Conclave prefixed ID (e.g., t_..., sp_..., ps_..., wc_..., fs_..., lnc_..., apr_...)
 _PREFIXED_ID_SEG_RE = re.compile(r"^[a-z]{1,6}_[A-Za-z0-9_\-]{6,}$")
 _NUMERIC_SEG_RE = re.compile(r"^\d+$")
 _HEX_OR_OPAQUE_ID_RE = re.compile(r"^[A-Fa-f0-9]{16,}$|^[A-Za-z0-9_\-]{24,}$")
@@ -320,7 +315,11 @@ def normalize_path(path: str) -> str:
             or bool(_NUMERIC_SEG_RE.match(seg))
             or bool(_HEX_OR_OPAQUE_ID_RE.match(seg))
             or seg.startswith("p:")
-            or (prev_seg in _COLLECTION_SEGMENTS and seg.lower() not in _STATIC_SUBACTIONS and not seg.startswith("{"))
+            or (
+                prev_seg in _COLLECTION_SEGMENTS
+                and seg.lower() not in _STATIC_SUBACTIONS
+                and not seg.startswith("{")
+            )
         )
         out.append(":id" if is_id else seg)
         prev_seg = ":id" if is_id else seg.lower()
@@ -381,7 +380,6 @@ def scrub_text(text: str) -> str:
 
 def safe_error_summary(exc: BaseException) -> str:
     """Build a content-safe error summary for logs (never exposing Postgres failing rows, URL queries, or input values)."""
-    # psycopg.Error: keep sqlstate + primary message only (never DETAIL / CONTEXT / failing row values)
     sqlstate = getattr(exc, "sqlstate", None)
     diag = getattr(exc, "diag", None)
     if sqlstate is not None or diag is not None:
@@ -391,19 +389,19 @@ def safe_error_summary(exc: BaseException) -> str:
             parts.append(scrub_text(primary))
         return " ".join(parts) or type(exc).__name__
 
-    # pydantic / FastAPI validation errors: summarize count and field paths only (never raw input_value / body)
-    if type(exc).__name__ in ("ValidationError", "RequestValidationError", "ResponseValidationError") and callable(
-        getattr(exc, "errors", None)
-    ):
+    if type(exc).__name__ in (
+        "ValidationError",
+        "RequestValidationError",
+        "ResponseValidationError",
+    ) and callable(getattr(exc, "errors", None)):
         try:
-            errs = exc.errors()  # type: ignore[attr-defined]
+            errs = exc.errors()
             locs = [".".join(str(p) for p in (e.get("loc") or ())) for e in errs[:5] if isinstance(e, dict)]
             loc_str = f" at {', '.join(loc for loc in locs if loc)}" if any(locs) else ""
             return f"{type(exc).__name__} ({len(errs)} error(s){loc_str})"
-        except Exception:  # noqa: BLE001
+        except Exception:
             return type(exc).__name__
 
-    # httpx.HTTPStatusError / RequestError: guard .request/.response (raises RuntimeError if unset on hand-built errors)
     try:
         resp = getattr(exc, "response", None)
     except RuntimeError:
@@ -486,9 +484,10 @@ def _active_trace_fields() -> dict[str, str]:
 
 
 def _build_record_dict(record: logging.LogRecord, default_service: str) -> dict[str, Any]:
-    ts = datetime.datetime.fromtimestamp(record.created, tz=datetime.UTC).strftime(
-        "%Y-%m-%dT%H:%M:%S.%f"
-    )[:-3] + "Z"
+    ts = (
+        datetime.datetime.fromtimestamp(record.created, tz=datetime.UTC).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3]
+        + "Z"
+    )
     ctx = getattr(record, "_conclave_ctx", None)
     if ctx is None:
         ctx = _LOG_CONTEXT.get() or {}
@@ -531,7 +530,6 @@ def _build_record_dict(record: logging.LogRecord, default_service: str) -> dict[
 
     if record.exc_info and record.exc_info[0] is not None:
         exc_type, exc_val, exc_tb = record.exc_info
-        # Format ONLY stack frames (drop the trailing raw exception message line from format_exception).
         frames = "".join(traceback.format_tb(exc_tb)) if exc_tb is not None else ""
         payload["error"] = {
             "type": exc_type.__name__,
@@ -599,7 +597,9 @@ class ConclavePrettyFormatter(logging.Formatter):
         if isinstance(d.get("error"), dict):
             kv_parts.append(f"err={d['error']['type']}:{d['error']['message']}")
         extras = ("  " + " ".join(kv_parts)) if kv_parts else ""
-        return f"\033[90m{t}\033[0m {lvl} \033[34m[{svc}]\033[0m\033[90m{tr}{sp}\033[0m{ev} {d['msg']}{extras}"
+        return (
+            f"\033[90m{t}\033[0m {lvl} \033[34m[{svc}]\033[0m\033[90m{tr}{sp}\033[0m{ev} {d['msg']}{extras}"
+        )
 
 
 def _install_record_factory() -> None:
@@ -610,8 +610,8 @@ def _install_record_factory() -> None:
 
     def _factory(*args: Any, **kwargs: Any) -> logging.LogRecord:
         record = prev(*args, **kwargs)
-        record._conclave_ctx = dict(_LOG_CONTEXT.get() or {})  # type: ignore[attr-defined]
-        record._conclave_trace = _active_trace_fields()  # type: ignore[attr-defined]
+        record._conclave_ctx = dict(_LOG_CONTEXT.get() or {})
+        record._conclave_trace = _active_trace_fields()
         return record
 
     logging.setLogRecordFactory(_factory)
@@ -629,7 +629,9 @@ def configure_logging(service_name: str, *, level: str | None = None) -> None:
 
     fmt_mode = os.environ.get("CONCLAVE_LOG_FORMAT", "").strip().lower()
     if not fmt_mode:
-        fmt_mode = "pretty" if sys.stderr.isatty() and os.environ.get("CONCLAVE_PRETTY_LOGS") == "1" else "json"
+        fmt_mode = (
+            "pretty" if sys.stderr.isatty() and os.environ.get("CONCLAVE_PRETTY_LOGS") == "1" else "json"
+        )
 
     formatter: logging.Formatter = (
         ConclavePrettyFormatter(service_name) if fmt_mode == "pretty" else ConclaveJsonFormatter(service_name)

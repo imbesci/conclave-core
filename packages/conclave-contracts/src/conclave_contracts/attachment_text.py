@@ -13,12 +13,12 @@ import re
 import time
 import zipfile
 
-MAX_BYTES = 25 * 1024 * 1024  # about what a mail server takes
-MAX_TEXT = 100 * 1024 * 1024  # what is unpacked and what is read from it, together, in one attachment
+MAX_BYTES = 25 * 1024 * 1024
+MAX_TEXT = 100 * 1024 * 1024
 MAX_PAGES = 5_000
 MAX_SECONDS = 20.0
-MAX_DEPTH = 3  # files inside files
-PIECE, OVERLAP = 1_000_000, 8_192  # characters handed over at once, and repeated so nothing is split between two
+MAX_DEPTH = 3
+PIECE, OVERLAP = 1_000_000, 8_192
 
 _PICTURES = (
     ".png", ".jpg", ".jpeg", ".gif", ".bmp", ".tif", ".tiff", ".webp", ".emf", ".wmf", ".ico", ".jp2", ".jfif", ".wdp",
@@ -26,13 +26,15 @@ _PICTURES = (
 )  # fmt: skip
 _PICTURE_STARTS = (b"\x89PNG\r\n", b"\xff\xd8\xff", b"GIF87a", b"GIF89a", b"II*\x00", b"MM\x00*", b"RIFF")
 _OFFICE = (".docx", ".docm", ".xlsx", ".xlsm", ".pptx", ".pptm", ".potx", ".odt", ".ods", ".odp", ".zip")
-_OLD_OFFICE = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"  # .doc, .xls, .ppt, and any Office file with a password
+_OLD_OFFICE = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"
 _MARKUP = (".xml", ".rels", ".vml", ".html", ".htm", ".xhtml", ".svg")
 _HOLDS_TEXT = (_OLD_OFFICE, b"PK", b"%PDF-")
 _UTF16 = (b"\xff\xfe", b"\xfe\xff")
 
 _TAG = re.compile(r"<[^>]*>")
-_BREAK = re.compile(r"</(?:\w+:)?(?:p|c|si|row|tr|td|th|li|div|h[1-6])>|<(?:\w+:)?(?:br|tab|cr)\b[^>]*>", re.IGNORECASE)
+_BREAK = re.compile(
+    r"</(?:\w+:)?(?:p|c|si|row|tr|td|th|li|div|h[1-6])>|<(?:\w+:)?(?:br|tab|cr)\b[^>]*>", re.IGNORECASE
+)
 _LINK = re.compile(r"""\b(?:Target|href)\s*=\s*(?:"([^"]*)"|'([^']*)')""")
 
 
@@ -83,7 +85,7 @@ def _read(reading: _Reading, name: str, data: bytes, depth: int) -> None:
     elif data.lstrip()[:5] == b"%PDF-" or low.endswith(".pdf"):
         _read_pdf(reading, data, depth)
     elif data.startswith(_PICTURE_STARTS) or low.endswith(_PICTURES):
-        reading.add(data[: MAX_TEXT // 4].decode("ascii", errors="ignore"))  # the notes some pictures carry
+        reading.add(data[: MAX_TEXT // 4].decode("ascii", errors="ignore"))
     else:
         _read_text(reading, low, data)
 
@@ -124,9 +126,9 @@ def _read_zip(reading: _Reading, data: bytes, depth: int) -> None:
                     raise Unreadable("it is password protected")
                 if low.endswith(_PICTURES):
                     with zf.open(info) as f:
-                        if not f.read(8).startswith(_HOLDS_TEXT):  # otherwise it is only named like a picture
+                        if not f.read(8).startswith(_HOLDS_TEXT):
                             continue
-                reading.room_for(info.file_size)  # before unpacking it; no more than this is ever unpacked
+                reading.room_for(info.file_size)
                 _read(reading, low, zf.read(info), depth + 1)
     except Unreadable:
         raise

@@ -16,7 +16,9 @@ from .live import hub
 
 
 def members(conn: psycopg.Connection, space_id: str) -> list[str]:
-    rows = conn.execute("select principal_id from space_member where space_id = %s order by principal_id", (space_id,))
+    rows = conn.execute(
+        "select principal_id from space_member where space_id = %s order by principal_id", (space_id,)
+    )
     return [r["principal_id"] for r in rows.fetchall()]
 
 
@@ -43,9 +45,6 @@ def start_new_epoch(conn: psycopg.Connection, space: dict, end_reason: str | Non
             (end_reason or "membership_changed", space_id, current),
         )
         if end_reason == "revocation":
-            # Someone lost access: running work may hold data they can no longer see. That includes work still pinned to
-            # an earlier epoch, which a join or a leave had left running: its epoch now counts as revoked too, so no
-            # token is issued, nothing is read and nothing is sent under it.
             cancelled = conn.execute(
                 """update task set status = 'cancelled', ended_at = now()
                    where space_id = %s and status = 'running'
@@ -74,7 +73,14 @@ def start_new_epoch(conn: psycopg.Connection, space: dict, end_reason: str | Non
         insert into epoch (space_id, epoch, participants, audience, permitted_label_ids, plabels_hash)
         values (%s, %s, %s, %s, %s, %s)
         """,
-        (space_id, nxt, scope.participants, json.dumps(scope.audience), scope.permitted_label_ids, scope.plabels_hash),
+        (
+            space_id,
+            nxt,
+            scope.participants,
+            json.dumps(scope.audience),
+            scope.permitted_label_ids,
+            scope.plabels_hash,
+        ),
     )
     conn.execute("update space set current_epoch = %s where space_id = %s", (nxt, space_id))
     space["current_epoch"] = nxt

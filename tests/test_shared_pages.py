@@ -24,10 +24,18 @@ class World:
         self.room = cf.space(self.ana, [self.ben])
 
     def publish(self, *, labels: list[int] | None = None, who: str | None = None, **extra):
-        page = ok(self.s.post(f"/v1/spaces/{self.room}/pages",
-                              json={"actor": who or self.ana, "title": "Loan book", "html": HTML, **extra}), 201)  # fmt: skip
-        self.cf.sql("update shared_page_version set label_ids = %s where page_id = %s",
-                    [self.label] if labels is None else labels, page["page_id"])  # fmt: skip
+        page = ok(
+            self.s.post(
+                f"/v1/spaces/{self.room}/pages",
+                json={"actor": who or self.ana, "title": "Loan book", "html": HTML, **extra},
+            ),
+            201,
+        )
+        self.cf.sql(
+            "update shared_page_version set label_ids = %s where page_id = %s",
+            [self.label] if labels is None else labels,
+            page["page_id"],
+        )
         return page["page_id"]
 
     def get(self, page: str, who: str, **params):
@@ -37,12 +45,21 @@ class World:
         return self.s.post(f"/v1/pages/{page}/open", json={"viewer": who, **body})
 
     def ask(self, page: str, *targets: str, version: int = 1, who: str | None = None):
-        return self.s.post(f"/v1/pages/{page}/shares",
-                           json={"actor": who or self.ana, "version": version, "targets": list(targets), "reason": "For Monday"})  # fmt: skip
+        return self.s.post(
+            f"/v1/pages/{page}/shares",
+            json={
+                "actor": who or self.ana,
+                "version": version,
+                "targets": list(targets),
+                "reason": "For Monday",
+            },
+        )
 
     def decide(self, share: dict, who: str, allow: bool = True, sha: str | None = None):
-        return self.s.post(f"/v1/page-shares/{share['share_id']}/decide",
-                           json={"principal_id": who, "allow": allow, "reviewed_sha256": sha or share["content_sha256"]})  # fmt: skip
+        return self.s.post(
+            f"/v1/page-shares/{share['share_id']}/decide",
+            json={"principal_id": who, "allow": allow, "reviewed_sha256": sha or share["content_sha256"]},
+        )
 
     def shared(self, page: str, *targets: str, version: int = 1) -> dict:
         share = ok(self.ask(page, *targets, version=version), 201)
@@ -72,7 +89,9 @@ def test_a_page_starts_with_its_session_and_opens_by_ticket(w):
 
 def test_someone_in_the_session_without_the_data_cannot_open_it(w):
     room = w.cf.space(w.ana, [w.dan])
-    page = ok(w.s.post(f"/v1/spaces/{room}/pages", json={"actor": w.ana, "title": "T", "html": HTML}), 201)["page_id"]
+    page = ok(w.s.post(f"/v1/spaces/{room}/pages", json={"actor": w.ana, "title": "T", "html": HTML}), 201)[
+        "page_id"
+    ]
     assert w.get(page, w.dan).status_code == 200
     w.cf.sql("update shared_page_version set label_ids = %s where page_id = %s", [w.label], page)
     assert w.get(page, w.dan).status_code == 404
@@ -92,11 +111,20 @@ def test_an_approved_share_opens_data_the_viewer_could_not_read(w):
     assert w.get(page, w.dan).status_code == 404, "asking opens nothing"
     waiting = ok(w.s.get("/v1/page-shares", params={"viewer": w.cat}))
     assert [x["share_id"] for x in waiting] == [share["share_id"]]
-    assert [x["share_id"] for x in ok(w.s.get("/v1/inbox", params={"principal_id": w.cat}))["page_shares"]] == [share["share_id"]]
-    assert ok(w.open(page, w.cat, share_id=share["share_id"]))["version"] == 1, "whoever checks it can look at it"
+    assert [
+        x["share_id"] for x in ok(w.s.get("/v1/inbox", params={"principal_id": w.cat}))["page_shares"]
+    ] == [share["share_id"]]
+    assert ok(w.open(page, w.cat, share_id=share["share_id"]))["version"] == 1, (
+        "whoever checks it can look at it"
+    )
     ok(w.decide(share, w.cat))
     seen = ok(w.get(page, w.dan))
-    assert seen["via"] == "shared" and "space_name" not in seen and "current_version" not in seen and "shares" not in seen
+    assert (
+        seen["via"] == "shared"
+        and "space_name" not in seen
+        and "current_version" not in seen
+        and "shares" not in seen
+    )
     assert ok(w.open(page, w.dan))["ticket"]
     assert w.get(page, w.eve).status_code == 404
     assert w.open(page, w.cat, share_id=share["share_id"]).status_code == 404, "the check is over"
@@ -120,7 +148,13 @@ def test_only_a_second_person_with_the_right_and_the_data_decides(w):
 def test_a_new_version_is_not_shared_until_it_is_checked_too(w):
     page = w.publish()
     w.shared(page, f"user:{w.dan}")
-    v2 = ok(w.s.post(f"/v1/spaces/{w.room}/pages", json={"actor": w.ana, "title": "New", "html": HTML + "2", "page_id": page}), 201)
+    v2 = ok(
+        w.s.post(
+            f"/v1/spaces/{w.room}/pages",
+            json={"actor": w.ana, "title": "New", "html": HTML + "2", "page_id": page},
+        ),
+        201,
+    )
     assert v2["version"] == 2 and v2["label_ids"] == [w.label], "what v1 was made from stays attached"
     assert ok(w.get(page, w.ben))["version"] == 2
     seen = ok(w.get(page, w.dan))
@@ -175,8 +209,13 @@ def test_a_share_never_crosses_an_ethical_wall(w):
     page = w.publish()
     w.shared(page, "firm")
     assert w.get(page, w.eve).status_code == 200
-    w.cf.sql("insert into principal_barrier (principal_id, barrier, source) values (%s, 'private', 'manual')", w.ana)
-    w.cf.sql("insert into principal_barrier (principal_id, barrier, source) values (%s, 'public', 'manual')", w.eve)
+    w.cf.sql(
+        "insert into principal_barrier (principal_id, barrier, source) values (%s, 'private', 'manual')",
+        w.ana,
+    )
+    w.cf.sql(
+        "insert into principal_barrier (principal_id, barrier, source) values (%s, 'public', 'manual')", w.eve
+    )
     assert w.get(page, w.eve).status_code == 404
     assert w.ask(page, f"user:{w.eve}").status_code == 422
 
@@ -192,8 +231,9 @@ def test_content_compliance_released_to_one_room_goes_no_further(w):
     w.cf.sql(
         """insert into message (message_id, space_id, epoch, author, kind, body)
            values (%s, %s, 1, 'agent:release', 'agent', '{"text": "x", "released": true, "no_reshare": true}')""",
-        w.cf.uid("msg"), w.room,
-    )  # fmt: skip
+        w.cf.uid("msg"),
+        w.room,
+    )
     assert w.ask(w.publish(), f"user:{w.dan}").status_code == 403
 
 
@@ -203,29 +243,47 @@ def test_temporal_reminds_and_then_ends_it(w):
     sid = share["share_id"]
     assert {"kind": "page_share", "id": sid, "rev": "pending"} in ok(w.s.get("/v1/supervised"))
     tend = lambda: ok(w.s.post(f"/v1/supervised/page_share/{sid}/tend"))["again_in"]
-    told = lambda: w.cf.sql("select title from notification where principal_id = %s and source->>'page_share_id' = %s", w.cat, sid)
+    told = lambda: w.cf.sql(
+        "select title from notification where principal_id = %s and source->>'page_share_id' = %s", w.cat, sid
+    )
     assert 23 * 3600 < tend() <= 24 * 3600 + 1 and len(told()) == 1
     w.cf.sql("update shared_page_share set created_at = now() - interval '25 hours' where share_id = %s", sid)
     assert tend() > 0 and len(told()) == 2
-    w.cf.sql("update shared_page_share set created_at = now() - interval '169 hours' where share_id = %s", sid)
+    w.cf.sql(
+        "update shared_page_share set created_at = now() - interval '169 hours' where share_id = %s", sid
+    )
     assert w.decide(share, w.cat).status_code == 409
     assert w.cf.sql("select status from shared_page_share where share_id = %s", sid)[0]["status"] == "expired"
     assert tend() is None and w.get(page, w.dan).status_code == 404
 
 
 def test_an_agent_publishes_for_who_asked_and_cannot_share(w):
-    ok(w.s.post("/v1/agent-definitions", json={"role": "pager", "version": 1, "tools": ["pages.*"], "description": "t"}))
+    ok(
+        w.s.post(
+            "/v1/agent-definitions",
+            json={"role": "pager", "version": 1, "tools": ["pages.*"], "description": "t"},
+        )
+    )
     task = w.cf.task(w.room, w.ana, role="pager")["task_id"]
-    w.cf.sql("insert into read_log (task_id, root_task_id, label_id, server, object_ref) values (%s, %s, %s, 'store1', 'r1')",
-             task, task, w.label)  # fmt: skip
+    w.cf.sql(
+        "insert into read_log (task_id, root_task_id, label_id, server, object_ref) values (%s, %s, %s, 'store1', 'r1')",
+        task,
+        task,
+        w.label,
+    )
     made = ok(w.s.post(f"/v1/tasks/{task}/pages", json={"title": "Book", "html": HTML}), 201)
     assert made["url"] == f"/a/{made['page_id']}" and w.label in made["label_ids"]
     assert ok(w.get(made["page_id"], w.ben))["owner_id"] == w.ana
     assert ok(w.s.get(f"/v1/tasks/{task}/pages/{made['page_id']}"))["html"] == HTML
-    again = ok(w.s.post(f"/v1/tasks/{task}/pages", json={"title": "Book", "html": HTML, "page_id": made["page_id"]}), 201)
+    again = ok(
+        w.s.post(f"/v1/tasks/{task}/pages", json={"title": "Book", "html": HTML, "page_id": made["page_id"]}),
+        201,
+    )
     assert again["version"] == 2
     bens = w.cf.task(w.room, w.ben, role="pager")["task_id"]
-    res = w.s.post(f"/v1/tasks/{bens}/pages", json={"title": "Book", "html": HTML, "page_id": made["page_id"]})
+    res = w.s.post(
+        f"/v1/tasks/{bens}/pages", json={"title": "Book", "html": HTML, "page_id": made["page_id"]}
+    )
     assert res.status_code == 404, "only its owner's agent changes a page"
 
 
@@ -233,11 +291,22 @@ def test_a_file_in_the_session_becomes_a_page_with_its_labels(w):
     art = w.cf.uid("art").replace("_", "")
     w.cf.sql(
         """insert into artifact (artifact_id, space_id, epoch, uri, kind, name, render_mode, inline_content, label_ids)
-           values (%s, %s, 1, 'inline://x', 'html', 'a.html', 'html', %s, %s)""", art, w.room, HTML, [w.label],
-    )  # fmt: skip
-    made = ok(w.s.post(f"/v1/spaces/{w.room}/pages", json={"actor": w.ben, "title": "A", "artifact_id": art}), 201)
+           values (%s, %s, 1, 'inline://x', 'html', 'a.html', 'html', %s, %s)""",
+        art,
+        w.room,
+        HTML,
+        [w.label],
+    )
+    made = ok(
+        w.s.post(f"/v1/spaces/{w.room}/pages", json={"actor": w.ben, "title": "A", "artifact_id": art}), 201
+    )
     assert w.label in made["label_ids"]
-    assert w.s.post(f"/v1/spaces/{w.room}/pages", json={"actor": w.dan, "title": "A", "artifact_id": art}).status_code == 404
+    assert (
+        w.s.post(
+            f"/v1/spaces/{w.room}/pages", json={"actor": w.dan, "title": "A", "artifact_id": art}
+        ).status_code
+        == 404
+    )
 
 
 def test_the_feature_can_be_turned_off(w, db_sql):
@@ -251,11 +320,24 @@ def test_the_feature_can_be_turned_off(w, db_sql):
 
 
 def test_an_agent_is_told_when_a_script_will_not_load(w, db_sql):
-    ok(w.s.post("/v1/agent-definitions", json={"role": "pager", "version": 1, "tools": ["pages.*"], "description": "t"}))
+    ok(
+        w.s.post(
+            "/v1/agent-definitions",
+            json={"role": "pager", "version": 1, "tools": ["pages.*"], "description": "t"},
+        )
+    )
     task = w.cf.task(w.room, w.ana, role="pager")["task_id"]
-    put = lambda src: w.s.post(f"/v1/tasks/{task}/pages", json={"title": "T", "html": f"<p>x</p><script defer src='{src}'></script>"})
+    put = lambda src: w.s.post(
+        f"/v1/tasks/{task}/pages", json={"title": "T", "html": f"<p>x</p><script defer src='{src}'></script>"}
+    )
     ok(put("conclave:three@0.188.0"), 201)
-    for src in ("https://cdn.example/three.js", "conclave:three", "conclave:three@0.1.0", "three@0.188.0", "/assets/index.js"):
+    for src in (
+        "https://cdn.example/three.js",
+        "conclave:three",
+        "conclave:three@0.1.0",
+        "three@0.188.0",
+        "/assets/index.js",
+    ):
         res = put(src)
         assert res.status_code == 422 and src in res.text and "conclave:d3@" in res.text
     db_sql("update feature_flag set kill_switched = true where feature_key = 'pages.libraries'")
@@ -279,9 +361,18 @@ def test_agents_are_told_the_libraries_there_are():
 
 
 def test_an_answer_says_which_pages_its_run_published(w):
-    ok(w.s.post("/v1/agent-definitions", json={"role": "pager", "version": 1, "tools": ["pages.*"], "description": "t"}))
-    publish = lambda task, **more: ok(w.s.post(f"/v1/tasks/{task}/pages", json={"title": "Book", "html": HTML, **more}), 201)["page_id"]
-    answer = lambda task, **more: ok(w.s.post(f"/v1/tasks/{task}/deliver", json={"body": {"text": "Done", **more}}))["message_id"]
+    ok(
+        w.s.post(
+            "/v1/agent-definitions",
+            json={"role": "pager", "version": 1, "tools": ["pages.*"], "description": "t"},
+        )
+    )
+    publish = lambda task, **more: ok(
+        w.s.post(f"/v1/tasks/{task}/pages", json={"title": "Book", "html": HTML, **more}), 201
+    )["page_id"]
+    answer = lambda task, **more: ok(
+        w.s.post(f"/v1/tasks/{task}/deliver", json={"body": {"text": "Done", **more}})
+    )["message_id"]
     body = lambda msg: w.cf.sql("select body from message where message_id = %s", msg)[0]["body"]
 
     task = w.cf.task(w.room, w.ana, role="pager")["task_id"]

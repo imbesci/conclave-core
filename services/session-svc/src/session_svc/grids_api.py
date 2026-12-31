@@ -51,7 +51,7 @@ from .question_sets_api import build_question_sets_router, set_labels
 from .uploads import _division_upload_labels, _room_file_min_epoch
 
 MAX_GRIDS_LISTED = 60
-NEWEST_FIRST = 10  # asking one cell again shouldn't wait behind 500 files
+NEWEST_FIRST = 10
 
 
 class GridIn(BaseModel):
@@ -114,7 +114,6 @@ class CorrectIn(BaseModel):
     stated: bool = True
     value: str | list[str] = Field(default="", max_length=4000)
     reason: str = Field(default="", max_length=500)
-    # The answers on the person's screen, so that what they confirm is what they saw.
     answer_id: str | None = Field(default=None, max_length=120)
     agent_answer_id: str | None = Field(default=None, max_length=120)
     source: SourceIn | None = None
@@ -125,7 +124,6 @@ def _no_nul(*values: str) -> None:
         raise HTTPException(400, "Text can't contain NUL characters.")
 
 
-# ------------------------------------------------------------------ building a grid
 def add_columns(
     conn,
     grid: dict,
@@ -139,7 +137,10 @@ def add_columns(
 
     labels = sorted({*grid["label_ids"], *set_labels(conn, set_ids, reader), *(extra_label_ids or [])})
     if not readable_by_space(conn, space, labels):
-        raise HTTPException(403, "Those questions come from a space whose members aren't all here, so they can't be used in this one.")
+        raise HTTPException(
+            403,
+            "Those questions come from a space whose members aren't all here, so they can't be used in this one.",
+        )
     q_texts = [
         t
         for q in questions
@@ -246,8 +247,13 @@ def add_rows(
                join artifact a using (artifact_id)
                on conflict (grid_id, artifact_id) do nothing returning row_id""",
             (
-                grid["grid_id"], grid["space_id"], space["current_epoch"], top, reader.principal_id,
-                [new_id("grw") for _ in usable], [f["artifact_id"] for f in usable],
+                grid["grid_id"],
+                grid["space_id"],
+                space["current_epoch"],
+                top,
+                reader.principal_id,
+                [new_id("grw") for _ in usable],
+                [f["artifact_id"] for f in usable],
             ),
         ).fetchall()
     return [r["row_id"] for r in rows], len(files) - len(usable), already_visible
@@ -282,7 +288,8 @@ def _visible_ids(conn, grid_id: str, reader: Reader, row_ids: list[str] | None) 
 
 def _one_cell(conn, grid_id: str, row_id: str, column_id: str, reader: Reader) -> tuple[dict, dict, dict]:
     row = conn.execute(
-        f"select r.*, a.name, a.kind, a.page_count {VISIBLE_ROWS} and r.row_id = %(row)s", reader.args(grid_id, row=row_id)
+        f"select r.*, a.name, a.kind, a.page_count {VISIBLE_ROWS} and r.row_id = %(row)s",
+        reader.args(grid_id, row=row_id),
     ).fetchone()
     column = next((c for c in columns_of(conn, grid_id, reader) if c["column_id"] == column_id), None)
     cell = conn.execute(
@@ -306,14 +313,23 @@ def grid_room(conn, space_id: str, person: str, label_ids: list[int]) -> tuple[d
     if not set(labels) <= set(reader.labels):
         raise HTTPException(403, "You don't have the access this space's files need.")
     if label_ids and not readable_by_space(conn, space, labels):
-        raise HTTPException(403, "Not everyone in this room can access everything these questions are based on.")
+        raise HTTPException(
+            403, "Not everyone in this room can access everything these questions are based on."
+        )
     return space, reader, labels
 
 
 def make_grid(
-    conn, space_id: str, person: str, title: str, questions: list[Question], *, artifact_ids: list[str],
-    set_ids: list[str] | None = None, label_ids: list[int] | None = None,
-) -> dict:  # fmt: skip
+    conn,
+    space_id: str,
+    person: str,
+    title: str,
+    questions: list[Question],
+    *,
+    artifact_ids: list[str],
+    set_ids: list[str] | None = None,
+    label_ids: list[int] | None = None,
+) -> dict:
     from .content_guard import classify_and_check_room_content
 
     space, reader, labels = grid_room(conn, space_id, person, label_ids or [])
@@ -342,7 +358,12 @@ def make_grid(
         plan(conn, grid["grid_id"], person, add_cells(conn, grid, rows, columns))
         feed(conn, grid["grid_id"])
     _changed(conn, grid)
-    return {"grid_id": grid["grid_id"], "space_id": space_id, "title": grid["title"], "files_too_old": too_old}
+    return {
+        "grid_id": grid["grid_id"],
+        "space_id": space_id,
+        "title": grid["title"],
+        "files_too_old": too_old,
+    }
 
 
 def build_grids_router(db: Database) -> APIRouter:
@@ -351,9 +372,10 @@ def build_grids_router(db: Database) -> APIRouter:
     router.include_router(build_grid_export_router(db))
     router.include_router(build_grid_tools_router(db))
 
-    # ---------------------------------------------------------------- the grids someone can open
     @router.get("/v1/grids")
-    def list_grids(viewer: str, space_id: str | None = None, limit: int = MAX_GRIDS_LISTED, _=EdgeOrCoreCaller) -> list[dict]:
+    def list_grids(
+        viewer: str, space_id: str | None = None, limit: int = MAX_GRIDS_LISTED, _=EdgeOrCoreCaller
+    ) -> list[dict]:
         """The grids of one room, also when it is closed; or, without one, of every room still open."""
         limit = max(1, min(limit, MAX_GRIDS_LISTED))
         with db.tx() as conn:
@@ -376,21 +398,38 @@ def build_grids_router(db: Database) -> APIRouter:
             ).fetchall()
             return [
                 {
-                    **{k: g[k] for k in ("grid_id", "title", "space_id", "space_name", "space_kind", "created_by",
-                                         "created_by_name", "created_at", "updated_at")},
+                    **{
+                        k: g[k]
+                        for k in (
+                            "grid_id",
+                            "title",
+                            "space_id",
+                            "space_name",
+                            "space_kind",
+                            "created_by",
+                            "created_by_name",
+                            "created_at",
+                            "updated_at",
+                        )
+                    },
                     **progress(conn, g["grid_id"], Reader(g["floor"], mine, viewer)),
                 }
                 for g in rows
-            ]  # fmt: skip
+            ]
 
     @router.post("/v1/spaces/{space_id}/grids", status_code=201)
     def create_grid(space_id: str, body: GridIn, _=EdgeOrCoreCaller) -> dict:
         _no_nul(body.title, *body.artifact_ids)
         with db.tx() as conn:
             return make_grid(
-                conn, space_id, body.created_by, body.title, body.questions, artifact_ids=body.artifact_ids,
+                conn,
+                space_id,
+                body.created_by,
+                body.title,
+                body.questions,
+                artifact_ids=body.artifact_ids,
                 set_ids=body.from_set_ids,
-            )  # fmt: skip
+            )
 
     @router.get("/v1/grids/{grid_id}")
     def get_grid(grid_id: str, viewer: str, _=EdgeOrCoreCaller) -> dict:
@@ -401,7 +440,10 @@ def build_grids_router(db: Database) -> APIRouter:
             cols = columns_of(conn, grid_id, reader)
             export_save_reason = grid_export_save_reason(conn, grid, space, reader, columns=cols)
             return {
-                **{k: grid[k] for k in ("grid_id", "space_id", "title", "created_by", "created_at", "updated_at")},
+                **{
+                    k: grid[k]
+                    for k in ("grid_id", "space_id", "title", "created_by", "created_at", "updated_at")
+                },
                 "space_name": space["name"],
                 "space_kind": space["kind"],
                 "columns": [public_column(c) for c in cols],
@@ -456,10 +498,14 @@ def build_grids_router(db: Database) -> APIRouter:
             hub.publish_space_event(grid["space_id"], "grid", epoch=grid["epoch"], conn=conn)
             return {"deleted": True}
 
-    # ---------------------------------------------------------------- files
     @router.get("/v1/grids/{grid_id}/rows")
     def get_rows(
-        grid_id: str, viewer: str, offset: int = 0, limit: int = 100, since: str | None = None, _=EdgeOrCoreCaller
+        grid_id: str,
+        viewer: str,
+        offset: int = 0,
+        limit: int = 100,
+        since: str | None = None,
+        _=EdgeOrCoreCaller,
     ) -> dict:
         """A page of rows, or with ``since`` the rows that changed after an earlier answer's ``cursor``."""
         if since is not None and not (since.isdigit() and len(since) < 20):
@@ -468,9 +514,7 @@ def build_grids_router(db: Database) -> APIRouter:
             _grid, _space_row, reader = open_grid(conn, grid_id, viewer)
             cursor = change_cursor(conn)
             if since is None:
-                rows = read_rows(
-                    conn, grid_id, reader, offset=max(0, offset), limit=max(1, min(limit, 200))
-                )
+                rows = read_rows(conn, grid_id, reader, offset=max(0, offset), limit=max(1, min(limit, 200)))
             else:
                 rows = read_rows(conn, grid_id, reader, changed_since=since)
             keys = conn.execute(
@@ -484,9 +528,12 @@ def build_grids_router(db: Database) -> APIRouter:
                 reader.args(grid_id),
             ).fetchone()["h"]
             return {
-                "cursor": cursor, "rows": rows, "progress": progress(conn, grid_id, reader),
-                "rows_key": keys, "columns_key": shape,  # when either changes, reload: something was added or removed
-            }  # fmt: skip
+                "cursor": cursor,
+                "rows": rows,
+                "progress": progress(conn, grid_id, reader),
+                "rows_key": keys,
+                "columns_key": shape,
+            }
 
     @router.post("/v1/grids/{grid_id}/rows")
     def add_files(grid_id: str, body: RowsIn, _=EdgeOrCoreCaller) -> dict:
@@ -513,7 +560,6 @@ def build_grids_router(db: Database) -> APIRouter:
             _changed(conn, grid)
             return {"removed": True}
 
-    # ---------------------------------------------------------------- questions
     @router.post("/v1/grids/{grid_id}/columns")
     def add_questions(grid_id: str, body: ColumnsIn, _=EdgeOrCoreCaller) -> dict:
         """Add questions and ask only those, of every file this person can see."""
@@ -543,7 +589,9 @@ def build_grids_router(db: Database) -> APIRouter:
             grid, space_row, reader = open_grid(conn, grid_id, body.actor, lock=True)
             old = _column(conn, grid_id, column_id, reader)
             if (q.answer_type, q.unit) != (old["answer_type"], old["unit"]):
-                raise HTTPException(409, "The kind of answer and its unit can't be changed. Add a new question instead.")
+                raise HTTPException(
+                    409, "The kind of answer and its unit can't be changed. Add a new question instead."
+                )
             col_labels = classify_and_check_room_content(
                 conn,
                 space=space_row,
@@ -567,10 +615,16 @@ def build_grids_router(db: Database) -> APIRouter:
                                        from unnest(grid_column.label_ids || %s::int[]) as x),
                           updated_by = %s, updated_at = now() where column_id = %s returning *""",
                 (
-                    q.title, q.question, q.options, q.guidance, json.dumps(q.flag_rule.model_dump()) if q.flag_rule else None,
-                    col_labels, body.actor, column_id,
+                    q.title,
+                    q.question,
+                    q.options,
+                    q.guidance,
+                    json.dumps(q.flag_rule.model_dump()) if q.flag_rule else None,
+                    col_labels,
+                    body.actor,
+                    column_id,
                 ),
-            ).fetchone()  # fmt: skip
+            ).fetchone()
             visible_rows = _visible_ids(conn, grid_id, reader, None)
             for c in conn.execute(
                 """select e.row_id, n.stated, n.value, n.kind, n.agent_flag, n.check_flag, e.flag, e.flag_reason
@@ -587,7 +641,6 @@ def build_grids_router(db: Database) -> APIRouter:
                     )
             asked_differently = any(column[k] != old[k] for k in ("question", "options", "guidance"))
             if asked_differently:
-                # An agent is still answering the old wording: its answer is dropped, and those files are asked this one.
                 running = conn.execute(
                     """update grid_cell set attempt = attempt + 1, state = 'queued'
                        where column_id = %s and state in ('queued', 'running') returning row_id, column_id, attempt""",
@@ -622,7 +675,6 @@ def build_grids_router(db: Database) -> APIRouter:
             _changed(conn, grid)
             return {"ok": True}
 
-    # ---------------------------------------------------------------- asking again, stopping
     @router.post("/v1/grids/{grid_id}/ask-again")
     def ask_again(grid_id: str, body: AskAgainIn, _=EdgeOrCoreCaller) -> dict:
         """Ask some cells again. Cells a person corrected are left alone, and counted, unless they said to replace them."""
@@ -631,7 +683,11 @@ def build_grids_router(db: Database) -> APIRouter:
             require_agents(conn, grid, space)
             visible_cols = [c["column_id"] for c in columns_of(conn, grid_id, reader)]
             visible_col_set = set(visible_cols)
-            cols = visible_cols if body.column_ids is None else [c for c in body.column_ids if c in visible_col_set]
+            cols = (
+                visible_cols
+                if body.column_ids is None
+                else [c for c in body.column_ids if c in visible_col_set]
+            )
             args = reader.args(
                 grid_id,
                 rows=_visible_ids(conn, grid_id, reader, body.row_ids),
@@ -653,7 +709,8 @@ def build_grids_router(db: Database) -> APIRouter:
                       else true end
             """
             kept = conn.execute(
-                f"select count(*)::int as n from grid_cell e where {chosen} and e.correction_id is not null and not %(replace)s", args
+                f"select count(*)::int as n from grid_cell e where {chosen} and e.correction_id is not null and not %(replace)s",
+                args,
             ).fetchone()["n"]
             cells = conn.execute(
                 f"""update grid_cell e set state = 'queued', attempt = attempt + 1, error = '',
@@ -679,7 +736,6 @@ def build_grids_router(db: Database) -> APIRouter:
             _changed(conn, grid)
             return {"stopped": stopped}
 
-    # ---------------------------------------------------------------- one answer
     @router.get("/v1/grids/{grid_id}/cells/{row_id}/{column_id}")
     def get_cell(grid_id: str, row_id: str, column_id: str, viewer: str, _=EdgeOrCoreCaller) -> dict:
         """Everything about one answer: its sources, why it is or isn't trusted, and who changed it when."""
@@ -715,12 +771,21 @@ def build_grids_router(db: Database) -> APIRouter:
     @router.post("/v1/grids/{grid_id}/cells/{row_id}/{column_id}")
     def change_cell(grid_id: str, row_id: str, column_id: str, body: CorrectIn, _=EdgeOrCoreCaller) -> dict:
         """Correct an answer, confirm the agent's, or go back to the agent's. Each is recorded; nothing is overwritten."""
-        _no_nul(body.reason, body.source.quote if body.source else "", *([body.value] if isinstance(body.value, str) else body.value))
+        _no_nul(
+            body.reason,
+            body.source.quote if body.source else "",
+            *([body.value] if isinstance(body.value, str) else body.value),
+        )
         with db.tx() as conn:
             grid, space, reader = open_grid(conn, grid_id, body.actor, lock=True)
             row, column, cell = _one_cell(conn, grid_id, row_id, column_id, reader)
-            theirs = conn.execute("select * from grid_answer where answer_id = %s", (cell["answer_id"],)).fetchone()
-            seen = [(body.answer_id, cell["correction_id"] or cell["answer_id"]), (body.agent_answer_id, cell["answer_id"])]
+            theirs = conn.execute(
+                "select * from grid_answer where answer_id = %s", (cell["answer_id"],)
+            ).fetchone()
+            seen = [
+                (body.answer_id, cell["correction_id"] or cell["answer_id"]),
+                (body.agent_answer_id, cell["answer_id"]),
+            ]
             if any(shown and shown != now for shown, now in seen):
                 raise HTTPException(409, "This answer changed while you were looking at it. Check it again.")
             if body.action != "correct" and not theirs:
@@ -736,14 +801,29 @@ def build_grids_router(db: Database) -> APIRouter:
                 said = Checked(body.stated, value, display_value(value, kind, unit))
                 if body.source and body.stated and body.source.quote.strip():
                     file_id = row["artifact_id"]
-                    said.evidence = [{"server": "room_files", "object_ref": file_id, "artifact_id": file_id,
-                                      "page": body.source.page, "quote": body.source.quote.strip()}]  # fmt: skip
+                    said.evidence = [
+                        {
+                            "server": "room_files",
+                            "object_ref": file_id,
+                            "artifact_id": file_id,
+                            "page": body.source.page,
+                            "quote": body.source.quote.strip(),
+                        }
+                    ]
             else:
-                said = Checked(theirs["stated"], theirs["value"], theirs["display"], evidence=theirs["evidence"],
-                               agent_flag=theirs["agent_flag"], check_flag=theirs["check_flag"])  # fmt: skip
+                said = Checked(
+                    theirs["stated"],
+                    theirs["value"],
+                    theirs["display"],
+                    evidence=theirs["evidence"],
+                    agent_flag=theirs["agent_flag"],
+                    check_flag=theirs["check_flag"],
+                )
             from .content_guard import classify_and_check_room_content
 
-            record = {"correct": "correction", "confirm": "confirmation", "withdraw": "withdrawal"}[body.action]
+            record = {"correct": "correction", "confirm": "confirmation", "withdraw": "withdrawal"}[
+                body.action
+            ]
             cell_texts = [
                 body.reason,
                 body.source.quote if body.source else "",
@@ -762,11 +842,20 @@ def build_grids_router(db: Database) -> APIRouter:
                 include_space_admission=True,
             )
             answer_id = add_answer(
-                conn, row=row, column=column, attempt=cell["attempt"], kind=record, checked=said, by=body.actor,
+                conn,
+                row=row,
+                column=column,
+                attempt=cell["attempt"],
+                kind=record,
+                checked=said,
+                by=body.actor,
                 label_ids=ans_labels,
-                epoch=space["current_epoch"], reason=body.reason.strip(),
-            )  # fmt: skip
-            flag, why = _flag_now(column, {"kind": "agent" if body.action == "withdraw" else record, **vars(said)})
+                epoch=space["current_epoch"],
+                reason=body.reason.strip(),
+            )
+            flag, why = _flag_now(
+                column, {"kind": "agent" if body.action == "withdraw" else record, **vars(said)}
+            )
             conn.execute(
                 """update grid_cell set correction_id = %s, flag = %s, flag_reason = %s, error = '',
                           state = case when state in ('queued', 'running') then state else 'answered' end,
@@ -786,6 +875,9 @@ def _flag_now(column: dict, answer: dict[str, Any]) -> tuple[str, str]:
         return "", ""
     theirs = answer["kind"] == "agent"
     return flag_of(
-        column, stated=answer["stated"], value=answer["value"], agent_flag=answer["agent_flag"] if theirs else "",
+        column,
+        stated=answer["stated"],
+        value=answer["value"],
+        agent_flag=answer["agent_flag"] if theirs else "",
         check_flag=answer["check_flag"] if theirs else "",
-    )  # fmt: skip
+    )

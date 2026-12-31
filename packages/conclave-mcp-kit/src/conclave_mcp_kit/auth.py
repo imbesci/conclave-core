@@ -27,11 +27,15 @@ class TaskTokenVerifier:
     synchronously on the event loop without spawning a worker-thread hop per request.
     """
 
-    def __init__(self, *, audience: str, issuer: str, jwks_url: str | None = None, jwks: dict | None = None) -> None:
+    def __init__(
+        self, *, audience: str, issuer: str, jwks_url: str | None = None, jwks: dict | None = None
+    ) -> None:
         self.audience = audience
         self.issuer = issuer
         self._lifespan = 300.0
-        self._client = jwt.PyJWKClient(jwks_url, cache_keys=True, lifespan=int(self._lifespan)) if jwks_url else None
+        self._client = (
+            jwt.PyJWKClient(jwks_url, cache_keys=True, lifespan=int(self._lifespan)) if jwks_url else None
+        )
         self._static = {k["kid"]: jwt.PyJWK(k) for k in (jwks or {}).get("keys", [])}
         self._key_lock = threading.Lock()
         self._cached_keys: dict[str, tuple[Any, float]] = {}
@@ -61,7 +65,6 @@ class TaskTokenVerifier:
             neg_exp = self._unknown_kids.get(kid)
             if neg_exp is not None and now < neg_exp:
                 raise jwt.InvalidKeyError(f"unknown key id {kid}")
-        # Fetch outside _key_lock so unknown-kid floods cannot stall legitimate JWKS refreshes.
         try:
             key = self._client.get_signing_key(kid).key
         except jwt.PyJWKClientConnectionError:
@@ -97,7 +100,7 @@ class TaskTokenVerifier:
                 options={"require": ["exp", "iat", "aud", "iss", "sub", "jti"]},
             )
             parsed = TaskTokenClaims(**claims)
-        except Exception as exc:  # noqa: BLE001 - any failure is a refusal; never echo token contents
+        except Exception as exc:
             log.info("token refused: %s", type(exc).__name__)
             return None
         return _ParsedAccessToken(

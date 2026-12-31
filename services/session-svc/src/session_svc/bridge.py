@@ -70,7 +70,6 @@ def _is_public_ip(ip_str: str) -> bool:
     )
 
 
-# Where Microsoft Teams takes incoming webhooks.
 _WEBHOOK_HOSTS = (
     "*.webhook.office.com,*.webhook.office365.us,*.logic.azure.com,"
     "*.logic.azure.us,*.api.powerplatform.com,*.api.powerplatform.us"
@@ -97,7 +96,9 @@ def webhook_allowed(url: str) -> bool:
         want = want.lower()
         if not want or want == "*" or want == "*.":
             continue
-        same = host.endswith(want[1:]) and len(host) > len(want) - 1 if want.startswith("*.") else host == want
+        same = (
+            host.endswith(want[1:]) and len(host) > len(want) - 1 if want.startswith("*.") else host == want
+        )
         if same and path.startswith(slash + prefix):
             return True
     return False
@@ -119,7 +120,6 @@ def _validate_webhook_url(url: str) -> str:
         (".local", ".internal", ".localhost", ".arpa")
     ):
         raise HTTPException(400, "disallowed webhook host")
-    # Reject bare integer/hex/octal host notations (e.g. https://2130706433/, https://0x7f000001/).
     if _INT_OR_HEX_HOST.fullmatch(host) or all(_INT_OR_HEX_HOST.fullmatch(p) for p in host.split(".") if p):
         try:
             ip = ipaddress.ip_address(host)
@@ -160,7 +160,9 @@ def _may_read_delivered(conn, delivery: dict, viewer: str) -> bool:
     if not delivery["card_payload"]:
         return True
     if delivery["kind"] in ("approval_card", "approval_update"):
-        approval = conn.execute("select * from approval where approval_id = %s", (delivery["reference_id"],)).fetchone()
+        approval = conn.execute(
+            "select * from approval where approval_id = %s", (delivery["reference_id"],)
+        ).fetchone()
         return bool(approval) and viewer_may_read_approval(conn, approval, viewer)
     try:
         visible_message(conn, delivery["reference_id"], viewer)
@@ -188,7 +190,7 @@ def post_webhook(webhook_url: str, card_payload: dict[str, Any]) -> None:
         )
     if resp.status_code in (404, 410):
         raise WebhookGone(f"the channel's webhook answered {resp.status_code}")
-    if not resp.is_success:  # the address is a credential, so it stays out of the message
+    if not resp.is_success:
         raise RuntimeError(f"the channel's webhook answered {resp.status_code}")
 
 
@@ -217,19 +219,28 @@ def approval_outcome(conn, approval: dict) -> str:
     last = next((s["decided_by"] for s in reversed(stages) if s.get("decided_by")), None)
     if not stages and status in ("approved", "declined"):
         last = approval.get("approver")
-    row = conn.execute("select display_name from principal where principal_id = %s", (last,)).fetchone() if last else None
+    row = (
+        conn.execute("select display_name from principal where principal_id = %s", (last,)).fetchone()
+        if last
+        else None
+    )
     by = f" by {row['display_name']}" if row else ""
     if status == "pending":
         i = int(approval.get("current_stage") or 0)
         nxt = step_by(stages[i]) if i < len(stages) else "an approver"
         return (f"Step {i} approved{by}. " if i else "") + f"Waiting for {nxt}."
     return {
-        "approved": f"Approved{by}.", "declined": f"Declined{by}.", "expired": "This request ran out of time.",
+        "approved": f"Approved{by}.",
+        "declined": f"Declined{by}.",
+        "expired": "This request ran out of time.",
     }.get(str(status), "This request is no longer needed.")
 
 
 def approval_names(conn, approval: dict) -> dict[str, str]:
-    ids = [approval["approver"], *[s["decided_by"] for s in approval.get("stages") or [] if s.get("decided_by")]]
+    ids = [
+        approval["approver"],
+        *[s["decided_by"] for s in approval.get("stages") or [] if s.get("decided_by")],
+    ]
     rows = conn.execute(
         "select principal_id, display_name from principal where principal_id = any(%s)", (ids,)
     ).fetchall()
@@ -285,9 +296,12 @@ def build_approval_card(
     facts: list[tuple[str, str]] = [
         ("Room", str(space["name"])),
         ("Asked by", names.get(asker, asker)),
-        ("Status", {"pending": "Waiting", "cancelled": "No longer needed"}.get(status, str(status).capitalize())),
+        (
+            "Status",
+            {"pending": "Waiting", "cancelled": "No longer needed"}.get(status, str(status).capitalize()),
+        ),
     ]
-    if space["kind"] == "private":  # whoever reads the channel need not be in the room
+    if space["kind"] == "private":
         summary = {"integrity": summary.get("integrity")}
     if isinstance(summary.get("to"), list) and summary["to"]:
         facts.append(("To", ", ".join(str(x) for x in summary["to"])[:300]))
@@ -297,12 +311,19 @@ def build_approval_card(
         facts.append(("File", str(summary.get("path") or summary.get("name"))[:140]))
     if summary.get("integrity") == "untrusted_data_read":
         facts.append(("Check", "Based on outside content. Read it carefully."))
-    facts.append(("Steps" if len(approval.get("stages") or []) > 1 else "Decision", "\n".join(_step_lines(approval, names))))
+    facts.append(
+        (
+            "Steps" if len(approval.get("stages") or []) > 1 else "Decision",
+            "\n".join(_step_lines(approval, names)),
+        )
+    )
     note = "The full draft stays in Conclave. Read it there before you approve."
 
     def press(allow: bool) -> dict[str, Any]:
         return {
-            "binding_id": binding["binding_id"], "action": "approval_decide", "approval_id": approval["approval_id"],
+            "binding_id": binding["binding_id"],
+            "action": "approval_decide",
+            "approval_id": approval["approval_id"],
             "allow": allow,
         }
 
@@ -319,7 +340,11 @@ def build_approval_card(
         [
             {"type": "TextBlock", "text": title, "weight": "Bolder", "size": "Medium", "wrap": True},
             {"type": "FactSet", "facts": [{"title": k, "value": v} for k, v in facts]},
-            *([{"type": "TextBlock", "text": note, "isSubtle": True, "size": "Small", "wrap": True}] if status == "pending" else []),
+            *(
+                [{"type": "TextBlock", "text": note, "isSubtle": True, "size": "Small", "wrap": True}]
+                if status == "pending"
+                else []
+            ),
         ],
         actions,
     )
@@ -347,20 +372,28 @@ def build_agent_answer_card(
     changes = ", ".join((diff or {}).get("reasons") or [])
     header = f"{space['name']}: something changed" if changes else f"New answer in {space['name']}"
     n = len({(s.get("server"), s.get("object_ref")) for s in sources})
-    footer = f"Based on {n} source{'' if n == 1 else 's'}. Open it in Conclave to check them." if n else "No sources were used."
+    footer = (
+        f"Based on {n} source{'' if n == 1 else 's'}. Open it in Conclave to check them."
+        if n
+        else "No sources were used."
+    )
     if space["kind"] == "private":
         footer = "Answers in private rooms stay in Conclave."
     elif omit_text:
         footer = "Set allowed webhook hosts to include answer text in channel posts."
     link = public_url(f"/spaces/{space['space_id']}/messages/{message_id}")
-    body: list[dict[str, Any]] = [{"type": "TextBlock", "text": header, "weight": "Bolder", "size": "Medium", "wrap": True}]
+    body: list[dict[str, Any]] = [
+        {"type": "TextBlock", "text": header, "weight": "Bolder", "size": "Medium", "wrap": True}
+    ]
     if changes:
         body.append({"type": "TextBlock", "text": f"Changes: {changes}", "color": "Attention", "wrap": True})
     body += [
         {"type": "TextBlock", "text": preview, "wrap": True},
         {"type": "TextBlock", "text": footer, "isSubtle": True, "size": "Small", "wrap": True},
     ]
-    return _teams_card(body, [{"type": "Action.OpenUrl", "title": "Open in Conclave", "url": link}] if link else [])
+    return _teams_card(
+        body, [{"type": "Action.OpenUrl", "title": "Open in Conclave", "url": link}] if link else []
+    )
 
 
 def _record_delivery(
@@ -395,7 +428,6 @@ def _record_delivery(
             error,
         ),
     ).fetchone()
-    # A channel with a webhook is posted to from here, one without by the chat adapter if this installation runs one.
     sender = "webhook" if binding.get("webhook_url") else binding["provider"]
     if status == "recorded" and (sender == "webhook" or firm_channels(conn)[sender]["usable"]):
         conn.execute(
@@ -500,7 +532,6 @@ def _check_bridge_egress(
 
     if not is_firm_feature_enabled(conn, "microsoft_teams"):
         return "Microsoft Teams integration is disabled by feature flag policy"
-    # Enforce explicit room/division deny rules even when no external users are mapped yet (H3).
     room_denied = conn.execute(
         """
         select 1 from feature_flag_rule
@@ -518,13 +549,17 @@ def _check_bridge_egress(
     if room_denied:
         return "Microsoft Teams integration is disabled for this room by feature flag policy"
     mapped = _mapped_principals_for_binding(conn, binding)
-    if mapped and any(not is_feature_enabled(conn, "microsoft_teams", pid, space_id=space["space_id"]) for pid in mapped):
+    if mapped and any(
+        not is_feature_enabled(conn, "microsoft_teams", pid, space_id=space["space_id"]) for pid in mapped
+    ):
         return "Microsoft Teams integration is disabled by feature flag policy"
     owner = binding.get("created_by")
-    if not mapped and owner and not is_feature_enabled(conn, "microsoft_teams", owner, space_id=space["space_id"]):
+    if (
+        not mapped
+        and owner
+        and not is_feature_enabled(conn, "microsoft_teams", owner, space_id=space["space_id"])
+    ):
         return "Microsoft Teams integration is disabled by feature flag policy"
-    # H6 & Pass2-H7: Private rooms MUST have at least one mapped user, AND creator + mapped users must still be
-    # active room members; for division rooms, any non-compliance mapped user must also remain an active member!
     if space["kind"] == "private" and not mapped:
         return "private room bridge requires at least one mapped space member before outbound delivery"
     if space["kind"] == "private" or mapped:
@@ -544,8 +579,6 @@ def _check_bridge_egress(
             if any(pid not in cur_members for pid in mapped):
                 return "one or more mapped channel users are no longer active members of this private room"
         else:
-            # Division spaces allow active compliance_admin officers to be mapped without space_member
-            # (matching _validate_user_map); every other mapped user MUST remain an active space_member!
             active_comp = {
                 r["principal_id"]
                 for r in conn.execute(
@@ -558,11 +591,7 @@ def _check_bridge_egress(
                 return "one or more mapped channel users are no longer active members of this division space"
     if permitted_label_ids is not None and not label_set_readable(label_ids, permitted_label_ids):
         return "flow check refused external channel delivery for current epoch label set"
-    # For approval cards (metadata only, zero draft body per C1), compliance_admin principals are authorized to
-    # receive approval metadata for governance sign-off; for agent answers, EVERY mapped principal must pass flow_allowed!
-    flow_targets = (
-        [p for p in mapped if not can(conn, p, "approvals.compliance")] if is_approval else mapped
-    )
+    flow_targets = [p for p in mapped if not can(conn, p, "approvals.compliance")] if is_approval else mapped
     if flow_targets and label_ids and not flow_allowed(conn, label_ids, flow_targets):
         return "flow check refused external channel delivery for mapped channel principals"
     return None
@@ -595,7 +624,13 @@ def publish_space_answer_to_bridges(
         if msg_row
         else message_egress_block(
             conn,
-            {"message_id": message_id, "space_id": space["space_id"], "kind": "agent", "body": {"text": text}, "task_id": None},
+            {
+                "message_id": message_id,
+                "space_id": space["space_id"],
+                "kind": "agent",
+                "body": {"text": text},
+                "task_id": None,
+            },
         )
     )
     from .uploads import _room_file_min_epoch
@@ -612,11 +647,17 @@ def publish_space_answer_to_bridges(
             blocked_reason = f"verification required before posting outside: {verify_block[1]}"
         unpinned_webhook = bool(b.get("webhook_url")) and not webhook_hosts_pinned()
         card = build_agent_answer_card(
-            space, message_id=message_id, text=text, sources=sources, diff=diff,
+            space,
+            message_id=message_id,
+            text=text,
+            sources=sources,
+            diff=diff,
             omit_text=unpinned_webhook,
         )
         if not blocked_reason:
-            blocked_reason = outgoing_problem(conn, b, card, text if (space["kind"] != "private" and not unpinned_webhook) else "")
+            blocked_reason = outgoing_problem(
+                conn, b, card, text if (space["kind"] != "private" and not unpinned_webhook) else ""
+            )
         if blocked_reason:
             out.append(
                 _record_delivery(
@@ -662,7 +703,7 @@ def publish_approval_to_bridges(
     from .features import is_firm_feature_enabled
 
     if approval["tool"] in FOR_THE_PERSON or not is_firm_feature_enabled(conn, "microsoft_teams"):
-        return []  # this is between the person and the agent
+        return []
     bindings = conn.execute(
         """select * from channel_binding
            where space_id = %s and provider = 'teams' and enabled = true and deleted_at is null and post_approvals = true
@@ -702,7 +743,6 @@ def publish_approval_to_bridges(
     }
     out: list[dict] = []
     for b in bindings:
-        # M1: Enforce the exact same kill-switch and flow-check rules on approval cards too!
         blocked_reason = _check_bridge_egress(
             conn,
             binding=b,
@@ -714,7 +754,10 @@ def publish_approval_to_bridges(
         if not blocked_reason and space["kind"] == "private" and epoch < private_thread_floor:
             blocked_reason = "pre-join thread approval cannot be posted to a room channel"
         card = build_approval_card(
-            b, space, approval, names=approval_names(conn, approval),
+            b,
+            space,
+            approval,
+            names=approval_names(conn, approval),
             link=public_url(f"/inbox/{approval['approval_id']}"),
             buttons=not outside_block(conn, b["provider"], loaded_apr, in_channel=True),
         )
@@ -775,7 +818,6 @@ def _sanitize_binding(
         out["my_confirmed_links"] = [ext for ext in my_ext_ids if (ext, viewer) in confirmed_pairs]
         out["my_pending_links"] = [ext for ext in my_ext_ids if (ext, viewer) not in confirmed_pairs]
     if not can_manage:
-        # M4: Never expose incoming webhook URLs (which are bearer credentials!) or other users' maps to non-managers.
         out["webhook_url"] = ""
         out["allowed_external_users"] = {}
         out.pop("confirmed_users", None)
@@ -788,7 +830,6 @@ def _can_manage_space_bridge(conn, space: dict, actor: str) -> bool:
     if space["kind"] == "division":
         div_id = space.get("division_id")
         return can(conn, actor, "channels.manage", div_id)
-    # Private room: explicit member ONLY (zero god-mode for platform_admin or compliance_admin!).
     return (
         conn.execute(
             "select 1 from space_member where space_id = %s and principal_id = %s",
@@ -914,7 +955,8 @@ def build_bridge_router(db: Database, decide_approval_in_tx) -> APIRouter:
                     (binding_id, ext_id, pid, actor),
                 )
         existing_links = conn.execute(
-            "select external_user_id, principal_id from channel_user_link where binding_id = %s", (binding_id,)
+            "select external_user_id, principal_id from channel_user_link where binding_id = %s",
+            (binding_id,),
         ).fetchall()
         for lnk in existing_links:
             if user_map.get(lnk["external_user_id"]) != lnk["principal_id"]:
@@ -974,7 +1016,9 @@ def build_bridge_router(db: Database, decide_approval_in_tx) -> APIRouter:
             links = conn.execute(
                 "select external_user_id, principal_id from channel_user_link where binding_id = %s", (bid,)
             ).fetchall()
-        return _sanitize_binding(row, include_secret=True, can_manage=True, confirmed_links=links, viewer=body.actor)
+        return _sanitize_binding(
+            row, include_secret=True, can_manage=True, confirmed_links=links, viewer=body.actor
+        )
 
     @router.post("/v1/channel-bindings/{binding_id}/confirm-link")
     def confirm_channel_user_link(binding_id: str, body: ConfirmLinkIn, _=EdgeOrCoreCaller) -> dict:
@@ -1002,7 +1046,9 @@ def build_bridge_router(db: Database, decide_approval_in_tx) -> APIRouter:
                 ).fetchone()
                 is not None
             )
-            if not is_member and not (space["kind"] == "division" and can(conn, body.actor, "approvals.compliance")):
+            if not is_member and not (
+                space["kind"] == "division" and can(conn, body.actor, "approvals.compliance")
+            ):
                 raise HTTPException(403, "you must be a member of this space to confirm a channel link")
             conn.execute(
                 """insert into channel_user_link (binding_id, external_user_id, principal_id, confirmed_by)
@@ -1011,7 +1057,12 @@ def build_bridge_router(db: Database, decide_approval_in_tx) -> APIRouter:
                      set principal_id = excluded.principal_id, confirmed_by = excluded.confirmed_by, confirmed_at = now()""",
                 (binding_id, ext_id, body.actor, body.actor),
             )
-        return {"confirmed": True, "binding_id": binding_id, "external_user_id": ext_id, "principal_id": body.actor}
+        return {
+            "confirmed": True,
+            "binding_id": binding_id,
+            "external_user_id": ext_id,
+            "principal_id": body.actor,
+        }
 
     @router.post("/v1/channel-bindings/{binding_id}/rotate-secret")
     def rotate_channel_binding_secret(binding_id: str, body: RotateSecretIn, _=EdgeOrCoreCaller) -> dict:
@@ -1032,7 +1083,9 @@ def build_bridge_router(db: Database, decide_approval_in_tx) -> APIRouter:
             if not is_feature_enabled(conn, "microsoft_teams", body.actor, space_id=row["space_id"]):
                 raise HTTPException(403, "Microsoft Teams integration is disabled by feature flag policy.")
             if space["kind"] == "private" and body.actor != (row["secret_issued_to"] or row["created_by"]):
-                raise HTTPException(403, "in a private room only the person who holds this secret can replace it")
+                raise HTTPException(
+                    403, "in a private room only the person who holds this secret can replace it"
+                )
             new_secret = secrets.token_hex(32)
             conn.execute(
                 """update channel_binding set signing_secret = %s, secret_issued_to = %s, updated_at = now()
@@ -1152,9 +1205,12 @@ def build_bridge_router(db: Database, decide_approval_in_tx) -> APIRouter:
             if body.allowed_external_users is not None:
                 _sync_self_confirmed_links(conn, binding_id, body.actor, user_map)
             links = conn.execute(
-                "select external_user_id, principal_id from channel_user_link where binding_id = %s", (binding_id,)
+                "select external_user_id, principal_id from channel_user_link where binding_id = %s",
+                (binding_id,),
             ).fetchall()
-        return _sanitize_binding(updated, include_secret=False, can_manage=True, confirmed_links=links, viewer=body.actor)
+        return _sanitize_binding(
+            updated, include_secret=False, can_manage=True, confirmed_links=links, viewer=body.actor
+        )
 
     @router.delete("/v1/channel-bindings/{binding_id}")
     def delete_channel_binding(binding_id: str, actor: str, _=EdgeOrCoreCaller) -> dict:
@@ -1195,7 +1251,6 @@ def build_bridge_router(db: Database, decide_approval_in_tx) -> APIRouter:
                 "select joined_epoch from space_member where space_id = %s and principal_id = %s",
                 (b["space_id"], viewer),
             ).fetchone()
-            # M5: Strict zero private-room god-mode — in private rooms, ONLY explicit members may view deliveries.
             if space["kind"] == "private":
                 if not mem:
                     raise HTTPException(404, "unknown channel binding")
@@ -1214,7 +1269,6 @@ def build_bridge_router(db: Database, decide_approval_in_tx) -> APIRouter:
                 """,
                 (binding_id, min_epoch, max(1, min(limit, 100))),
             ).fetchall()
-            # That something was sent is for whoever runs the channel; what it said only for those who may read it here.
             return [r if _may_read_delivered(conn, r, viewer) else {**r, "card_payload": {}} for r in rows]
 
     @router.post("/v1/bridges/{provider}/callback")
@@ -1230,7 +1284,6 @@ def build_bridge_router(db: Database, decide_approval_in_tx) -> APIRouter:
             raise HTTPException(401, "bridge webhook timestamp expired")
 
         with db.tx() as conn:
-            # L2: Uniform 401 before signature passes so unauthenticated callers cannot probe binding IDs!
             binding = conn.execute(
                 "select * from channel_binding where binding_id = %s and provider = %s and deleted_at is null",
                 (body.binding_id, provider),
@@ -1241,13 +1294,12 @@ def build_bridge_router(db: Database, decide_approval_in_tx) -> APIRouter:
             expected_sig = sign_bridge_payload(
                 binding["signing_secret"], body.timestamp, body.raw_body.encode("utf-8")
             )
-            # L1: Compare raw UTF-8 bytes so non-ASCII signature input never raises TypeError / 500!
             if not hmac.compare_digest(expected_sig.encode("ascii"), body.signature.strip().encode("utf-8")):
                 raise HTTPException(401, "invalid bridge webhook signature")
 
-            # M2: Replay protection within the 300s timestamp window!
-            sig_hash = hashlib.sha256(f"{body.timestamp}.{body.signature.strip()}.{body.raw_body}".encode()).hexdigest()
-            # Kept twice as long as a timestamp is accepted for.
+            sig_hash = hashlib.sha256(
+                f"{body.timestamp}.{body.signature.strip()}.{body.raw_body}".encode()
+            ).hexdigest()
             if not first_time(conn, f"bridge:{binding['binding_id']}", sig_hash, keep_seconds=600):
                 raise HTTPException(401, "replayed bridge webhook callback")
 
@@ -1256,7 +1308,6 @@ def build_bridge_router(db: Database, decide_approval_in_tx) -> APIRouter:
             if not is_firm_feature_enabled(conn, "microsoft_teams"):
                 raise HTTPException(403, "Microsoft Teams integration is disabled by feature flag policy.")
 
-            # L3: Parse all action fields strictly from the HMAC-verified `raw_body`, never unsigned outer fields!
             try:
                 signed = json.loads(body.raw_body)
             except ValueError as exc:
@@ -1274,7 +1325,6 @@ def build_bridge_router(db: Database, decide_approval_in_tx) -> APIRouter:
             if not principal_id:
                 raise HTTPException(403, "external user is not mapped to an authorized Conclave principal")
 
-            # C2: Require explicit self-confirmation of external_user_id -> principal_id in channel_user_link!
             confirmed = conn.execute(
                 """select 1 from channel_user_link
                    where binding_id = %s and external_user_id = %s and principal_id = %s""",
@@ -1312,21 +1362,20 @@ def build_bridge_router(db: Database, decide_approval_in_tx) -> APIRouter:
                 if not apr_row or apr_row["space_id"] != space_id:
                     raise HTTPException(404, "unknown approval for this bridged space")
 
-                # Shared outside-app decision gate (same check as chat_api): channel enabled,
-                # decisions allowed, not frozen, verification passed, private-room stage rule,
-                # and every governing policy opted in (fail closed).
                 blocked = outside_block_reason(conn, provider, apr_row, in_channel=True)
                 if blocked is not None:
                     raise HTTPException(blocked[0], blocked[1])
 
-                # The signature proves only that the holder of the secret sent this, so it speaks for the holder alone,
-                # unless a platform admin with no part in this approval runs the relay for everybody.
                 stages = apr_row.get("stages") or [{"role": "requester", "status": "pending"}]
                 cur_idx = int(apr_row.get("current_stage") or 0)
                 holder = binding["secret_issued_to"]
                 if not holder:
-                    raise HTTPException(403, "replace this channel's secret once before using callbacks from it")
-                involved = holder == apr_row["approver"] or any(st.get("decided_by") == holder for st in stages)
+                    raise HTTPException(
+                        403, "replace this channel's secret once before using callbacks from it"
+                    )
+                involved = holder == apr_row["approver"] or any(
+                    st.get("decided_by") == holder for st in stages
+                )
                 if principal_id != holder and (involved or not _runs_relay(conn, space, holder)):
                     raise HTTPException(
                         403,
@@ -1336,7 +1385,6 @@ def build_bridge_router(db: Database, decide_approval_in_tx) -> APIRouter:
                 prev_status = apr_row["status"]
                 prev_stage = cur_idx
                 decided = decide_approval_in_tx(conn, approval_id, principal_id, allow)
-                # M3: Publish approval_update at `task["epoch"]` to ALL enabled bindings, ONLY if state changed!
                 if decided["status"] != prev_status or int(decided.get("current_stage") or 0) != prev_stage:
                     publish_approval_to_bridges(
                         conn,
@@ -1347,7 +1395,10 @@ def build_bridge_router(db: Database, decide_approval_in_tx) -> APIRouter:
                     )
                 decided_loaded = {**apr_row, **decided}
                 updated_card = build_approval_card(
-                    binding, space, decided, names=approval_names(conn, decided),
+                    binding,
+                    space,
+                    decided,
+                    names=approval_names(conn, decided),
                     link=public_url(f"/inbox/{approval_id}"),
                     buttons=not outside_block(conn, provider, decided_loaded, in_channel=True),
                 )
@@ -1356,13 +1407,11 @@ def build_bridge_router(db: Database, decide_approval_in_tx) -> APIRouter:
                     "action": "approval_decide",
                     "principal_id": principal_id,
                     "space_id": space_id,
-                    # H1: Sanitized approval metadata ONLY (NEVER returns summary.body or args!).
                     "approval": _sanitize_approval_for_bridge(decided),
                     "wake_agents": decided["status"] != "pending",
                     "card": updated_card,
                 }
             else:
-                # For `message` or `ask`, require explicit active membership in the bridged space!
                 mem = conn.execute(
                     "select 1 from space_member where space_id = %s and principal_id = %s",
                     (space_id, principal_id),
@@ -1371,13 +1420,14 @@ def build_bridge_router(db: Database, decide_approval_in_tx) -> APIRouter:
                     raise HTTPException(403, "mapped Conclave principal is not a member of this space")
                 holder = binding["secret_issued_to"]
                 if not holder:
-                    raise HTTPException(403, "replace this channel's secret once before using callbacks from it")
+                    raise HTTPException(
+                        403, "replace this channel's secret once before using callbacks from it"
+                    )
                 if principal_id != holder and not _runs_relay(conn, space, holder):
                     raise HTTPException(403, "this bridge can only speak for the person who holds its secret")
                 text = str(signed.get("text") or signed.get("prompt") or "").strip()
                 if not text or len(text) > 4000:
                     raise HTTPException(400, "text must be 1..4000 characters")
-                # P2-H3: Screen inbound Slack/Teams bridge messages & prompts against room DLP & admission rules!
                 from .content_guard import classify_and_check_room_content
 
                 bridge_labels = classify_and_check_room_content(
@@ -1401,7 +1451,11 @@ def build_bridge_router(db: Database, decide_approval_in_tx) -> APIRouter:
                             space["current_epoch"],
                             principal_id,
                             json.dumps(
-                                {"text": text, "via_bridge": provider, "channel": binding["external_channel_name"]}
+                                {
+                                    "text": text,
+                                    "via_bridge": provider,
+                                    "channel": binding["external_channel_name"],
+                                }
                             ),
                             bridge_labels,
                         ),

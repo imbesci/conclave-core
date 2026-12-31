@@ -16,7 +16,9 @@ def test_barrier_blocks_private_side_joining_public_side_room():
 
 
 def test_active_wall_crossing_allows_barrier_join():
-    decision = authorize_join(DANA, room(), member_barriers=["public"], meets_admission=True, has_wall_crossing=True)
+    decision = authorize_join(
+        DANA, room(), member_barriers=["public"], meets_admission=True, has_wall_crossing=True
+    )
     assert decision.allowed
 
 

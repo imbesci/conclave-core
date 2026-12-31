@@ -38,7 +38,7 @@ QUESTIONS_PER_RUN = 12
 RUNS_AT_ONCE = 6
 RUNS_AHEAD = RUNS_AT_ONCE + 2
 RESTARTS = 1
-NOTIFY_FROM = 5  # a single cell asked again doesn't need a notification
+NOTIFY_FROM = 5
 STUCK_SECONDS = 180
 
 AGENTS_LOCKED_OUT = (
@@ -56,7 +56,6 @@ _FORMATS = {
 }
 
 
-# ------------------------------------------------------------------ asking
 def agents_can_work(conn, grid: dict, space: dict) -> bool:
     return grid["epoch"] >= _room_file_min_epoch(conn, space)
 
@@ -70,7 +69,9 @@ def plan(conn, grid_id: str, asked_by: str, cells: list[dict], *, priority: int 
     """Queue runs for these queued cells (``row_id``, ``column_id``, ``attempt``). Returns how many."""
     order = {
         r["column_id"]: r["position"]
-        for r in conn.execute("select column_id, position from grid_column where grid_id = %s", (grid_id,)).fetchall()
+        for r in conn.execute(
+            "select column_id, position from grid_column where grid_id = %s", (grid_id,)
+        ).fetchall()
     }
     by_row: dict[str, list[dict]] = {}
     for c in cells:
@@ -83,8 +84,15 @@ def plan(conn, grid_id: str, asked_by: str, cells: list[dict], *, priority: int 
             part = mine[i : i + QUESTIONS_PER_RUN]
             runs.append(
                 (
-                    new_id("grn"), batch_id, grid_id, row_id, space_id, asked_by, [c["column_id"] for c in part],
-                    [c["attempt"] for c in part], priority,
+                    new_id("grn"),
+                    batch_id,
+                    grid_id,
+                    row_id,
+                    space_id,
+                    asked_by,
+                    [c["column_id"] for c in part],
+                    [c["attempt"] for c in part],
+                    priority,
                 )
             )
     if runs:
@@ -101,7 +109,6 @@ def feed(conn, grid_id: str) -> None:
     """Start as many waiting runs as there is room for. The caller holds the grid's lock."""
     grid = conn.execute("select * from grid where grid_id = %s", (grid_id,)).fetchone()
     space = conn.execute("select * from space where space_id = %s", (grid["space_id"],)).fetchone()
-    # Files with nothing to read: say why instead of asking an agent.
     for run in conn.execute(
         """select g.*, f.state as text_state, f.error as text_error
            from grid_run g join grid_row r using (row_id) join file_text f on f.artifact_id = r.artifact_id
@@ -115,7 +122,9 @@ def feed(conn, grid_id: str) -> None:
         )
         _end_run(conn, run, "failed", why)
     if not agents_can_work(conn, grid, space):
-        for run in conn.execute("select * from grid_run where grid_id = %s and state = 'waiting'", (grid_id,)).fetchall():
+        for run in conn.execute(
+            "select * from grid_run where grid_id = %s and state = 'waiting'", (grid_id,)
+        ).fetchall():
             _end_run(conn, run, "failed", AGENTS_LOCKED_OUT)
         return
     running = conn.execute(
@@ -138,8 +147,10 @@ def feed(conn, grid_id: str) -> None:
             _end_run(conn, run, "failed", FILE_LOCKED_OUT)
             continue
         columns = _open_columns(conn, run)
-        if not columns:  # every question was removed, stopped or asked again since
-            conn.execute("update grid_run set state = 'done', finished_at = now() where run_id = %s", (run["run_id"],))
+        if not columns:
+            conn.execute(
+                "update grid_run set state = 'done', finished_at = now() where run_id = %s", (run["run_id"],)
+            )
             continue
         launch_id = enqueue_run(
             conn,
@@ -155,7 +166,6 @@ def feed(conn, grid_id: str) -> None:
             allowed_tools=TOOLS,
             source_artifact_ids=[run["artifact_id"]],
         )
-        # The run answers exactly the questions in its prompt, in that order.
         conn.execute(
             """update grid_run set state = 'started', launch_id = %s, column_ids = %s, attempts = %s where run_id = %s""",
             (launch_id, [c["column_id"] for c in columns], [c["attempt"] for c in columns], run["run_id"]),
@@ -184,9 +194,20 @@ def _schema(n: int) -> dict[str, Any]:
     source = {
         "type": "object",
         "properties": {
-            "quote": {"type": "string", "maxLength": 1000, "description": "Words copied exactly from the file, enough to prove the answer"},
-            "page": {"type": ["integer", "null"], "description": "The page the quote is on, if the file has pages"},
-            "sheet": {"type": ["string", "null"], "maxLength": 200, "description": "The sheet the quote is on, for a workbook"},
+            "quote": {
+                "type": "string",
+                "maxLength": 1000,
+                "description": "Words copied exactly from the file, enough to prove the answer",
+            },
+            "page": {
+                "type": ["integer", "null"],
+                "description": "The page the quote is on, if the file has pages",
+            },
+            "sheet": {
+                "type": ["string", "null"],
+                "maxLength": 200,
+                "description": "The sheet the quote is on, for a workbook",
+            },
         },
         "required": ["quote"],
         "additionalProperties": False,
@@ -196,14 +217,22 @@ def _schema(n: int) -> dict[str, Any]:
         "properties": {
             "question": {"type": "string", "enum": [f"q{i + 1}" for i in range(n)]},
             "stated": {"type": "boolean", "description": "false if the file doesn't answer the question"},
-            "value": {"type": "string", "maxLength": 4000, "description": "The answer in the format asked for. Leave it out if not stated"},
+            "value": {
+                "type": "string",
+                "maxLength": 4000,
+                "description": "The answer in the format asked for. Leave it out if not stated",
+            },
             "sources": {"type": "array", "items": source, "maxItems": 3},
             "confidence": {"type": "string", "enum": ["high", "medium", "low"]},
-            "flag": {"type": "string", "maxLength": 300, "description": "Why a person should look at this answer. Leave it out if there is no reason"},
+            "flag": {
+                "type": "string",
+                "maxLength": 300,
+                "description": "Why a person should look at this answer. Leave it out if there is no reason",
+            },
         },
         "required": ["question", "stated", "confidence"],
         "additionalProperties": False,
-    }  # fmt: skip
+    }
     return {
         "type": "object",
         "properties": {"answers": {"type": "array", "items": answer, "maxItems": n * 2}},
@@ -244,7 +273,6 @@ Questions:
 {chr(10).join(asks)}"""
 
 
-# ------------------------------------------------------------------ results
 def _touch(conn, grid: dict) -> None:
     conn.execute("update grid set updated_at = now() where grid_id = %s", (grid["grid_id"],))
     hub.publish_space_event(grid["space_id"], "grid", epoch=grid["epoch"], conn=conn)
@@ -310,16 +338,17 @@ def take_result(conn, outcome: Outcome) -> None:
         return
     checked: dict[str, Checked | str] = {}
     if outcome.status == "done":
-        checked = _check_all(conn, seen, outcome)  # before the lock: this is the slow part
+        checked = _check_all(conn, seen, outcome)
     grid = lock_grid(conn, seen["grid_id"])
     run = conn.execute("select * from grid_run where run_id = %s for update", (seen["run_id"],)).fetchone()
     if not grid or not run or run["state"] != "started":
         return
     if outcome.status == "done":
         _apply(conn, grid, run, checked, outcome)
-        conn.execute("update grid_run set state = 'done', finished_at = now() where run_id = %s", (run["run_id"],))
+        conn.execute(
+            "update grid_run set state = 'done', finished_at = now() where run_id = %s", (run["run_id"],)
+        )
     elif any(why in (outcome.error or "") for why in _HOPELESS):
-        # The person who asked can't be worked for any more, so none of their other runs can start either.
         for other in conn.execute(
             "select * from grid_run where grid_id = %s and requested_by = %s and state = 'waiting'",
             (grid["grid_id"], run["requested_by"]),
@@ -358,7 +387,9 @@ def _check_all(conn, run: dict, outcome: Outcome) -> dict[str, Checked | str]:
     out: dict[str, Checked | str] = {}
     columns = {
         c["column_id"]: c
-        for c in conn.execute("select * from grid_column where column_id = any(%s)", (run["column_ids"],)).fetchall()
+        for c in conn.execute(
+            "select * from grid_column where column_id = any(%s)", (run["column_ids"],)
+        ).fetchall()
     }
     for i, column_id in enumerate(run["column_ids"]):
         answer, column = given.get(f"q{i + 1}"), columns.get(column_id)
@@ -368,16 +399,22 @@ def _check_all(conn, run: dict, outcome: Outcome) -> dict[str, Checked | str]:
             out[column_id] = "The agent skipped this question."
             continue
         try:
-            out[column_id] = check_answer(text, column, answer, task_id=outcome.task_id, notice=file["notice"])
+            out[column_id] = check_answer(
+                text, column, answer, task_id=outcome.task_id, notice=file["notice"]
+            )
         except ValueError as exc:
             said = str(answer.get("value") or "").strip()[:120]
             out[column_id] = (
-                f"The agent's answer didn't fit this column: “{said}” ({exc})" if said else "The agent gave no answer."
+                f"The agent's answer didn't fit this column: “{said}” ({exc})"
+                if said
+                else "The agent gave no answer."
             )
     return out
 
 
-def flag_of(column: dict, *, stated: bool, value: Any, agent_flag: str = "", check_flag: str = "") -> tuple[str, str]:
+def flag_of(
+    column: dict, *, stated: bool, value: Any, agent_flag: str = "", check_flag: str = ""
+) -> tuple[str, str]:
     """``(kind, reason)`` for a cell: the column's own rule first, then what the agent raised, then failed checks."""
     ruled = rule_flag(column.get("flag_rule"), stated, value, column)
     reasons = [r for r in (ruled, agent_flag, check_flag) if r]
@@ -385,20 +422,49 @@ def flag_of(column: dict, *, stated: bool, value: Any, agent_flag: str = "", che
     return kind, " · ".join(r.rstrip(".") for r in reasons) if len(reasons) > 1 else "".join(reasons)
 
 
-def add_answer(conn, *, row: dict, column: dict, attempt: int, kind: str, checked: Checked, by: str, label_ids: list[int],
-               epoch: int, reason: str = "", task_id: str | None = None) -> str:  # fmt: skip
+def add_answer(
+    conn,
+    *,
+    row: dict,
+    column: dict,
+    attempt: int,
+    kind: str,
+    checked: Checked,
+    by: str,
+    label_ids: list[int],
+    epoch: int,
+    reason: str = "",
+    task_id: str | None = None,
+) -> str:
     answer_id = new_id("gan")
     conn.execute(
         """insert into grid_answer (answer_id, grid_id, row_id, column_id, space_id, epoch, label_ids, attempt, kind, question,
              stated, value, display, confidence, reasons, agent_flag, check_flag, evidence, created_by, reason, task_id)
            values (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)""",
         (
-            answer_id, row["grid_id"], row["row_id"], column["column_id"], row["space_id"], epoch, label_ids, attempt, kind,
-            column["question"], checked.stated, json.dumps(checked.value), checked.display, checked.confidence if kind == "agent" else None,
-            checked.reasons, checked.agent_flag, checked.check_flag, json.dumps(checked.evidence), by, reason, task_id,
+            answer_id,
+            row["grid_id"],
+            row["row_id"],
+            column["column_id"],
+            row["space_id"],
+            epoch,
+            label_ids,
+            attempt,
+            kind,
+            column["question"],
+            checked.stated,
+            json.dumps(checked.value),
+            checked.display,
+            checked.confidence if kind == "agent" else None,
+            checked.reasons,
+            checked.agent_flag,
+            checked.check_flag,
+            json.dumps(checked.evidence),
+            by,
+            reason,
+            task_id,
         ),
     )
-    # A row carries the labels of every answer in it, so whoever may not read one of them doesn't see the row at all.
     conn.execute(
         """update grid_row set label_ids = (select coalesce(array_agg(distinct l order by l), '{}') from unnest(label_ids || %s::int[]) l)
            where row_id = %s and not (%s::int[] <@ label_ids)""",
@@ -416,9 +482,17 @@ def _apply(conn, grid: dict, run: dict, checked: dict[str, Checked | str], outco
             continue
         labels = sorted({*outcome.label_ids, *row["label_ids"], *column["label_ids"], *grid["label_ids"]})
         answer_id = add_answer(
-            conn, row=row, column=column, attempt=column["attempt"], kind="agent", checked=got, by=outcome.requested_by,
-            label_ids=labels, epoch=max(outcome.epoch or 0, row["epoch"]), task_id=outcome.task_id,
-        )  # fmt: skip
+            conn,
+            row=row,
+            column=column,
+            attempt=column["attempt"],
+            kind="agent",
+            checked=got,
+            by=outcome.requested_by,
+            label_ids=labels,
+            epoch=max(outcome.epoch or 0, row["epoch"]),
+            task_id=outcome.task_id,
+        )
         keep = column["correction_id"] and not column["replace_correction"]
         kind, reason = flag_of(
             column, stated=got.stated, value=got.value, agent_flag=got.agent_flag, check_flag=got.check_flag
@@ -459,15 +533,23 @@ def _tell_when_finished(conn, grid: dict, run: dict) -> None:
     if left["failed"]:
         done = f"{left['files'] - left['failed']} of {left['files']} files were read. The others say why they weren't."
     notify(
-        conn, [run["requested_by"]], kind="grid.finished", title="Your review grid is ready",
+        conn,
+        [run["requested_by"]],
+        kind="grid.finished",
+        title="Your review grid is ready",
         safe_title="Your review grid is ready",
-        body=f"{grid['title']}. {done}", link=f"/grids/{grid['grid_id']}", space_id=grid["space_id"], epoch=grid["epoch"],
-        label_ids=sorted(batch_labels), source={"grid_id": grid["grid_id"]}, dedupe_key=f"grid:{run['batch_id']}",
-        group_key=f"grid:{grid['grid_id']}", group_title="{n} updates on your review grid",
-    )  # fmt: skip
+        body=f"{grid['title']}. {done}",
+        link=f"/grids/{grid['grid_id']}",
+        space_id=grid["space_id"],
+        epoch=grid["epoch"],
+        label_ids=sorted(batch_labels),
+        source={"grid_id": grid["grid_id"]},
+        dedupe_key=f"grid:{run['batch_id']}",
+        group_key=f"grid:{grid['grid_id']}",
+        group_title="{n} updates on your review grid",
+    )
 
 
-# ------------------------------------------------------------------ stopping, and picking up what stalled
 def stop(conn, db, grid: dict, row_ids: list[str] | None = None, column_ids: list[str] | None = None) -> int:
     """Stop unfinished work, on some rows/columns or all. Answers already given stay. The caller holds the grid's lock."""
     runs = conn.execute(
@@ -507,7 +589,9 @@ def cancel_after_commit(conn, db, run_ids: list[str]) -> None:
 
 
 def _open_grids(conn) -> list[dict]:
-    return conn.execute("select distinct grid_id as id, '' as rev from grid_run where state = 'started'").fetchall()
+    return conn.execute(
+        "select distinct grid_id as id, '' as rev from grid_run where state = 'started'"
+    ).fetchall()
 
 
 def tend_grid(conn, grid_id: str) -> float | None:
@@ -522,7 +606,13 @@ def tend_grid(conn, grid_id: str) -> float | None:
     ).fetchall()
     if stuck and (grid := lock_grid(conn, grid_id)):
         for run in stuck:
-            if _end_run(conn, run, "failed", "The agent stopped before it finished this file.", from_states=("started",)):
+            if _end_run(
+                conn,
+                run,
+                "failed",
+                "The agent stopped before it finished this file.",
+                from_states=("started",),
+            ):
                 feed(conn, grid_id)
                 _touch(conn, grid)
                 _tell_when_finished(conn, grid, run)
@@ -554,7 +644,9 @@ def feed_waiting(conn) -> int:
     for g in ready:
         if fed >= 50:
             break
-        grid = conn.execute("select * from grid where grid_id = %s for update skip locked", (g["grid_id"],)).fetchone()
+        grid = conn.execute(
+            "select * from grid where grid_id = %s for update skip locked", (g["grid_id"],)
+        ).fetchone()
         if grid and is_feature_enabled(conn, "data_rooms", grid["created_by"], space_id=grid["space_id"]):
             feed(conn, grid["grid_id"])
             _touch(conn, grid)

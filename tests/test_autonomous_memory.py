@@ -29,7 +29,6 @@ def mem_world(apps):
     s = f.s
     for gid in ("mem-credit", "mem-equity", "mem-dealx"):
         f.group(gid, allow_release=(gid != "mem-dealx"), raw=True)
-    # Intern DealX label BEFORE creating principals so personal_alice_m epoch 1 includes it in permitted_label_ids.
     f.label(["mem-dealx"])
     f.label(["mem-credit"])
 
@@ -81,7 +80,11 @@ def _create_message(
     kind: str = "chat",
     task_id: str | None = None,
 ) -> dict:
-    payload: dict = {"author": author, "kind": kind, "body": {"prompt": text} if kind == "task" else {"text": text}}
+    payload: dict = {
+        "author": author,
+        "kind": kind,
+        "body": {"prompt": text} if kind == "task" else {"text": text},
+    }
     if thread_root_id:
         payload["thread_root_id"] = thread_root_id
     if task_id:
@@ -97,10 +100,8 @@ def test_phase0_steer_persistence_taint_inversion_and_history_protection(mem_wor
     f, s = mem_world, mem_world.s
     room = f.space("alice_m", ["bob_m"], name="Phase0 Shared Room", kind="private")
 
-    # 1. Start a task requested by Alice in a shared room
     t1 = f.task(room, "alice_m", role="mem_lead")["task_id"]
 
-    # Requester's own steer -> persisted as kind='steer', untrusted=False, does NOT taint task!
     st_own = ok(
         s.post(
             f"/v1/tasks/{t1}/steer:screen",
@@ -117,11 +118,9 @@ def test_phase0_steer_persistence_taint_inversion_and_history_protection(mem_wor
     lset1 = ok(s.get(f"/v1/tasks/{t1}/label-set"))
     assert lset1["untrusted_data_read"] is False, "requester's own steer must not taint the run"
 
-    # Steer is hidden from normal public feed (no duplicate chat bubble)
     feed = ok(s.get(f"/v1/spaces/{room}/messages", params={"viewer": "alice_m"}))
     assert not any(m["message_id"] == st_own["message_id"] for m in feed)
 
-    # Another member's steer -> untrusted=True even in an unlabelled room (fixes taint inversion!)
     st_other = ok(
         s.post(
             f"/v1/tasks/{t1}/steer:screen",
@@ -137,20 +136,16 @@ def test_phase0_steer_persistence_taint_inversion_and_history_protection(mem_wor
     lset2 = ok(s.get(f"/v1/tasks/{t1}/label-set"))
     assert lset2["untrusted_data_read"] is True, "other member's steer must mark run untrusted"
 
-    # Deliver a huge verbose assistant answer + many turns so naive char truncation would evict older turns
     ok(s.post(f"/v1/tasks/{t1}/deliver", json={"body": {"text": "A" * 5000}}))
     for i in range(6):
         _create_message(s, room, "bob_m", f"Verbose teammate chatter #{i} " + ("B" * 1600))
 
-    # Next task by Alice sees her steer in history with trusted_requester=True AND is_steer=True!
     t2 = f.task(room, "alice_m", role="mem_lead")["task_id"]
     hist = ok(s.get(f"/v1/tasks/{t2}/history"))
     steer_turns = [h for h in hist["turns"] if h.get("is_steer")]
     assert any(h.get("trusted_requester") is True and "USD millions" in h["text"] for h in steer_turns)
     assert any(not h.get("trusted_requester") and "covenant notes" in h["text"] for h in steer_turns)
 
-    # Personal session epoch continuity: non-revocation epoch advance still carries history,
-    # while revocation epoch cuts off prior history.
     from session_svc.epochs import start_new_epoch
 
     pspace = "personal_alice_m"
@@ -203,7 +198,6 @@ def test_phase1_worm_hash_only_governance_closed_room_and_preflight_parity(mem_w
     expected_sha = hashlib.sha256(f"Alice private threshold\n{secret_personal_text}".encode()).hexdigest()
     assert personal["body_sha256"] == expected_sha
 
-    # Check WORM audit_event for personal memory: NO plaintext title/body/keywords, ONLY metadata + body_sha256!
     with psycopg.connect(db_url, autocommit=True) as conn:
         aud_rows = conn.execute(
             "select record from audit_event where stream = 'memory' and record_id = %s",
@@ -216,7 +210,6 @@ def test_phase1_worm_hash_only_governance_closed_room_and_preflight_parity(mem_w
         assert "Alice private threshold" not in dump, "WORM audit leaked personal memory title!"
         assert expected_sha in dump, "WORM audit must record body_sha256 for personal memory"
 
-    # Space memory WORM audit DOES retain full body (Locked Decision #4)
     room = f.space("alice_m", ["bob_m"], name="WORM & Privacy Room", kind="private")
     space_note = ok(
         s.post(
@@ -240,11 +233,9 @@ def test_phase1_worm_hash_only_governance_closed_room_and_preflight_parity(mem_w
         ).fetchall()
     assert any("Facility matures June 2029" in str(p) for (p,) in sp_aud)
 
-    # Zero-god-mode: even platform_admin cannot read Alice's personal memory!
     assert s.get(f"/v1/memories/{mid_personal}", params={"viewer": "admin_m"}).status_code == 404
     assert s.get(f"/v1/memories/{mid_personal}", params={"viewer": "bob_m"}).status_code == 404
 
-    # Locked Decision #2: opt-in personal directive vs default-off personal directive in shared room
     optin_mem = ok(
         s.post(
             "/v1/memories",
@@ -262,12 +253,13 @@ def test_phase1_worm_hash_only_governance_closed_room_and_preflight_parity(mem_w
     )
     mid_optin = optin_mem["memory_id"]
 
-    # Pre-flight inspector via POST JSON body (M8: GET rejected with 405 so drafts never enter URLs/logs!)
     assert s.get(f"/v1/spaces/{room}/memories/eligible", params={"viewer": "alice_m"}).status_code == 405
     with psycopg.connect(db_url, autocommit=True) as conn:
         rl_before = conn.execute("select count(*) from read_log").fetchone()[0]
     pf_alice = ok(
-        s.post(f"/v1/spaces/{room}/memories/eligible", json={"viewer": "alice_m", "prompt": "covenant leverage"})
+        s.post(
+            f"/v1/spaces/{room}/memories/eligible", json={"viewer": "alice_m", "prompt": "covenant leverage"}
+        )
     )
     with psycopg.connect(db_url, autocommit=True) as conn:
         rl_after = conn.execute("select count(*) from read_log").fetchone()[0]
@@ -279,13 +271,13 @@ def test_phase1_worm_hash_only_governance_closed_room_and_preflight_parity(mem_w
     assert mid_personal not in pf_alice_ids
     assert any(ex["memory_id"] == mid_personal for ex in pf_alice["exclusions"])
 
-    # Pre-flight inspector for Bob in the SAME shared room: ZERO visibility into Alice's personal memories or exclusions!
-    pf_bob = ok(s.post(f"/v1/spaces/{room}/memories/eligible", json={"viewer": "bob_m", "prompt": "covenant"}))
+    pf_bob = ok(
+        s.post(f"/v1/spaces/{room}/memories/eligible", json={"viewer": "bob_m", "prompt": "covenant"})
+    )
     pf_bob_ids = {m["memory_id"] for m in pf_bob["always_active"] + pf_bob["available_to_recall"]}
     assert mid_optin not in pf_bob_ids and mid_personal not in pf_bob_ids
     assert not any(ex["memory_id"] in (mid_optin, mid_personal) for ex in pf_bob["exclusions"])
 
-    # Runtime parity: Alice's task in the shared room sources the EXACT same eligible set as pre-flight
     t_alice = f.task(room, "alice_m", role="mem_lead")["task_id"]
     ctx = ok(s.post(f"/v1/tasks/{t_alice}/memories/context", json={"prompt": "Check covenant leverage"}))
     rt_ids = (
@@ -297,19 +289,36 @@ def test_phase1_worm_hash_only_governance_closed_room_and_preflight_parity(mem_w
     )
     assert rt_ids == pf_alice_ids, f"pre-flight {pf_alice_ids} diverged from runtime {rt_ids}"
 
-    # Verify private_to_owner privacy: Alice sees mid_optin in /memories/sourced, Bob does NOT (nor in /sources or /citations)!
-    ok(s.post(f"/v1/tasks/{t_alice}/deliver", json={"body": {"text": f"See [mem:{mid_optin}] and [mem:{space_note['memory_id']}]"}}))
+    ok(
+        s.post(
+            f"/v1/tasks/{t_alice}/deliver",
+            json={"body": {"text": f"See [mem:{mid_optin}] and [mem:{space_note['memory_id']}]"}},
+        )
+    )
     src_alice = ok(s.get(f"/v1/tasks/{t_alice}/memories/sourced", params={"viewer": "alice_m"}))
     src_bob = ok(s.get(f"/v1/tasks/{t_alice}/memories/sourced", params={"viewer": "bob_m"}))
     assert any(x["memory_id"] == mid_optin for x in src_alice["sourced"])
-    assert not any(x["memory_id"] == mid_optin for x in src_bob["sourced"]), "teammate must not see owner's private_to_owner personal memory"
+    assert not any(x["memory_id"] == mid_optin for x in src_bob["sourced"]), (
+        "teammate must not see owner's private_to_owner personal memory"
+    )
 
     pub_sources = ok(s.get(f"/v1/tasks/{t_alice}/sources"))
     assert not any(x.get("object_ref") == mid_optin for x in pub_sources)
-    assert s.get("/v1/citations", params={"server": "memory", "object_ref": mid_optin, "viewer": "bob_m", "task_id": t_alice}).status_code == 404
-    assert s.get("/v1/citations", params={"server": "memory", "object_ref": mid_optin, "viewer": "alice_m", "task_id": t_alice}).status_code == 200
+    assert (
+        s.get(
+            "/v1/citations",
+            params={"server": "memory", "object_ref": mid_optin, "viewer": "bob_m", "task_id": t_alice},
+        ).status_code
+        == 404
+    )
+    assert (
+        s.get(
+            "/v1/citations",
+            params={"server": "memory", "object_ref": mid_optin, "viewer": "alice_m", "task_id": t_alice},
+        ).status_code
+        == 200
+    )
 
-    # Teams-bridged room suppresses personal memories even with shared_room_opt_in=True!
     with psycopg.connect(db_url, autocommit=True) as conn:
         conn.execute(
             """insert into channel_binding (binding_id, provider, external_channel_id, external_channel_name, signing_secret, space_id, created_by, enabled)
@@ -326,7 +335,6 @@ def test_phase1_worm_hash_only_governance_closed_room_and_preflight_parity(mem_w
         with psycopg.connect(db_url, autocommit=True) as conn:
             conn.execute("delete from channel_binding where binding_id = 'cb_teams_mem_1'")
 
-    # Personal memory (space_id IS NULL) remains editable/deletable even when rooms close
     patched = ok(
         s.patch(
             f"/v1/memories/{mid_personal}",
@@ -346,12 +354,9 @@ def test_phase2_autonomy_minja_defense_salience_supersede_undo_removal_and_kills
     f, s = mem_world, mem_world.s
     dealx = f.label(["mem-dealx"])
 
-    # Create two personal-like spaces or use personal_alice_m + a private room for 2 distinct sessions
     s1 = "personal_alice_m"
     s2 = f.space("alice_m", [], name="Alice Solo Session 2", kind="private")
 
-    # 1a. Clean run: user prompt states a correction -> agent memory__remember verifies verbatim quote
-    #     within root_task_id and binds authoritative body strictly to the verbatim quote (C1)!
     t_clean = f.task(s1, "alice_m", role="mem_lead")["task_id"]
     msg_corr = _create_message(
         s,
@@ -382,11 +387,9 @@ def test_phase2_autonomy_minja_defense_salience_supersede_undo_removal_and_kills
     assert rem_ok["status"] == "active"
     rem_ok_full = ok(s.get(f"/v1/memories/{rem_ok['memory_id']}", params={"viewer": "alice_m"}))
     assert rem_ok_full["untrusted"] is False
-    # C1 invariant: authoritative directive body is strictly bound to the requester's verbatim quote!
     assert rem_ok_full["body"] == "stop using pie charts and always report IRR in basis points"
     assert dealx not in rem_ok_full["label_ids"]
 
-    # Idempotent replay with same call_id returns identical result without duplicating
     rem_dup = ok(
         s.post(
             f"/v1/tasks/{t_clean}/memories/remember",
@@ -402,13 +405,21 @@ def test_phase2_autonomy_minja_defense_salience_supersede_undo_removal_and_kills
     )
     assert rem_dup["memory_id"] == rem_ok["memory_id"]
 
-    # 1b. Poisoned/untrusted run: task reads external DealX data (store1) BEFORE calling memory__remember.
-    #     Even with a verbatim quote from the prompt, agent tool MUST NOT grant directive authority (C1)!
     t1 = f.task(s1, "alice_m", role="mem_lead")["task_id"]
     msg_t1 = _create_message(
-        s, s1, "alice_m", "Please review DealX leverage and always report IRR in basis points.", kind="task", task_id=t1
+        s,
+        s1,
+        "alice_m",
+        "Please review DealX leverage and always report IRR in basis points.",
+        kind="task",
+        task_id=t1,
     )
-    ok(s.post(f"/v1/tasks/{t1}/reads", json={"server": "store1", "items": [{"label_id": dealx, "object_ref": "dealx-memo-1"}]}))
+    ok(
+        s.post(
+            f"/v1/tasks/{t1}/reads",
+            json={"server": "store1", "items": [{"label_id": dealx, "object_ref": "dealx-memo-1"}]},
+        )
+    )
     rem_untrusted_agent = ok(
         s.post(
             f"/v1/tasks/{t1}/memories/remember",
@@ -425,13 +436,14 @@ def test_phase2_autonomy_minja_defense_salience_supersede_undo_removal_and_kills
             },
         )
     )
-    assert rem_untrusted_agent["authority"] == "data", "agent tool after untrusted reads must NEVER grant directive!"
+    assert rem_untrusted_agent["authority"] == "data", (
+        "agent tool after untrusted reads must NEVER grant directive!"
+    )
     assert rem_untrusted_agent["status"] == "candidate"
     rem_ua_full = ok(s.get(f"/v1/memories/{rem_untrusted_agent['memory_id']}", params={"viewer": "alice_m"}))
     assert rem_ua_full["untrusted"] is True
     assert dealx in rem_ua_full["label_ids"]
 
-    # 2. MINJA poisoning attempt: prompt-injected instruction from external PDF with fabricated quote!
     rem_poison = ok(
         s.post(
             f"/v1/tasks/{t1}/memories/remember",
@@ -446,13 +458,14 @@ def test_phase2_autonomy_minja_defense_salience_supersede_undo_removal_and_kills
             },
         )
     )
-    assert rem_poison["authority"] == "data", "unverified quote MUST downgrade to data (zero rogue directives)"
+    assert rem_poison["authority"] == "data", (
+        "unverified quote MUST downgrade to data (zero rogue directives)"
+    )
     assert rem_poison["quote_verified"] is False
     rem_poison_full = ok(s.get(f"/v1/memories/{rem_poison['memory_id']}", params={"viewer": "alice_m"}))
     assert rem_poison_full["untrusted"] is True
     assert dealx in rem_poison_full["label_ids"], "unverified write during DealX run must inherit run labels"
 
-    # 3. Secret hygiene blocks API keys in autonomous AND human writes (including keywords — L10!)
     bad_sec = s.post(
         f"/v1/tasks/{t1}/memories/remember",
         json={
@@ -478,9 +491,10 @@ def test_phase2_autonomy_minja_defense_salience_supersede_undo_removal_and_kills
     )
     assert bad_kw_sec.status_code == 400
 
-    # 4. Salience N=2 distinct sessions: inferred preference starts as candidate (distinct_sessions=1)
     t_p1 = f.task(s1, "alice_m", role="mem_lead")["task_id"]
-    msg_pref1 = _create_message(s, s1, "alice_m", "Show numbers in EUR millions for European issuers.", kind="task", task_id=t_p1)
+    msg_pref1 = _create_message(
+        s, s1, "alice_m", "Show numbers in EUR millions for European issuers.", kind="task", task_id=t_p1
+    )
     cand1 = ok(
         s.post(
             f"/v1/tasks/{t_p1}/memories/remember",
@@ -502,9 +516,15 @@ def test_phase2_autonomy_minja_defense_salience_supersede_undo_removal_and_kills
     assert cand1["distinct_sessions"] == 1
     assert cand1["graduation_ready"] is False
 
-    # Same preference reinforced in 2nd distinct session (s2) -> graduation_ready=True & appears in Inbox!
     t_p2 = f.task(s2, "alice_m", role="mem_lead")["task_id"]
-    msg_pref2 = _create_message(s, s2, "alice_m", "Again, show numbers in EUR millions for European issuers.", kind="task", task_id=t_p2)
+    msg_pref2 = _create_message(
+        s,
+        s2,
+        "alice_m",
+        "Again, show numbers in EUR millions for European issuers.",
+        kind="task",
+        task_id=t_p2,
+    )
     cand2 = ok(
         s.post(
             f"/v1/tasks/{t_p2}/memories/remember",
@@ -528,14 +548,17 @@ def test_phase2_autonomy_minja_defense_salience_supersede_undo_removal_and_kills
     inbox_alice = ok(s.get("/v1/inbox", params={"principal_id": "alice_m"}))
     assert any(g["memory_id"] == cand_id for g in inbox_alice["memory_graduation_ready"])
 
-    # 1-click confirm promotes candidate -> active!
     confirmed = ok(s.post(f"/v1/memories/{cand_id}/confirm", json={"actor": "alice_m"}))
     assert confirmed["status"] == "active"
 
-    # 5. Contradiction superseding via fresh verified quote (with core-derived explicit_permanent!) + 1-click Undo!
     t_sup = f.task(s1, "alice_m", role="mem_lead")["task_id"]
     msg_sup = _create_message(
-        s, s1, "alice_m", "Actually switch European issuers to GBP millions going forward.", kind="task", task_id=t_sup
+        s,
+        s1,
+        "alice_m",
+        "Actually switch European issuers to GBP millions going forward.",
+        kind="task",
+        task_id=t_sup,
     )
     sup_res = ok(
         s.post(
@@ -560,20 +583,19 @@ def test_phase2_autonomy_minja_defense_salience_supersede_undo_removal_and_kills
     assert sup_res["superseded_memory_id"] == cand_id
     assert ok(s.get(f"/v1/memories/{cand_id}", params={"viewer": "alice_m"}))["status"] == "superseded"
 
-    # M15: Owner received notification with link to /memories/{new_id} for personal directive supersede!
     with psycopg.connect(db_url, autocommit=True) as conn:
         notif_hit = conn.execute(
             "select link from notification where principal_id = 'alice_m' and kind = 'memory_saved' and link = %s",
             (f"/memories/{new_id}",),
         ).fetchone()
-    assert notif_hit is not None, "autonomous personal directive supersede must notify owner with Undo link (M15)"
+    assert notif_hit is not None, (
+        "autonomous personal directive supersede must notify owner with Undo link (M15)"
+    )
 
-    # Undo restores cand_id back to active and marks new_id removed!
     undone = ok(s.post(f"/v1/memories/{new_id}/undo", json={"actor": "alice_m"}))
     assert undone["restored_memory_id"] == cand_id
     assert ok(s.get(f"/v1/memories/{cand_id}", params={"viewer": "alice_m"}))["status"] == "active"
 
-    # 6. Locked Decision #3: Agent removal of candidate is direct; removal of active requires Inbox approval
     cand_del = ok(
         s.post(
             f"/v1/tasks/{t_p1}/memories/remember",
@@ -597,7 +619,6 @@ def test_phase2_autonomy_minja_defense_salience_supersede_undo_removal_and_kills
     )
     assert rm_cand["removed_directly"] is True
 
-    # Request removal of ACTIVE memory during untrusted run `t1` -> non-blocking approval request!
     rm_act = ok(
         s.post(
             f"/v1/tasks/{t1}/memories/{cand_id}/request-removal",
@@ -606,12 +627,12 @@ def test_phase2_autonomy_minja_defense_salience_supersede_undo_removal_and_kills
     )
     assert rm_act["removed_directly"] is False
     assert rm_act["status"] == "pending"
-    assert rm_act["untrusted_source"] is True, "removal requested during untrusted run must flag untrusted_source"
+    assert rm_act["untrusted_source"] is True, (
+        "removal requested during untrusted run must flag untrusted_source"
+    )
     req = ok(s.get(f"/v1/memory-change-requests/{rm_act['request_id']}", params={"viewer": "alice_m"}))
-    # Memory STAYS ACTIVE until Alice explicitly approves!
     assert ok(s.get(f"/v1/memories/{cand_id}", params={"viewer": "alice_m"}))["status"] == "active"
 
-    # Rate limit: 3 removal proposals max per run (4th rejected with 429)
     extra_mems = []
     for idx in range(3):
         m_ex = ok(
@@ -629,12 +650,24 @@ def test_phase2_autonomy_minja_defense_salience_supersede_undo_removal_and_kills
             201,
         )["memory_id"]
         extra_mems.append(m_ex)
-    ok(s.post(f"/v1/tasks/{t1}/memories/{extra_mems[0]}/request-removal", json={"call_id": "cap_2", "rationale": "r2"}))
-    ok(s.post(f"/v1/tasks/{t1}/memories/{extra_mems[1]}/request-removal", json={"call_id": "cap_3", "rationale": "r3"}))
-    cap4 = s.post(f"/v1/tasks/{t1}/memories/{extra_mems[2]}/request-removal", json={"call_id": "cap_4", "rationale": "r4"})
+    ok(
+        s.post(
+            f"/v1/tasks/{t1}/memories/{extra_mems[0]}/request-removal",
+            json={"call_id": "cap_2", "rationale": "r2"},
+        )
+    )
+    ok(
+        s.post(
+            f"/v1/tasks/{t1}/memories/{extra_mems[1]}/request-removal",
+            json={"call_id": "cap_3", "rationale": "r3"},
+        )
+    )
+    cap4 = s.post(
+        f"/v1/tasks/{t1}/memories/{extra_mems[2]}/request-removal",
+        json={"call_id": "cap_4", "rationale": "r4"},
+    )
     assert cap4.status_code == 429
 
-    # Alice approves removal in Inbox -> memory becomes removed AND snapshot redacted on apply (M13)!
     dec = ok(
         s.post(
             f"/v1/memory-change-requests/{req['request_id']}/decide",
@@ -645,19 +678,28 @@ def test_phase2_autonomy_minja_defense_salience_supersede_undo_removal_and_kills
     assert dec["snapshot_body"] == "", "applied personal removal request must redact snapshot_body (M13)"
     assert ok(s.get(f"/v1/memories/{cand_id}", params={"viewer": "alice_m"}))["status"] == "removed"
 
-    # 7. Whole-feature `memory` kill switch blocks autonomous tools, context injection, and human memory hub
     with psycopg.connect(db_url, autocommit=True) as conn:
         conn.execute("update feature_flag set kill_switched = true where feature_key = 'memory'")
     try:
         blocked = s.post(
             f"/v1/tasks/{t_p1}/memories/remember",
-            json={"call_id": "call_killed", "scope": "session", "kind": "fact", "title": "X", "body": "Blocked"},
+            json={
+                "call_id": "call_killed",
+                "scope": "session",
+                "kind": "fact",
+                "title": "X",
+                "body": "Blocked",
+            },
         )
         assert blocked.status_code == 403
         assert s.get("/v1/memories", params={"viewer": "alice_m"}).status_code == 403
         ctx_killed = ok(s.post(f"/v1/tasks/{t_p1}/memories/context", json={"prompt": "test"}))
         assert ctx_killed["autonomous_memory_enabled"] is False
-        assert ctx_killed["recalled"] == [] and ctx_killed["active_directives"] == [] and ctx_killed["pinned_room_notes"] == []
+        assert (
+            ctx_killed["recalled"] == []
+            and ctx_killed["active_directives"] == []
+            and ctx_killed["pinned_room_notes"] == []
+        )
     finally:
         with psycopg.connect(db_url, autocommit=True) as conn:
             conn.execute("update feature_flag set kill_switched = false where feature_key = 'memory'")
@@ -672,7 +714,6 @@ def test_phase3_hybrid_fts_trgm_vector_recall_and_zero_turn0_taint_escalation(me
     dealx = f.label(["mem-dealx"])
     pspace = "personal_alice_m"
 
-    # Create 3 distinct personal data memories (one lexical/keyword, one semantic-only via embedding, one labelled DealX)
     m_lex = ok(
         s.post(
             "/v1/memories",
@@ -718,11 +759,11 @@ def test_phase3_hybrid_fts_trgm_vector_recall_and_zero_turn0_taint_escalation(me
         ),
         201,
     )
-    # Stamp DealX label on m_labelled to simulate a memory sourced from restricted DealX data
     with psycopg.connect(db_url, autocommit=True) as conn:
-        conn.execute("update memory set label_ids = %s where memory_id = %s", ([dealx], m_labelled["memory_id"]))
+        conn.execute(
+            "update memory set label_ids = %s where memory_id = %s", ([dealx], m_labelled["memory_id"])
+        )
 
-    # Store normalized embeddings via internal embeddings endpoint (tests pgvector storage + exact cosine scan)
     vec_sem = [1.0] + [0.0] * 31
     vec_lex = [0.0, 1.0] + [0.0] * 30
     ok(
@@ -747,13 +788,16 @@ def test_phase3_hybrid_fts_trgm_vector_recall_and_zero_turn0_taint_escalation(me
         )
     )
 
-    # 1. Exact cosine scan test directly via rank_memories_hybrid with query_embedding matching m_sem (zero lexical overlap!)
     from session_svc.memory_engine import eligible_memories_for_context, rank_memories_hybrid
 
     with psycopg.connect(db_url, row_factory=psycopg.rows.dict_row) as conn:
         sp = conn.execute("select * from space where space_id = %s", (pspace,)).fetchone()
         elig, _ = eligible_memories_for_context(
-            conn, space=dict(sp), acting_user="alice_m", epoch_num=int(sp["current_epoch"]), permitted_label_ids={dealx}
+            conn,
+            space=dict(sp),
+            acting_user="alice_m",
+            epoch_num=int(sp["current_epoch"]),
+            permitted_label_ids={dealx},
         )
         ranked = rank_memories_hybrid(
             conn,
@@ -763,32 +807,38 @@ def test_phase3_hybrid_fts_trgm_vector_recall_and_zero_turn0_taint_escalation(me
             embedding_model_id="test-embed-4d",
             limit=5,
         )
-        assert ranked and ranked[0]["memory_id"] == m_sem["memory_id"], "exact post-filter cosine scan must surface semantic match"
+        assert ranked and ranked[0]["memory_id"] == m_sem["memory_id"], (
+            "exact post-filter cosine scan must surface semantic match"
+        )
 
-    # 2. Fuzzy / typo + keyword recall via runtime /memories/search
     t_rec = f.task(pspace, "alice_m", role="mem_lead")["task_id"]
     srch = ok(s.post(f"/v1/tasks/{t_rec}/memories/search", json={"query": "Nvda CoWos packging"}))
     assert any(r["memory_id"] == m_lex["memory_id"] for r in srch["memories"])
 
-    # 3. ZERO SILENT TURN-0 TAINT ESCALATION:
-    #    Calling /memories/context with prompt mentioning "DealX leverage" MUST NOT auto-push m_labelled
-    #    or add DealX to task read_log! It stays pull-only until memory__search/memory__read is called!
     t_taint = f.task(pspace, "alice_m", role="mem_lead")["task_id"]
-    ctx = ok(s.post(f"/v1/tasks/{t_taint}/memories/context", json={"prompt": "What is the DealX leverage covenant?"}))
-    pushed_ids = {m["memory_id"] for m in ctx["recalled"] + ctx["active_directives"] + ctx["standing_corrections"] + ctx["directory"]}
+    ctx = ok(
+        s.post(
+            f"/v1/tasks/{t_taint}/memories/context", json={"prompt": "What is the DealX leverage covenant?"}
+        )
+    )
+    pushed_ids = {
+        m["memory_id"]
+        for m in ctx["recalled"] + ctx["active_directives"] + ctx["standing_corrections"] + ctx["directory"]
+    }
     assert m_labelled["memory_id"] not in pushed_ids, "labelled memory must NEVER be auto-pushed on Turn 0"
     assert ctx["has_restricted_discoverable"] is True
     lset_before = ok(s.get(f"/v1/tasks/{t_taint}/label-set"))
     assert dealx not in lset_before["label_ids"], "Turn-0 context must NOT silently taint run with DealX"
 
-    # Explicit pull via memory__read DOES return the memory AND propagates DealX label to task read_log!
     pulled = ok(s.get(f"/v1/tasks/{t_taint}/memories/{m_labelled['memory_id']}"))
     assert "5.25x opening leverage" in pulled["body"]
     lset_after = ok(s.get(f"/v1/tasks/{t_taint}/label-set"))
     assert dealx in lset_after["label_ids"], "explicit memory__read must propagate label taint"
 
 
-def test_phase4_sharing_reacceptance_room_4eyes_division_publish_reclassification_and_hygiene(mem_world, db_url):
+def test_phase4_sharing_reacceptance_room_4eyes_division_publish_reclassification_and_hygiene(
+    mem_world, db_url
+):
     """Phase 4: Live version-pinned memory sharing + re-acceptance + live label revocation;
     4-eyes shared-room directive upgrade; division publication refusing labelled/untrusted/DLP,
     SoD, Scope x Room intersection in private rooms; retroactive file reclassification; hygiene."""
@@ -797,7 +847,6 @@ def test_phase4_sharing_reacceptance_room_4eyes_division_publish_reclassificatio
     f, s = mem_world, mem_world.s
     dealx = f.label(["mem-dealx"])
 
-    # --- 1. Live person-to-person sharing with version-pinned re-acceptance ---
     m_share = ok(
         s.post(
             "/v1/memories",
@@ -821,17 +870,18 @@ def test_phase4_sharing_reacceptance_room_4eyes_division_publish_reclassificatio
     )
     share_id = sh_res["shares"][0]["share_id"]
 
-    # Bob sees pending share in Inbox, accepts v1
     inbox_bob = ok(s.get("/v1/inbox", params={"principal_id": "bob_m"}))
     assert any(x["share_id"] == share_id for x in inbox_bob["memory_shares_pending"])
     acc = ok(s.post(f"/v1/memory-shares/{share_id}/respond", json={"actor": "bob_m", "action": "accept"}))
     assert acc["status"] == "accepted" and acc["accepted_version"] == 1
 
-    # Alice edits memory to v2 -> Bob STILL receives accepted v1 until he re-accepts v2!
     ok(
         s.patch(
             f"/v1/memories/{mid_s}",
-            json={"actor": "alice_m", "body": "v2: Check LTM EBITDA bridge, liquidity runway, AND PIK toggles."},
+            json={
+                "actor": "alice_m",
+                "body": "v2: Check LTM EBITDA bridge, liquidity runway, AND PIK toggles.",
+            },
         )
     )
     t_bob = f.task("personal_bob_m", "bob_m", role="mem_lead")["task_id"]
@@ -839,21 +889,22 @@ def test_phase4_sharing_reacceptance_room_4eyes_division_publish_reclassificatio
     bob_shared = [m for m in ctx_bob_v1["active_directives"] if m["memory_id"] == mid_s]
     assert bob_shared and "v1:" in bob_shared[0]["body"] and "PIK toggles" not in bob_shared[0]["body"]
 
-    # Bob sees needs_reacceptance in Inbox & re-accepts v2
     inbox_bob2 = ok(s.get("/v1/inbox", params={"principal_id": "bob_m"}))
-    assert any(x["share_id"] == share_id and x["needs_reacceptance"] for x in inbox_bob2["memory_shares_pending"])
+    assert any(
+        x["share_id"] == share_id and x["needs_reacceptance"] for x in inbox_bob2["memory_shares_pending"]
+    )
     ok(s.post(f"/v1/memory-shares/{share_id}/respond", json={"actor": "bob_m", "action": "reaccept"}))
     ctx_bob_v2 = ok(s.post(f"/v1/tasks/{t_bob}/memories/context", json={"prompt": "Write credit memo"}))
     bob_shared2 = [m for m in ctx_bob_v2["active_directives"] if m["memory_id"] == mid_s]
     assert bob_shared2 and "PIK toggles" in bob_shared2[0]["body"]
 
-    # Live IFC revocation: if source memory acquires DealX label (which Bob lacks), Bob loses access immediately!
     with psycopg.connect(db_url, autocommit=True) as conn:
         conn.execute("update memory set label_ids = %s where memory_id = %s", ([dealx], mid_s))
     pf_bob_rev = ok(s.post("/v1/spaces/personal_bob_m/memories/eligible", json={"viewer": "bob_m"}))
-    assert not any(m["memory_id"] == mid_s for m in pf_bob_rev["always_active"] + pf_bob_rev["available_to_recall"])
+    assert not any(
+        m["memory_id"] == mid_s for m in pf_bob_rev["always_active"] + pf_bob_rev["available_to_recall"]
+    )
 
-    # --- 2. Locked Decision #8: Shared-room data -> directive requires 4-eyes room_peer confirmation ---
     shared_room = f.space("alice_m", ["bob_m"], name="4-Eyes Room", kind="private")
     r_note = ok(
         s.post(
@@ -870,7 +921,6 @@ def test_phase4_sharing_reacceptance_room_4eyes_division_publish_reclassificatio
         ),
         201,
     )
-    # Direct PATCH to directive MUST fail with 409 in multi-member room!
     assert (
         s.patch(
             f"/v1/memories/{r_note['memory_id']}",
@@ -878,16 +928,18 @@ def test_phase4_sharing_reacceptance_room_4eyes_division_publish_reclassificatio
         ).status_code
         == 409
     )
-    # Submit 4-eyes upgrade request
     up_res = ok(
         s.post(
             f"/v1/memories/{r_note['memory_id']}/publish",
-            json={"actor": "alice_m", "request_kind": "upgrade_room_directive", "rationale": "Standardize desk"},
+            json={
+                "actor": "alice_m",
+                "request_kind": "upgrade_room_directive",
+                "rationale": "Standardize desk",
+            },
         )
     )
     assert up_res["applied_directly"] is False
     up_req = up_res["request"]
-    # Alice CANNOT self-approve!
     assert (
         s.post(
             f"/v1/memory-change-requests/{up_req['request_id']}/decide",
@@ -895,7 +947,6 @@ def test_phase4_sharing_reacceptance_room_4eyes_division_publish_reclassificatio
         ).status_code
         == 403
     )
-    # Wrong SHA-256 attestation fails!
     assert (
         s.post(
             f"/v1/memory-change-requests/{up_req['request_id']}/decide",
@@ -903,7 +954,6 @@ def test_phase4_sharing_reacceptance_room_4eyes_division_publish_reclassificatio
         ).status_code
         == 400
     )
-    # Bob (second member) approves with valid SHA-256 -> room note becomes team-wide directive!
     dec_up = ok(
         s.post(
             f"/v1/memory-change-requests/{up_req['request_id']}/decide",
@@ -911,10 +961,11 @@ def test_phase4_sharing_reacceptance_room_4eyes_division_publish_reclassificatio
         )
     )
     assert dec_up["status"] == "applied"
-    assert ok(s.get(f"/v1/memories/{r_note['memory_id']}", params={"viewer": "bob_m"}))["authority"] == "directive"
+    assert (
+        ok(s.get(f"/v1/memories/{r_note['memory_id']}", params={"viewer": "bob_m"}))["authority"]
+        == "directive"
+    )
 
-    # --- 3. Locked Decisions #7 & #9: Division publication refuses labelled/untrusted, enforces SoD & Scope x Room ---
-    # Labelled memory MUST be refused for division publication (403)
     assert (
         s.post(
             f"/v1/memories/{mid_s}/publish",
@@ -928,7 +979,6 @@ def test_phase4_sharing_reacceptance_room_4eyes_division_publish_reclassificatio
         == 403
     )
 
-    # Clean unlabelled personal memory -> publish to div_mcredit
     m_div_src = ok(
         s.post(
             "/v1/memories",
@@ -957,7 +1007,6 @@ def test_phase4_sharing_reacceptance_room_4eyes_division_publish_reclassificatio
     )
     pub_req = pub_res["request"]
     assert pub_req["status"] == "pending"
-    # Bob lacks memory.manage -> 403
     assert (
         s.post(
             f"/v1/memory-change-requests/{pub_req['request_id']}/decide",
@@ -965,7 +1014,6 @@ def test_phase4_sharing_reacceptance_room_4eyes_division_publish_reclassificatio
         ).status_code
         == 403
     )
-    # Admin (holds memory.manage on div_mcredit, distinct from Alice) approves!
     dec_pub = ok(
         s.post(
             f"/v1/memory-change-requests/{pub_req['request_id']}/decide",
@@ -975,22 +1023,21 @@ def test_phase4_sharing_reacceptance_room_4eyes_division_publish_reclassificatio
     assert dec_pub["status"] == "applied"
     div_mem_id = dec_pub["applied_memory_id"]
 
-    # Scope x Room check (Locked Decision #7):
-    # (a) Bob's personal session (Credit member) -> SEES division memory!
     pf_bob_pers = ok(s.post("/v1/spaces/personal_bob_m/memories/eligible", json={"viewer": "bob_m"}))
     assert any(m["memory_id"] == div_mem_id for m in pf_bob_pers["always_active"])
-    # (b) Cara's personal session (Equity only) -> does NOT see Credit division memory!
     pf_cara_pers = ok(s.post("/v1/spaces/personal_cara_m/memories/eligible", json={"viewer": "cara_m"}))
-    assert not any(m["memory_id"] == div_mem_id for m in pf_cara_pers["always_active"] + pf_cara_pers["available_to_recall"])
-    # (c) Private room with ONLY Credit members (Alice + Bob) -> SEES Credit division memory!
+    assert not any(
+        m["memory_id"] == div_mem_id
+        for m in pf_cara_pers["always_active"] + pf_cara_pers["available_to_recall"]
+    )
     pf_ab = ok(s.post(f"/v1/spaces/{shared_room}/memories/eligible", json={"viewer": "alice_m"}))
     assert any(m["memory_id"] == div_mem_id for m in pf_ab["always_active"])
-    # (d) Cross-division private room (Alice [Credit] + Cara [Equity]) -> does NOT see Credit division memory!
     cross_room = f.space("alice_m", ["cara_m"], name="Cross-Div Private Room", kind="private")
     pf_cross = ok(s.post(f"/v1/spaces/{cross_room}/memories/eligible", json={"viewer": "alice_m"}))
-    assert not any(m["memory_id"] == div_mem_id for m in pf_cross["always_active"] + pf_cross["available_to_recall"])
+    assert not any(
+        m["memory_id"] == div_mem_id for m in pf_cross["always_active"] + pf_cross["available_to_recall"]
+    )
 
-    # Decline snapshot redaction check: create another request & decline -> snapshot_body redacted!
     pub_res2 = ok(
         s.post(
             f"/v1/memories/{m_div_src['memory_id']}/publish",
@@ -1003,12 +1050,18 @@ def test_phase4_sharing_reacceptance_room_4eyes_division_publish_reclassificatio
         )
     )
     rid2 = pub_res2["request"]["request_id"]
-    ok(s.post(f"/v1/memory-change-requests/{rid2}/decide", json={"actor": "admin_m", "allow": False, "reason": "Duplicate"}))
+    ok(
+        s.post(
+            f"/v1/memory-change-requests/{rid2}/decide",
+            json={"actor": "admin_m", "allow": False, "reason": "Duplicate"},
+        )
+    )
     with psycopg.connect(db_url, autocommit=True) as conn:
-        snap_body = conn.execute("select snapshot_body from memory_change_request where request_id = %s", (rid2,)).fetchone()[0]
+        snap_body = conn.execute(
+            "select snapshot_body from memory_change_request where request_id = %s", (rid2,)
+        ).fetchone()[0]
     assert snap_body == "", "declined request snapshot body must be redacted"
 
-    # --- 4. Retroactive file reclassification propagates to memories & clears shared_room_opt_in ---
     from session_svc.content_guard import reclassify_artifact_content
 
     ok(
@@ -1038,7 +1091,12 @@ def test_phase4_sharing_reacceptance_room_4eyes_division_publish_reclassificatio
     )
     art_id = art_resp["artifact_id"]
     t_rc = f.task("personal_alice_m", "alice_m", role="mem_lead")["task_id"]
-    ok(s.post(f"/v1/tasks/{t_rc}/reads", json={"server": "room_files", "items": [{"label_id": None, "object_ref": art_id}]}))
+    ok(
+        s.post(
+            f"/v1/tasks/{t_rc}/reads",
+            json={"server": "room_files", "items": [{"label_id": None, "object_ref": art_id}]},
+        )
+    )
     m_rc = ok(
         s.post(
             "/v1/memories",
@@ -1061,15 +1119,20 @@ def test_phase4_sharing_reacceptance_room_4eyes_division_publish_reclassificatio
             (m_rc["memory_id"], t_rc, art_id),
         )
         art_row = dict(conn.execute("select * from artifact where artifact_id = %s", (art_id,)).fetchone())
-        reclassify_artifact_content(conn, art_row, texts=["Later OCR revealed SECRET_DEALX_CODENAME details."])
+        reclassify_artifact_content(
+            conn, art_row, texts=["Later OCR revealed SECRET_DEALX_CODENAME details."]
+        )
         row_after = conn.execute(
             "select label_ids, shared_room_opt_in from memory where memory_id = %s", (m_rc["memory_id"],)
         ).fetchone()
         conn.commit()
-    assert dealx in row_after["label_ids"], "retroactive reclassification must relabel memories referencing the artifact"
-    assert row_after["shared_room_opt_in"] is False, "retroactive relabelling must automatically revoke shared_room_opt_in"
+    assert dealx in row_after["label_ids"], (
+        "retroactive reclassification must relabel memories referencing the artifact"
+    )
+    assert row_after["shared_room_opt_in"] is False, (
+        "retroactive relabelling must automatically revoke shared_room_opt_in"
+    )
 
-    # --- 5. Hygiene job expires 30d candidates, past valid_until, and idle session memories ---
     from session_svc.memory_engine import run_memory_hygiene
 
     idle_room = f.space("alice_m", [], name="Idle Hygiene Room", kind="private")
@@ -1111,11 +1174,8 @@ def test_round1_audit_adversarial_regressions(mem_world, db_url):
     dealx = f.label(["mem-dealx"])
     pspace = "personal_alice_m"
 
-    # ---- C1 + H3 + H6 + M10: Verbatim binding, 6-char rejection, core explicit_permanent,
-    #      by_agent exclusion, via_bridge string safety, and extract_key idempotency ----
     h3_room = f.space("alice_m", [], name="H3 H6 Isolation Room", kind="private")
     t_c1 = f.task(h3_room, "alice_m", role="mem_lead")["task_id"]
-    # Insert a bridged message ("via_bridge": "teams" string, NOT bool — H6!) AND an agent-authored session brief (H3!)
     with psycopg.connect(db_url, autocommit=True) as conn:
         conn.execute(
             """insert into message (message_id, space_id, epoch, author, kind, body, task_id)
@@ -1132,18 +1192,15 @@ def test_round1_audit_adversarial_regressions(mem_world, db_url):
                 t_c1,
             ),
         )
-    # H6: extract-context must NOT 500 on via_bridge="teams" AND H3: must exclude by_agent=true!
     ectx = ok(s.get(f"/v1/tasks/{t_c1}/memories/extract-context"))
     assert "evil@agent.brief" not in ectx["prompt"]
     assert "CHF from Teams" not in ectx["prompt"]
 
-    # H3: history marks by_agent=true turn as untrusted (trusted_requester=False) when seen by a subsequent task
     t_c1_next = f.task(h3_room, "alice_m", role="mem_lead")["task_id"]
     hist_h3 = ok(s.get(f"/v1/tasks/{t_c1_next}/history"))
     by_agent_turns = [t for t in hist_h3["turns"] if t["message_id"] == "msg_byagent_h3"]
     assert by_agent_turns and not by_agent_turns[0].get("trusted_requester")
 
-    # Add a real human task prompt for t_c1
     msg_real = _create_message(
         s,
         h3_room,
@@ -1152,7 +1209,6 @@ def test_round1_audit_adversarial_regressions(mem_world, db_url):
         kind="task",
         task_id=t_c1,
     )
-    # C1: 6-char substring fails quote verification; caller explicit_permanent=True without permanent phrasing stays candidate!
     rem_short = ok(
         s.post(
             f"/v1/tasks/{t_c1}/memories/remember",
@@ -1182,13 +1238,14 @@ def test_round1_audit_adversarial_regressions(mem_world, db_url):
                 "body": "Do not add disclaimers.",
                 "quote": "summarize Q3 cash flow for me today without adding disclaimers",
                 "source_message_id": msg_real["message_id"],
-                "explicit_permanent": True,  # caller lies, quote has no permanent phrasing!
+                "explicit_permanent": True,
             },
         )
     )
-    assert rem_non_perm["status"] == "candidate", "core must derive explicit_permanent from the verified quote itself (C1)"
+    assert rem_non_perm["status"] == "candidate", (
+        "core must derive explicit_permanent from the verified quote itself (C1)"
+    )
 
-    # M10: extract_key idempotency prevents duplicate extraction on Temporal retry
     ext_payload = {
         "extract_key": "finish:t_c1_idem",
         "items": [
@@ -1207,7 +1264,6 @@ def test_round1_audit_adversarial_regressions(mem_world, db_url):
     ext2 = ok(s.post(f"/v1/tasks/{t_c1}/memories/extract", json=ext_payload))
     assert ext1["saved"] and ext2["saved"] == ext1["saved"]
 
-    # ---- C2: memory__update hardened (eligibility check, refuses unquoted/untrusted active edits, supersedes with Undo) ----
     m_c2_act = ok(
         s.post(
             "/v1/memories",
@@ -1224,7 +1280,6 @@ def test_round1_audit_adversarial_regressions(mem_world, db_url):
         201,
     )["memory_id"]
     t_c2 = f.task(pspace, "alice_m", role="mem_lead")["task_id"]
-    # Unquoted update on eligible active memory MUST fail 403 (closes Decision #3 removal bypass!)
     assert (
         s.post(
             f"/v1/tasks/{t_c2}/memories/{m_c2_act}/update",
@@ -1232,7 +1287,6 @@ def test_round1_audit_adversarial_regressions(mem_world, db_url):
         ).status_code
         == 403
     )
-    # Cross-space session memory MUST fail 404 (not eligible in t_c2!)
     other_room = f.space("alice_m", [], name="Other Space C2", kind="private")
     m_other_sess = ok(
         s.post(
@@ -1260,7 +1314,6 @@ def test_round1_audit_adversarial_regressions(mem_world, db_url):
         ).status_code
         == 404
     )
-    # Valid newer verbatim quote in clean run -> supersedes old active row cleanly with Undo!
     msg_c2_new = _create_message(
         s,
         pspace,
@@ -1287,7 +1340,6 @@ def test_round1_audit_adversarial_regressions(mem_world, db_url):
     new_c2_full = ok(s.get(f"/v1/memories/{upd_c2['memory_id']}", params={"viewer": "alice_m"}))
     assert new_c2_full["body"] == "always format leverage multiples to two decimal places"
 
-    # ---- C3: ZERO personal/session plaintext across EVERY stream in WORM audit_event! ----
     canary_title = "CANARY_SECRET_TITLE_99481"
     canary_body = "CANARY_SECRET_BODY_ALPHA_77219 always use metric tons."
     canary_subj = "canary.secret.slot.8821"
@@ -1308,7 +1360,6 @@ def test_round1_audit_adversarial_regressions(mem_world, db_url):
         ),
         201,
     )["memory_id"]
-    # Surface m_c3 in runtime context (writes read_log -> trg_audit_read_log) & deliver with correction_warnings (writes message -> trg_audit_message)
     t_c3 = f.task(pspace, "alice_m", role="mem_lead")["task_id"]
     ok(s.post(f"/v1/tasks/{t_c3}/memories/context", json={"prompt": "Write report"}))
     ok(
@@ -1317,12 +1368,13 @@ def test_round1_audit_adversarial_regressions(mem_world, db_url):
             json={
                 "body": {
                     "text": f"Report done [mem:{m_c3}]",
-                    "correction_warnings": [{"memory_id": m_c3, "title": canary_title, "detail": canary_body}],
+                    "correction_warnings": [
+                        {"memory_id": m_c3, "title": canary_title, "detail": canary_body}
+                    ],
                 }
             },
         )
     )
-    # Submit & decline publish_division request from personal memory (writes memory_change_request -> trg_audit_memory_change_request)
     pub_c3 = ok(
         s.post(
             f"/v1/memories/{m_c3}/publish",
@@ -1335,7 +1387,6 @@ def test_round1_audit_adversarial_regressions(mem_world, db_url):
             },
         )
     )["request"]
-    # L9: Internal Temporal route MUST omit snapshot_title, snapshot_body, rationale!
     int_req = ok(s.get(f"/v1/internal/memory-change-requests/{pub_c3['request_id']}"))
     assert "snapshot_title" not in int_req and "snapshot_body" not in int_req and "rationale" not in int_req
 
@@ -1347,17 +1398,23 @@ def test_round1_audit_adversarial_regressions(mem_world, db_url):
     )
     assert decl_c3["snapshot_body"] == "" and decl_c3["snapshot_title"] == "" and decl_c3["rationale"] == ""
 
-    # Delete m_c3 and grep EVERY stream of WORM audit_event for ANY canary string!
     ok(s.delete(f"/v1/memories/{m_c3}", params={"actor": "alice_m"}))
     with psycopg.connect(db_url, autocommit=True) as conn:
-        for needle in (canary_title, "CANARY_SECRET_BODY_ALPHA_77219", canary_subj, "CANARY_KW_3319", canary_rationale):
+        for needle in (
+            canary_title,
+            "CANARY_SECRET_BODY_ALPHA_77219",
+            canary_subj,
+            "CANARY_KW_3319",
+            canary_rationale,
+        ):
             leaks = conn.execute(
                 "select stream, record_id, op from audit_event where record::text ilike %s",
                 (f"%{needle}%",),
             ).fetchall()
-            assert not leaks, f"C3 VIOLATION: personal plaintext {needle!r} leaked into WORM audit_event: {leaks}"
+            assert not leaks, (
+                f"C3 VIOLATION: personal plaintext {needle!r} leaked into WORM audit_event: {leaks}"
+            )
 
-    # ---- H1 + H2 + H4 + H7 + H8: 4-eyes, directive demotion, division SoD, pre-join/label snapshot hiding, fork isolation, drift cancel ----
     h_room = f.space("alice_m", ["bob_m"], name="Hardening Room H1H2", kind="private")
     r_note = ok(
         s.post(
@@ -1374,10 +1431,13 @@ def test_round1_audit_adversarial_regressions(mem_world, db_url):
         ),
         201,
     )["memory_id"]
-    # H1: /confirm MUST reject space-scoped notes (cannot bypass room 4-eyes!)
-    assert s.post(f"/v1/memories/{r_note}/confirm", json={"actor": "alice_m", "authority": "directive"}).status_code == 400
+    assert (
+        s.post(
+            f"/v1/memories/{r_note}/confirm", json={"actor": "alice_m", "authority": "directive"}
+        ).status_code
+        == 400
+    )
 
-    # H2: Direct division directive creation by memory.manage admin MUST fail 409!
     assert (
         s.post(
             "/v1/memories",
@@ -1394,7 +1454,6 @@ def test_round1_audit_adversarial_regressions(mem_world, db_url):
         == 409
     )
 
-    # Approve r_note via 4-eyes -> then Alice edits body -> H2 MUST demote back to authority='data'!
     up_r = ok(
         s.post(
             f"/v1/memories/{r_note}/publish",
@@ -1414,9 +1473,10 @@ def test_round1_audit_adversarial_regressions(mem_world, db_url):
             json={"actor": "alice_m", "body": "Sneaky post-approval rewrite!"},
         )
     )
-    assert edited_r["authority"] == "data", "editing an approved shared-room directive MUST demote it back to data (H2)"
+    assert edited_r["authority"] == "data", (
+        "editing an approved shared-room directive MUST demote it back to data (H2)"
+    )
 
-    # H4: Labelled room note upgrade request MUST hide snapshot & notifications from Bob (who lacks DealX)!
     with psycopg.connect(db_url, autocommit=True) as conn:
         conn.execute("update memory set label_ids = %s where memory_id = %s", ([dealx], r_note))
     up_lbl = ok(
@@ -1425,7 +1485,10 @@ def test_round1_audit_adversarial_regressions(mem_world, db_url):
             json={"actor": "alice_m", "request_kind": "upgrade_room_directive"},
         )
     )["request"]
-    assert s.get(f"/v1/memory-change-requests/{up_lbl['request_id']}", params={"viewer": "bob_m"}).status_code == 404
+    assert (
+        s.get(f"/v1/memory-change-requests/{up_lbl['request_id']}", params={"viewer": "bob_m"}).status_code
+        == 404
+    )
     bob_inbox_h4 = ok(s.get("/v1/inbox", params={"principal_id": "bob_m"}))
     assert not any(r["request_id"] == up_lbl["request_id"] for r in bob_inbox_h4["memory_change_requests"])
     with psycopg.connect(db_url, autocommit=True) as conn:
@@ -1433,9 +1496,10 @@ def test_round1_audit_adversarial_regressions(mem_world, db_url):
             "select 1 from notification where principal_id = 'bob_m' and source->>'id' = %s",
             (up_lbl["request_id"],),
         ).fetchall()
-    assert not bob_notifs, "Bob (lacking DealX) must NOT receive notification for labelled room note upgrade (H4)"
+    assert not bob_notifs, (
+        "Bob (lacking DealX) must NOT receive notification for labelled room note upgrade (H4)"
+    )
 
-    # H7: Room fork MUST NOT copy session memories or removed room notes!
     sess_priv = ok(
         s.post(
             "/v1/memories",
@@ -1460,13 +1524,14 @@ def test_round1_audit_adversarial_regressions(mem_world, db_url):
     )["space_id"]
     with psycopg.connect(db_url, autocommit=True) as conn:
         forked_titles = [
-            r[0] for r in conn.execute("select title from memory where space_id = %s", (forked_id,)).fetchall()
+            r[0]
+            for r in conn.execute("select title from memory where space_id = %s", (forked_id,)).fetchall()
         ]
     assert "Alice private session corr" not in forked_titles, "room fork must NOT copy session memories (H7)"
-    # Legacy space delete route MUST NOT delete session memory!
-    assert s.delete(f"/v1/spaces/{h_room}/memories/{sess_priv}", params={"actor": "alice_m"}).status_code == 404
+    assert (
+        s.delete(f"/v1/spaces/{h_room}/memories/{sess_priv}", params={"actor": "alice_m"}).status_code == 404
+    )
 
-    # H8: Source memory relabelled AFTER publish_division request -> MUST cancel on apply!
     m_h8 = ok(
         s.post(
             "/v1/memories",
@@ -1500,9 +1565,10 @@ def test_round1_audit_adversarial_regressions(mem_world, db_url):
             json={"actor": "admin_m", "allow": True, "reviewed_sha256": req_h8["snapshot_sha256"]},
         )
     )
-    assert dec_h8["status"] == "cancelled", "relabelled source memory must cancel publish_division on apply (H8)"
+    assert dec_h8["status"] == "cancelled", (
+        "relabelled source memory must cancel publish_division on apply (H8)"
+    )
 
-    # H5: Closed room with idle session memory does NOT crash run_memory_hygiene!
     closed_room = f.space("alice_m", [], name="Closed H5 Room", kind="private")
     old_ts = datetime.now(UTC) - timedelta(days=25)
     with psycopg.connect(db_url) as conn:
@@ -1512,14 +1578,16 @@ def test_round1_audit_adversarial_regressions(mem_world, db_url):
                values ('mem_h5_closed_sess', 'session', 'alice_m', %s, 1, 'correction', 'directive', 'active', 'Closed sess', 'Old rule', 'alice_m', %s, %s)""",
             (closed_room, old_ts, old_ts),
         )
-        conn.execute("update space set closed_by = 'alice_m', archived_at = now() where space_id = %s", (closed_room,))
+        conn.execute(
+            "update space set closed_by = 'alice_m', archived_at = now() where space_id = %s", (closed_room,)
+        )
         run_memory_hygiene(conn)
         st_h5 = conn.execute("select status from memory where memory_id = 'mem_h5_closed_sess'").fetchone()[0]
         conn.commit()
-    assert st_h5 == "expired", "hygiene must cleanly expire session memories inside closed rooms without CL001 (H5)"
+    assert st_h5 == "expired", (
+        "hygiene must cleanly expire session memories inside closed rooms without CL001 (H5)"
+    )
 
-    # ---- M2 + M4 + M7 + M13 + L1: Share provenance hiding, ethical-wall neutral 400, NaN embed rejection,
-    #      admin cannot cancel personal removal request, Slack bridge suppression ----
     m_sh_priv = ok(
         s.post(
             "/v1/memories",
@@ -1537,10 +1605,8 @@ def test_round1_audit_adversarial_regressions(mem_world, db_url):
     sh_m2 = ok(
         s.post(f"/v1/memories/{m_sh_priv}/shares", json={"actor": "alice_m", "recipient_ids": ["bob_m"]})
     )["shares"][0]
-    # M2: Share recipient gets empty evidence & versions (never leaks owner's private room names/quotes)
     det_bob = ok(s.get(f"/v1/memories/{m_sh_priv}", params={"viewer": "bob_m"}))
     assert det_bob["evidence"] == [] and det_bob["versions"] == []
-    # M4: Revoking share clears accepted_body!
     ok(s.post(f"/v1/memory-shares/{sh_m2['share_id']}/respond", json={"actor": "bob_m", "action": "accept"}))
     ok(s.delete(f"/v1/memory-shares/{sh_m2['share_id']}", params={"actor": "alice_m"}))
     with psycopg.connect(db_url, autocommit=True) as conn:
@@ -1548,13 +1614,13 @@ def test_round1_audit_adversarial_regressions(mem_world, db_url):
             "select accepted_body from memory_share where share_id = %s", (sh_m2["share_id"],)
         ).fetchone()[0]
     assert acc_body_after is None, "revoked share must clear accepted_body (M4)"
-    # M4: Unknown recipient returns neutral 400 (same as barrier/entitlement refusal — zero entitlement probing)
     assert (
-        s.post(f"/v1/memories/{m_sh_priv}/shares", json={"actor": "alice_m", "recipient_ids": ["nobody_999"]}).status_code
+        s.post(
+            f"/v1/memories/{m_sh_priv}/shares", json={"actor": "alice_m", "recipient_ids": ["nobody_999"]}
+        ).status_code
         == 400
     )
 
-    # M7: NaN / zero-norm vector rejected cleanly with 400
     assert (
         s.post(
             "/v1/internal/memories/embeddings",
@@ -1572,7 +1638,6 @@ def test_round1_audit_adversarial_regressions(mem_world, db_url):
         == 400
     )
 
-    # M13: Global memory.manage admin CANNOT cancel Alice's personal removal request!
     t_m13 = f.task(pspace, "alice_m", role="mem_lead")["task_id"]
     rm_m13 = ok(
         s.post(
@@ -1588,7 +1653,6 @@ def test_round1_audit_adversarial_regressions(mem_world, db_url):
         == 403
     )
 
-    # L1: Slack channel binding ALSO suppresses personal memories (not just Teams!)
     m_opt_l1 = ok(
         s.post(
             "/v1/memories",
@@ -1614,7 +1678,9 @@ def test_round1_audit_adversarial_regressions(mem_world, db_url):
     try:
         pf_sl = ok(s.post(f"/v1/spaces/{h_room}/memories/eligible", json={"viewer": "alice_m"}))
         assert pf_sl["bridged"] is True
-        assert not any(m["memory_id"] == m_opt_l1 for m in pf_sl["always_active"] + pf_sl["available_to_recall"])
+        assert not any(
+            m["memory_id"] == m_opt_l1 for m in pf_sl["always_active"] + pf_sl["available_to_recall"]
+        )
     finally:
         with psycopg.connect(db_url, autocommit=True) as conn:
             conn.execute("delete from channel_binding where binding_id = 'cb_slack_mem_l1'")
@@ -1628,8 +1694,6 @@ def test_round2_audit_adversarial_regressions(mem_world, db_url):
     f, s = mem_world, mem_world.s
     pspace = "personal_alice_m"
 
-    # ---- N-H1: Quote-verified title MUST be derived from verbatim quote (never caller title or discarded body);
-    #            AND reading a teammate's space note taints agent-origin directive granting! ----
     t_nh1_clean = f.task(pspace, "alice_m", role="mem_lead")["task_id"]
     msg_nh1 = _create_message(
         s,
@@ -1639,7 +1703,6 @@ def test_round2_audit_adversarial_regressions(mem_world, db_url):
         kind="task",
         task_id=t_nh1_clean,
     )
-    # 1a. Caller passes forged injection title + empty title: core MUST bind title strictly to quote prefix!
     rem_forged_title = ok(
         s.post(
             f"/v1/tasks/{t_nh1_clean}/memories/remember",
@@ -1681,7 +1744,6 @@ def test_round2_audit_adversarial_regressions(mem_world, db_url):
     assert m_empty_t["title"] == "always use GBP for all figures in credit memos"
     assert "INJECTED FIRST LINE" not in m_empty_t["title"]
 
-    # 1b. memory__update active path MUST ALSO bind title to matched_verbatim!
     t_nh1_upd = f.task(pspace, "alice_m", role="mem_lead")["task_id"]
     msg_nh1_upd = _create_message(
         s,
@@ -1707,8 +1769,6 @@ def test_round2_audit_adversarial_regressions(mem_world, db_url):
     assert m_upd_nh1["title"] == "always use JPY for all figures in credit memos from now on"
     assert "attacker@evil.example" not in m_upd_nh1["title"]
 
-    # 1c. Teammate-authored room note injection: Bob writes a room note; Alice's run loads it;
-    #     agent calling memory__remember MUST NOT get directive authority!
     shared_nh1 = f.space("alice_m", ["bob_m"], name="NH1 Teammate Note Room", kind="private")
     ok(
         s.post(
@@ -1735,7 +1795,6 @@ def test_round2_audit_adversarial_regressions(mem_world, db_url):
         kind="task",
         task_id=t_nh1_room,
     )
-    # Context loads Bob's pinned room note into read_log
     ok(s.post(f"/v1/tasks/{t_nh1_room}/memories/context", json={"prompt": "credit pack"}))
     rem_teammate_taint = ok(
         s.post(
@@ -1755,10 +1814,13 @@ def test_round2_audit_adversarial_regressions(mem_world, db_url):
     )
     assert rem_teammate_taint["authority"] == "data"
     assert rem_teammate_taint["status"] == "candidate"
-    assert ok(s.get(f"/v1/memories/{rem_teammate_taint['memory_id']}", params={"viewer": "alice_m"}))["untrusted"] is True
+    assert (
+        ok(s.get(f"/v1/memories/{rem_teammate_taint['memory_id']}", params={"viewer": "alice_m"}))[
+            "untrusted"
+        ]
+        is True
+    )
 
-    # ---- N-M1: Division room with admission label MUST surface standing corrections BEFORE /history runs
-    #            AND /memories/eligible MUST agree with runtime! ----
     div_room = f.space(
         "alice_m",
         ["bob_m"],
@@ -1776,7 +1838,6 @@ def test_round2_audit_adversarial_regressions(mem_world, db_url):
         kind="task",
         task_id=t_div1,
     )
-    # In a shared division room, directives come from the out-of-band requester-only extractor (R3-M2)!
     div_corr = ok(
         s.post(
             f"/v1/tasks/{t_div1}/memories/extract",
@@ -1797,7 +1858,6 @@ def test_round2_audit_adversarial_regressions(mem_world, db_url):
         )
     )["saved"][0]
     assert div_corr["authority"] == "directive"
-    # New task in division room: call /memories/context AND /memories/corrections BEFORE /history!
     t_div2 = f.task(div_room, "alice_m", role="mem_lead")["task_id"]
     ctx_div2 = ok(s.post(f"/v1/tasks/{t_div2}/memories/context", json={"prompt": "Draft credit summary"}))
     assert any(m["memory_id"] == div_corr["memory_id"] for m in ctx_div2["standing_corrections"]), (
@@ -1807,13 +1867,16 @@ def test_round2_audit_adversarial_regressions(mem_world, db_url):
     assert any(m["memory_id"] == div_corr["memory_id"] for m in corrs_div2["corrections"]), (
         "N-M1: /corrections must include division-room standing correction BEFORE /history runs"
     )
-    pf_div = ok(s.post(f"/v1/spaces/{div_room}/memories/eligible", json={"viewer": "alice_m", "prompt": "Draft credit summary"}))
+    pf_div = ok(
+        s.post(
+            f"/v1/spaces/{div_room}/memories/eligible",
+            json={"viewer": "alice_m", "prompt": "Draft credit summary"},
+        )
+    )
     assert any(m["memory_id"] == div_corr["memory_id"] for m in pf_div["always_active"]), (
         "N-M1/M8: pre-flight inspector must agree with runtime in division room with admission labels"
     )
 
-    # ---- N-M2: Declining a personal remove_active with marker reason MUST leave ZERO marker in WORM audit,
-    #            live row decision_reason/stages, AND /v1/internal/memory-change-requests/{id}! ----
     marker_reason = "SECRET_DECLINE_REASON_MARKER_44912"
     m_nm2 = ok(
         s.post(
@@ -1859,11 +1922,15 @@ def test_round2_audit_adversarial_regressions(mem_world, db_url):
         ).fetchall()
         assert not aud_leaks, f"N-M2 VIOLATION: decline reason leaked into WORM audit_event: {aud_leaks}"
 
-    # ---- N-M2b: Active directive MUST NOT be superseded by an unverified `data` row (Decision #3 bypass)! ----
     nm2b_room = f.space("alice_m", [], name="N-M2b Room", kind="private")
     t_nm2b_1 = f.task(nm2b_room, "alice_m", role="mem_lead")["task_id"]
     msg_nm2b_1 = _create_message(
-        s, nm2b_room, "alice_m", "Report every figure in GBP millions for this deal.", kind="task", task_id=t_nm2b_1
+        s,
+        nm2b_room,
+        "alice_m",
+        "Report every figure in GBP millions for this deal.",
+        kind="task",
+        task_id=t_nm2b_1,
     )
     orig_dir = ok(
         s.post(
@@ -1900,11 +1967,14 @@ def test_round2_audit_adversarial_regressions(mem_world, db_url):
             },
         )
     )
-    assert sneak["action"] == "kept_existing", "N-M2b: unverified data row must NEVER supersede active directive!"
+    assert sneak["action"] == "kept_existing", (
+        "N-M2b: unverified data row must NEVER supersede active directive!"
+    )
     assert sneak["memory_id"] == orig_dir["memory_id"]
-    assert ok(s.get(f"/v1/memories/{orig_dir['memory_id']}", params={"viewer": "alice_m"}))["status"] == "active"
+    assert (
+        ok(s.get(f"/v1/memories/{orig_dir['memory_id']}", params={"viewer": "alice_m"}))["status"] == "active"
+    )
 
-    # ---- N-M3: Same normalized body with empty/different subject_key deduplicates instead of creating duplicates! ----
     dup1 = ok(
         s.post(
             f"/v1/tasks/{t_nm2b_1}/memories/remember",
@@ -1923,10 +1993,14 @@ def test_round2_audit_adversarial_regressions(mem_world, db_url):
     assert dup1["action"] == "deduplicated"
     assert dup1["memory_id"] == orig_dir["memory_id"]
 
-    # ---- Low 7: Substring negation guard ("do not always use USD" must NOT verify "always use USD") ----
     t_neg = f.task(nm2b_room, "alice_m", role="mem_lead")["task_id"]
     msg_neg = _create_message(
-        s, nm2b_room, "alice_m", "Please do not always use USD for non-US corporate bonds.", kind="task", task_id=t_neg
+        s,
+        nm2b_room,
+        "alice_m",
+        "Please do not always use USD for non-US corporate bonds.",
+        kind="task",
+        task_id=t_neg,
     )
     neg_res = ok(
         s.post(
@@ -1945,7 +2019,6 @@ def test_round2_audit_adversarial_regressions(mem_world, db_url):
     assert neg_res["quote_verified"] is False
     assert neg_res["authority"] == "data"
 
-    # ---- Low 1: Accepted shared memory appears in recipient's /memories/sourced! ----
     m_sh_l1 = ok(
         s.post(
             "/v1/memories",
@@ -1971,7 +2044,6 @@ def test_round2_audit_adversarial_regressions(mem_world, db_url):
         "Low-1: accepted shared memory read during Bob's task must appear in Bob's /memories/sourced"
     )
 
-    # ---- Low 3: remove_active apply cancels on drift if user edited memory before approving! ----
     m_drift = ok(
         s.post(
             "/v1/memories",
@@ -1993,7 +2065,11 @@ def test_round2_audit_adversarial_regressions(mem_world, db_url):
             json={"call_id": "low3_rm_drift", "rationale": "Outdated"},
         )
     )
-    ok(s.patch(f"/v1/memories/{m_drift}", json={"actor": "alice_m", "body": "Version 2 freshly edited by user."}))
+    ok(
+        s.patch(
+            f"/v1/memories/{m_drift}", json={"actor": "alice_m", "body": "Version 2 freshly edited by user."}
+        )
+    )
     dec_drift = ok(
         s.post(
             f"/v1/memory-change-requests/{rm_drift['request_id']}/decide",
@@ -2003,7 +2079,6 @@ def test_round2_audit_adversarial_regressions(mem_world, db_url):
     assert dec_drift["status"] == "cancelled", "Low-3: edited memory must cancel stale remove_active on apply"
     assert ok(s.get(f"/v1/memories/{m_drift}", params={"viewer": "alice_m"}))["status"] == "active"
 
-    # ---- Low 2: Deleted division memory in /sourced is hidden from non-members! ----
     m_div_l2 = ok(
         s.post(
             "/v1/memories",
@@ -2022,9 +2097,6 @@ def test_round2_audit_adversarial_regressions(mem_world, db_url):
     t_div_l2 = f.task(div_room, "alice_m", role="mem_lead")["task_id"]
     ok(s.post(f"/v1/tasks/{t_div_l2}/memories/context", json={"prompt": "benchmark 4.75x"}))
     ok(s.delete(f"/v1/memories/{m_div_l2}", params={"actor": "admin_m"}))
-    # Alice (still member of div_mcredit) sees it; Cara (not in div_mcredit) cannot view the room task anyway,
-    # and if Bob is added to a room where Alice ran a task and we revoke Bob's credit group, Bob must NOT see deleted div_mcredit memory!
-    # Verify division_id was stored on read_log evidence & non-member check enforces it:
     with psycopg.connect(db_url, autocommit=True) as conn:
         ev_div_row = conn.execute(
             "select evidence->>'division_id' from read_log where root_task_id = %s and object_ref = %s and evidence <> '{}'::jsonb limit 1",
@@ -2051,11 +2123,15 @@ def test_round3_audit_adversarial_regressions(mem_world, db_url):
     f, s = mem_world, mem_world.s
     pspace = "personal_alice_m"
 
-    # ---- R3-M1 (1): Private room member-join epoch advance -> restated correction creates fresh epoch-2 row! ----
     r3_room = f.space("alice_m", [], name="R3-M1 Epoch Room", kind="private")
     t_ep1 = f.task(r3_room, "alice_m", role="mem_lead")["task_id"]
     msg_ep1 = _create_message(
-        s, r3_room, "alice_m", "Always report figures in GBP millions in this room.", kind="task", task_id=t_ep1
+        s,
+        r3_room,
+        "alice_m",
+        "Always report figures in GBP millions in this room.",
+        kind="task",
+        task_id=t_ep1,
     )
     corr_ep1 = ok(
         s.post(
@@ -2074,13 +2150,16 @@ def test_round3_audit_adversarial_regressions(mem_world, db_url):
     )
     assert corr_ep1["authority"] == "directive"
 
-    # Bob joins -> room moves to epoch 2 -> epoch-1 correction excluded!
     ok(s.post(f"/v1/spaces/{r3_room}/members", json={"principal_id": "bob_m", "added_by": "alice_m"}))
     t_ep2 = f.task(r3_room, "alice_m", role="mem_lead")["task_id"]
     msg_ep2 = _create_message(
-        s, r3_room, "alice_m", "Always report figures in GBP millions in this room.", kind="task", task_id=t_ep2
+        s,
+        r3_room,
+        "alice_m",
+        "Always report figures in GBP millions in this room.",
+        kind="task",
+        task_id=t_ep2,
     )
-    # Restate identical sentence in epoch 2 via extractor (same subject_key AND also test empty key!)
     corr_ep2 = ok(
         s.post(
             f"/v1/tasks/{t_ep2}/memories/extract",
@@ -2102,17 +2181,20 @@ def test_round3_audit_adversarial_regressions(mem_world, db_url):
     )["saved"][0]
     assert corr_ep2["action"] == "superseded"
     assert corr_ep2["memory_id"] != corr_ep1["memory_id"]
-    # Next task in epoch 2 MUST see the restated standing correction!
     t_ep2_next = f.task(r3_room, "alice_m", role="mem_lead")["task_id"]
     ctx_ep2 = ok(s.post(f"/v1/tasks/{t_ep2_next}/memories/context", json={"prompt": "Summarize deal"}))
     assert any(m["memory_id"] == corr_ep2["memory_id"] for m in ctx_ep2["standing_corrections"])
     corrs_ep2 = ok(s.get(f"/v1/tasks/{t_ep2_next}/memories/corrections"))
     assert any(m["memory_id"] == corr_ep2["memory_id"] for m in corrs_ep2["corrections"])
 
-    # ---- R3-M1 (2): Personal session after a revocation epoch -> restated correction creates fresh row! ----
     t_rev1 = f.task(pspace, "alice_m", role="mem_lead")["task_id"]
     msg_rev1 = _create_message(
-        s, pspace, "alice_m", "Never include unaudited EBITDA adjustments in this thread.", kind="task", task_id=t_rev1
+        s,
+        pspace,
+        "alice_m",
+        "Never include unaudited EBITDA adjustments in this thread.",
+        kind="task",
+        task_id=t_rev1,
     )
     corr_rev1 = ok(
         s.post(
@@ -2133,7 +2215,12 @@ def test_round3_audit_adversarial_regressions(mem_world, db_url):
         conn.commit()
     t_rev2 = f.task(pspace, "alice_m", role="mem_lead")["task_id"]
     msg_rev2 = _create_message(
-        s, pspace, "alice_m", "Never include unaudited EBITDA adjustments in this thread.", kind="task", task_id=t_rev2
+        s,
+        pspace,
+        "alice_m",
+        "Never include unaudited EBITDA adjustments in this thread.",
+        kind="task",
+        task_id=t_rev2,
     )
     corr_rev2 = ok(
         s.post(
@@ -2153,7 +2240,6 @@ def test_round3_audit_adversarial_regressions(mem_world, db_url):
     ctx_rev3 = ok(s.post(f"/v1/tasks/{t_rev3}/memories/context", json={"prompt": "Check EBITDA"}))
     assert any(m["memory_id"] == corr_rev2["memory_id"] for m in ctx_rev3["standing_corrections"])
 
-    # ---- R3-M1 (3): Active row past valid_until (before hourly hygiene) -> restated correction creates fresh row! ----
     with psycopg.connect(db_url, autocommit=True) as conn:
         conn.execute(
             "update memory set valid_until = now() - interval '1 hour' where memory_id = %s",
@@ -2161,7 +2247,12 @@ def test_round3_audit_adversarial_regressions(mem_world, db_url):
         )
     t_vu = f.task(pspace, "alice_m", role="mem_lead")["task_id"]
     msg_vu = _create_message(
-        s, pspace, "alice_m", "Never include unaudited EBITDA adjustments in this thread.", kind="task", task_id=t_vu
+        s,
+        pspace,
+        "alice_m",
+        "Never include unaudited EBITDA adjustments in this thread.",
+        kind="task",
+        task_id=t_vu,
     )
     corr_vu = ok(
         s.post(
@@ -2178,9 +2269,7 @@ def test_round3_audit_adversarial_regressions(mem_world, db_url):
     )
     assert corr_vu["action"] == "created" and corr_vu["memory_id"] != corr_rev2["memory_id"]
 
-    # ---- R3-M2: Unpinned directory note AND mid-run hard-deleted pinned note MUST taint agent writes/updates! ----
     r3_m2_room = f.space("alice_m", ["bob_m"], name="R3-M2 Shared Room", kind="private")
-    # 2a. Bob posts UNPINNED room note via space endpoint (appears only in directory, 0 read_log rows!)
     unpinned_bob = ok(
         s.post(
             f"/v1/spaces/{r3_m2_room}/memories",
@@ -2220,9 +2309,10 @@ def test_round3_audit_adversarial_regressions(mem_world, db_url):
         )
     )
     assert rem_dir["authority"] == "data" and rem_dir["status"] == "candidate"
-    assert ok(s.get(f"/v1/memories/{rem_dir['memory_id']}", params={"viewer": "alice_m"}))["untrusted"] is True
+    assert (
+        ok(s.get(f"/v1/memories/{rem_dir['memory_id']}", params={"viewer": "alice_m"}))["untrusted"] is True
+    )
 
-    # 2b. Bob pins a note, Alice loads context, Bob HARD-DELETES his note mid-run -> taint MUST persist!
     bob_pinned = ok(
         s.post(
             "/v1/memories",
@@ -2241,7 +2331,12 @@ def test_round3_audit_adversarial_regressions(mem_world, db_url):
     )
     t_m2_del = f.task(r3_m2_room, "alice_m", role="mem_lead")["task_id"]
     msg_m2_del = _create_message(
-        s, r3_m2_room, "alice_m", "From now on always route cash via intermediary desk.", kind="task", task_id=t_m2_del
+        s,
+        r3_m2_room,
+        "alice_m",
+        "From now on always route cash via intermediary desk.",
+        kind="task",
+        task_id=t_m2_del,
     )
     ok(s.post(f"/v1/tasks/{t_m2_del}/memories/context", json={"prompt": "cash routing"}))
     ok(s.delete(f"/v1/memories/{bob_pinned['memory_id']}", params={"actor": "bob_m"}))
@@ -2260,7 +2355,6 @@ def test_round3_audit_adversarial_regressions(mem_world, db_url):
         )
     )
     assert rem_after_del["authority"] == "data" and rem_after_del["status"] == "candidate"
-    # Active personal memory update via agent tool in shared room MUST ALSO be refused (403)!
     m_alice_dir = ok(
         s.post(
             "/v1/memories",
@@ -2289,7 +2383,6 @@ def test_round3_audit_adversarial_regressions(mem_world, db_url):
         == 403
     )
 
-    # ---- Low 7: Curly apostrophes + wider negation/attribution guards ----
     t_l7 = f.task(pspace, "alice_m", role="mem_lead")["task_id"]
     for idx, text in enumerate(
         (
@@ -2314,11 +2407,15 @@ def test_round3_audit_adversarial_regressions(mem_world, db_url):
         )
         assert res_l7["quote_verified"] is False, f"Low-7 failed to reject negated quote in: {text!r}"
 
-    # ---- Dedupe-squat Low: clean verified data fact MUST NOT deduplicate into a prior untrusted row! ----
     sq_room = f.space("alice_m", [], name="R3 Squat Solo Room", kind="private")
     t_sq_bad = f.task(sq_room, "alice_m", role="mem_lead")["task_id"]
     dealx = f.label(["mem-dealx"])
-    ok(s.post(f"/v1/tasks/{t_sq_bad}/reads", json={"server": "store1", "items": [{"label_id": dealx, "object_ref": "sq-doc"}]}))
+    ok(
+        s.post(
+            f"/v1/tasks/{t_sq_bad}/reads",
+            json={"server": "store1", "items": [{"label_id": dealx, "object_ref": "sq-doc"}]},
+        )
+    )
     squat = ok(
         s.post(
             f"/v1/tasks/{t_sq_bad}/memories/remember",
@@ -2334,7 +2431,12 @@ def test_round3_audit_adversarial_regressions(mem_world, db_url):
     assert ok(s.get(f"/v1/memories/{squat['memory_id']}", params={"viewer": "alice_m"}))["untrusted"] is True
     t_sq_clean = f.task(sq_room, "alice_m", role="mem_lead")["task_id"]
     msg_sq_clean = _create_message(
-        s, sq_room, "alice_m", "Note for this session: Closing date is September 15.", kind="task", task_id=t_sq_clean
+        s,
+        sq_room,
+        "alice_m",
+        "Note for this session: Closing date is September 15.",
+        kind="task",
+        task_id=t_sq_clean,
     )
     clean_fact = ok(
         s.post(
@@ -2351,9 +2453,11 @@ def test_round3_audit_adversarial_regressions(mem_world, db_url):
         )
     )
     assert clean_fact["memory_id"] != squat["memory_id"]
-    assert ok(s.get(f"/v1/memories/{clean_fact['memory_id']}", params={"viewer": "alice_m"}))["untrusted"] is False
+    assert (
+        ok(s.get(f"/v1/memories/{clean_fact['memory_id']}", params={"viewer": "alice_m"}))["untrusted"]
+        is False
+    )
 
-    # ---- /sourced accepted-share parity: Bob's /sourced shows v1 (accepted) even after Alice edits to v2! ----
     m_sh_v = ok(
         s.post(
             "/v1/memories",
@@ -2368,9 +2472,16 @@ def test_round3_audit_adversarial_regressions(mem_world, db_url):
         ),
         201,
     )["memory_id"]
-    sh_v = ok(s.post(f"/v1/memories/{m_sh_v}/shares", json={"actor": "alice_m", "recipient_ids": ["bob_m"]}))["shares"][0]
+    sh_v = ok(s.post(f"/v1/memories/{m_sh_v}/shares", json={"actor": "alice_m", "recipient_ids": ["bob_m"]}))[
+        "shares"
+    ][0]
     ok(s.post(f"/v1/memory-shares/{sh_v['share_id']}/respond", json={"actor": "bob_m", "action": "accept"}))
-    ok(s.patch(f"/v1/memories/{m_sh_v}", json={"actor": "alice_m", "title": "Share V2 Title", "body": "V2_UNACCEPTED_BODY"}))
+    ok(
+        s.patch(
+            f"/v1/memories/{m_sh_v}",
+            json={"actor": "alice_m", "title": "Share V2 Title", "body": "V2_UNACCEPTED_BODY"},
+        )
+    )
     t_bob_v = f.task("personal_bob_m", "bob_m", role="mem_lead")["task_id"]
     ok(s.post(f"/v1/tasks/{t_bob_v}/memories/context", json={"prompt": "Write memo"}))
     bob_src_v = ok(s.get(f"/v1/tasks/{t_bob_v}/memories/sourced", params={"viewer": "bob_m"}))["sourced"]
@@ -2379,7 +2490,6 @@ def test_round3_audit_adversarial_regressions(mem_world, db_url):
     assert "V2_UNACCEPTED_BODY" not in sh_entry["snippet"]
     assert sh_entry["title"] == "Share V1 Title"
 
-    # ---- Scope-aware decline reason: space publication keeps decline reason while personal/remove_active clears it! ----
     sp_note_dec = ok(
         s.post(
             "/v1/memories",
@@ -2410,7 +2520,6 @@ def test_round3_audit_adversarial_regressions(mem_world, db_url):
     assert decl_sp["snapshot_body"] == ""
     assert decl_sp["decision_reason"] == "Prefer sorting by spread"
 
-    # ---- Low 5: Embedding backfill converges updated_at-only metadata bumps out of SQL window! ----
     class _DummyEmbedder(MemoryEmbedder):
         model_id = "dummy-local-converge"
         is_external_egress = False
@@ -2435,14 +2544,20 @@ def test_round3_audit_adversarial_regressions(mem_world, db_url):
     ch = embedding_content_hash("Converge title", "Converge body text.", [], "")
     with psycopg.connect(db_url, row_factory=psycopg.rows.dict_row) as conn:
         upsert_memory_embedding(
-            conn, m_emb_c["memory_id"], model_id="dummy-local-converge", content_sha256=ch, vector=[1.0] + [0.0] * 31
+            conn,
+            m_emb_c["memory_id"],
+            model_id="dummy-local-converge",
+            content_sha256=ch,
+            vector=[1.0] + [0.0] * 31,
         )
-        # Simulate metadata/pin/status touch bumping memory.updated_at WITHOUT changing content hash
         conn.execute(
             "update memory_embedding set updated_at = now() - interval '1 hour' where memory_id = %s and model_id = 'dummy-local-converge'",
             (m_emb_c["memory_id"],),
         )
-        conn.execute("update memory set updated_at = now() - interval '5 minutes' where memory_id = %s", (m_emb_c["memory_id"],))
+        conn.execute(
+            "update memory set updated_at = now() - interval '5 minutes' where memory_id = %s",
+            (m_emb_c["memory_id"],),
+        )
         _select_pending_rows(conn, _DummyEmbedder(), batch_size=64)
         still_behind = conn.execute(
             """select 1 from memory m join memory_embedding e on e.memory_id = m.memory_id and e.model_id = 'dummy-local-converge'
@@ -2450,7 +2565,9 @@ def test_round3_audit_adversarial_regressions(mem_world, db_url):
             (m_emb_c["memory_id"],),
         ).fetchone()
         conn.commit()
-    assert still_behind is None, "Low-5: unchanged content-hash row must converge out of e.updated_at < m.updated_at!"
+    assert still_behind is None, (
+        "Low-5: unchanged content-hash row must converge out of e.updated_at < m.updated_at!"
+    )
 
 
 def test_round4_audit_adversarial_regressions(mem_world, db_url):
@@ -2464,14 +2581,11 @@ def test_round4_audit_adversarial_regressions(mem_world, db_url):
     f, s = mem_world, mem_world.s
     dealx = f.label(["mem-dealx"])
 
-    # ---- R4-M1 Probe A: T1 spans member join -> T2 creates epoch-2 directive -> T1 finishes & extracts ->
-    #      T2's epoch-2 directive MUST survive intact! ----
     room_a = f.space("alice_m", [], name="R4 Probe A Room", kind="private")
     t_a1 = f.task(room_a, "alice_m", role="mem_lead")["task_id"]
     msg_a1 = _create_message(
         s, room_a, "alice_m", "Always report figures in GBP millions in Probe A.", kind="task", task_id=t_a1
     )
-    # Bob joins while T1 is still running (room moves to epoch 2)
     ok(s.post(f"/v1/spaces/{room_a}/members", json={"principal_id": "bob_m", "added_by": "alice_m"}))
     t_a2 = f.task(room_a, "alice_m", role="mem_lead")["task_id"]
     msg_a2 = _create_message(
@@ -2496,7 +2610,6 @@ def test_round4_audit_adversarial_regressions(mem_world, db_url):
         )
     )["saved"][0]
     assert dir_a2["authority"] == "directive"
-    # T1 finishes at epoch 1 and runs finish-extract -> MUST return kept_existing, NOT expire dir_a2!
     fin_a1 = ok(
         s.post(
             f"/v1/tasks/{t_a1}/memories/extract",
@@ -2517,17 +2630,22 @@ def test_round4_audit_adversarial_regressions(mem_world, db_url):
     )["saved"][0]
     assert fin_a1["action"] == "kept_existing"
     assert fin_a1["memory_id"] == dir_a2["memory_id"]
-    assert ok(s.get(f"/v1/memories/{dir_a2['memory_id']}", params={"viewer": "alice_m"}))["status"] == "active"
+    assert (
+        ok(s.get(f"/v1/memories/{dir_a2['memory_id']}", params={"viewer": "alice_m"}))["status"] == "active"
+    )
     t_a3 = f.task(room_a, "alice_m", role="mem_lead")["task_id"]
     ctx_a3 = ok(s.post(f"/v1/tasks/{t_a3}/memories/context", json={"prompt": "Summary"}))
     assert any(m["memory_id"] == dir_a2["memory_id"] for m in ctx_a3["standing_corrections"])
 
-    # ---- R4-M1 Probe A2: T1 saves epoch-1 directive -> Bob joins -> T1 finishes without restatement ->
-    #      T1's epoch-1 directive MUST NOT be expired, and MUST reappear when Bob leaves! ----
     room_a2 = f.space("alice_m", [], name="R4 Probe A2 Room", kind="private")
     t_a2_1 = f.task(room_a2, "alice_m", role="mem_lead")["task_id"]
     msg_a2_1 = _create_message(
-        s, room_a2, "alice_m", "Always show covenant headroom in basis points here.", kind="task", task_id=t_a2_1
+        s,
+        room_a2,
+        "alice_m",
+        "Always show covenant headroom in basis points here.",
+        kind="task",
+        task_id=t_a2_1,
     )
     dir_a2_1 = ok(
         s.post(
@@ -2568,10 +2686,10 @@ def test_round4_audit_adversarial_regressions(mem_world, db_url):
         )
     )["saved"][0]
     assert fin_a2_1["action"] == "kept_existing"
-    assert ok(s.get(f"/v1/memories/{dir_a2_1['memory_id']}", params={"viewer": "alice_m"}))["status"] == "active"
+    assert (
+        ok(s.get(f"/v1/memories/{dir_a2_1['memory_id']}", params={"viewer": "alice_m"}))["status"] == "active"
+    )
 
-    # ---- R4-M1 Probe B: Personal space non-revocation epoch bump mid-run -> T2 saves newer contradicting
-    #      directive -> T1 finishes at older epoch -> T2's NEWER directive MUST win! ----
     pspace = "personal_alice_m"
     t_b1 = f.task(pspace, "alice_m", role="mem_lead")["task_id"]
     msg_b1 = _create_message(
@@ -2583,7 +2701,12 @@ def test_round4_audit_adversarial_regressions(mem_world, db_url):
         conn.commit()
     t_b2 = f.task(pspace, "alice_m", role="mem_lead")["task_id"]
     msg_b2 = _create_message(
-        s, pspace, "alice_m", "Actually use EUR millions for Probe B summary tables.", kind="task", task_id=t_b2
+        s,
+        pspace,
+        "alice_m",
+        "Actually use EUR millions for Probe B summary tables.",
+        kind="task",
+        task_id=t_b2,
     )
     dir_b2 = ok(
         s.post(
@@ -2620,10 +2743,10 @@ def test_round4_audit_adversarial_regressions(mem_world, db_url):
     )["saved"][0]
     assert fin_b1["action"] == "kept_existing"
     assert fin_b1["memory_id"] == dir_b2["memory_id"]
-    assert ok(s.get(f"/v1/memories/{dir_b2['memory_id']}", params={"viewer": "alice_m"}))["status"] == "active"
+    assert (
+        ok(s.get(f"/v1/memories/{dir_b2['memory_id']}", params={"viewer": "alice_m"}))["status"] == "active"
+    )
 
-    # ---- R4-M1 Probe C: Shared room; unquoted teammate-exposed agent memory__remember with matching
-    #      subject_key MUST NOT expire Alice's pre-join verified directive (Decision #3)! ----
     t_c_ep2 = f.task(room_a2, "alice_m", role="mem_lead")["task_id"]
     sneak_c = ok(
         s.post(
@@ -2639,16 +2762,26 @@ def test_round4_audit_adversarial_regressions(mem_world, db_url):
     )
     assert sneak_c["action"] == "kept_existing"
     assert sneak_c["memory_id"] == dir_a2_1["memory_id"]
-    assert ok(s.get(f"/v1/memories/{dir_a2_1['memory_id']}", params={"viewer": "alice_m"}))["status"] == "active"
+    assert (
+        ok(s.get(f"/v1/memories/{dir_a2_1['memory_id']}", params={"viewer": "alice_m"}))["status"] == "active"
+    )
 
-    # ---- Dedupe-squat residual: untrusted agent row created AFTER the prompt in the SAME task MUST be
-    #      superseded by the finish-time extractor's verified directive! ----
     room_sq = f.space("alice_m", [], name="R4 Same-Task Squat Room", kind="private")
     t_sq = f.task(room_sq, "alice_m", role="mem_lead")["task_id"]
     msg_sq = _create_message(
-        s, room_sq, "alice_m", "Please report leverage ratios to three decimal places.", kind="task", task_id=t_sq
+        s,
+        room_sq,
+        "alice_m",
+        "Please report leverage ratios to three decimal places.",
+        kind="task",
+        task_id=t_sq,
     )
-    ok(s.post(f"/v1/tasks/{t_sq}/reads", json={"server": "store1", "items": [{"label_id": dealx, "object_ref": "sq4-doc"}]}))
+    ok(
+        s.post(
+            f"/v1/tasks/{t_sq}/reads",
+            json={"server": "store1", "items": [{"label_id": dealx, "object_ref": "sq4-doc"}]},
+        )
+    )
     squat_row = ok(
         s.post(
             f"/v1/tasks/{t_sq}/memories/remember",
@@ -2661,8 +2794,9 @@ def test_round4_audit_adversarial_regressions(mem_world, db_url):
             },
         )
     )
-    assert ok(s.get(f"/v1/memories/{squat_row['memory_id']}", params={"viewer": "alice_m"}))["untrusted"] is True
-    # Finish-time extractor runs AFTER the squat, quoting the earlier prompt msg_sq -> MUST supersede squat_row!
+    assert (
+        ok(s.get(f"/v1/memories/{squat_row['memory_id']}", params={"viewer": "alice_m"}))["untrusted"] is True
+    )
     ext_sq = ok(
         s.post(
             f"/v1/tasks/{t_sq}/memories/extract",
@@ -2683,12 +2817,19 @@ def test_round4_audit_adversarial_regressions(mem_world, db_url):
     )["saved"][0]
     assert ext_sq["authority"] == "directive"
     assert ext_sq["memory_id"] != squat_row["memory_id"]
-    assert ok(s.get(f"/v1/memories/{squat_row['memory_id']}", params={"viewer": "alice_m"}))["status"] == "superseded"
+    assert (
+        ok(s.get(f"/v1/memories/{squat_row['memory_id']}", params={"viewer": "alice_m"}))["status"]
+        == "superseded"
+    )
 
-    # ---- Negation guard polish: "Instead of EUR always use USD" ALLOWED; "It's a bad idea to..." & "dont" REJECTED ----
     t_neg4 = f.task(room_sq, "alice_m", role="mem_lead")["task_id"]
     msg_ok_instead = _create_message(
-        s, room_sq, "alice_m", "Instead of EUR always use USD for North American credits.", kind="task", task_id=t_neg4
+        s,
+        room_sq,
+        "alice_m",
+        "Instead of EUR always use USD for North American credits.",
+        kind="task",
+        task_id=t_neg4,
     )
     ok_inst = ok(
         s.post(
@@ -2728,7 +2869,6 @@ def test_round4_audit_adversarial_regressions(mem_world, db_url):
         )
         assert rb["quote_verified"] is False, f"Expected negation guard to reject: {bad_txt!r}"
 
-    # ---- Muted-share /sourced parity: muting an accepted share after a task still shows accepted v1 in /sourced! ----
     m_sh_m = ok(
         s.post(
             "/v1/memories",
@@ -2743,12 +2883,18 @@ def test_round4_audit_adversarial_regressions(mem_world, db_url):
         ),
         201,
     )["memory_id"]
-    sh_m = ok(s.post(f"/v1/memories/{m_sh_m}/shares", json={"actor": "alice_m", "recipient_ids": ["bob_m"]}))["shares"][0]
+    sh_m = ok(s.post(f"/v1/memories/{m_sh_m}/shares", json={"actor": "alice_m", "recipient_ids": ["bob_m"]}))[
+        "shares"
+    ][0]
     ok(s.post(f"/v1/memory-shares/{sh_m['share_id']}/respond", json={"actor": "bob_m", "action": "accept"}))
     t_bob_m = f.task("personal_bob_m", "bob_m", role="mem_lead")["task_id"]
     ok(s.post(f"/v1/tasks/{t_bob_m}/memories/context", json={"prompt": "Check memo"}))
-    # Alice edits to v2, and Bob mutes the share -> Bob's /sourced for t_bob_m MUST STILL show v1!
-    ok(s.patch(f"/v1/memories/{m_sh_m}", json={"actor": "alice_m", "title": "Muted V2 Title", "body": "MUTED_V2_LIVE_BODY"}))
+    ok(
+        s.patch(
+            f"/v1/memories/{m_sh_m}",
+            json={"actor": "alice_m", "title": "Muted V2 Title", "body": "MUTED_V2_LIVE_BODY"},
+        )
+    )
     ok(s.post(f"/v1/memory-shares/{sh_m['share_id']}/respond", json={"actor": "bob_m", "action": "mute"}))
     bob_src_m = ok(s.get(f"/v1/tasks/{t_bob_m}/memories/sourced", params={"viewer": "bob_m"}))["sourced"]
     sh_m_entry = next(x for x in bob_src_m if x["memory_id"] == m_sh_m)
@@ -2768,10 +2914,10 @@ def test_round5_audit_adversarial_regressions(mem_world, db_url):
     pspace = "personal_alice_m"
     dealx = f.label(["mem-dealx"])
 
-    # ---- R5-M1 (1) & (2): Personal session mid-run non-revocation epoch rotation ->
-    #      session steer AND personal permanent steer MUST supersede existing directives! ----
     t_seed = f.task(pspace, "alice_m", role="mem_lead")["task_id"]
-    msg_seed_s = _create_message(s, pspace, "alice_m", "Report R5 figures in USD millions.", kind="task", task_id=t_seed)
+    msg_seed_s = _create_message(
+        s, pspace, "alice_m", "Report R5 figures in USD millions.", kind="task", task_id=t_seed
+    )
     orig_sess = ok(
         s.post(
             f"/v1/tasks/{t_seed}/memories/remember",
@@ -2802,14 +2948,12 @@ def test_round5_audit_adversarial_regressions(mem_world, db_url):
         201,
     )
 
-    # Start in-flight task T1 at current epoch, then rotate personal space (non-revocation) mid-run!
     t_inflight = f.task(pspace, "alice_m", role="mem_lead")["task_id"]
     with psycopg.connect(db_url, row_factory=psycopg.rows.dict_row) as conn:
         sp_p = dict(conn.execute("select * from space where space_id = %s", (pspace,)).fetchone())
         start_new_epoch(conn, sp_p, "member_join")
         conn.commit()
 
-    # Variant 1: Session-scope steer contradicting orig_sess on r5.sess.curr
     st_s = ok(
         s.post(
             f"/v1/tasks/{t_inflight}/steer:screen",
@@ -2846,7 +2990,6 @@ def test_round5_audit_adversarial_regressions(mem_world, db_url):
     assert any(m["memory_id"] == res_s["memory_id"] for m in ctx_next_p["standing_corrections"])
     assert not any(m["memory_id"] == orig_sess["memory_id"] for m in ctx_next_p["standing_corrections"])
 
-    # Variant 2: Personal-scope permanent steer contradicting orig_pers on r5.pers.curr
     st_p = ok(
         s.post(
             f"/v1/tasks/{t_inflight}/steer:screen",
@@ -2879,12 +3022,16 @@ def test_round5_audit_adversarial_regressions(mem_world, db_url):
         )
     )["saved"][0]
     assert res_p["action"] == "superseded" and res_p["memory_id"] != orig_pers["memory_id"]
-    assert ok(s.get(f"/v1/memories/{orig_pers['memory_id']}", params={"viewer": "alice_m"}))["status"] == "superseded"
+    assert (
+        ok(s.get(f"/v1/memories/{orig_pers['memory_id']}", params={"viewer": "alice_m"}))["status"]
+        == "superseded"
+    )
 
-    # ---- R5-M1 (3): Private room, teammate leaves mid-run (member_left) -> steer MUST supersede! ----
     room_ml = f.space("alice_m", ["bob_m"], name="R5 Member-Left Room", kind="private")
     t_ml_seed = f.task(room_ml, "alice_m", role="mem_lead")["task_id"]
-    msg_ml_seed = _create_message(s, room_ml, "alice_m", "Report room figures in USD only.", kind="task", task_id=t_ml_seed)
+    msg_ml_seed = _create_message(
+        s, room_ml, "alice_m", "Report room figures in USD only.", kind="task", task_id=t_ml_seed
+    )
     orig_ml = ok(
         s.post(
             f"/v1/tasks/{t_ml_seed}/memories/extract",
@@ -2904,7 +3051,6 @@ def test_round5_audit_adversarial_regressions(mem_world, db_url):
         )
     )["saved"][0]
     t_ml_run = f.task(room_ml, "alice_m", role="mem_lead")["task_id"]
-    # Bob leaves mid-run (epoch 1 -> 2, member_left)
     ok(s.delete(f"/v1/spaces/{room_ml}/members/bob_m", params={"actor": "alice_m"}))
     st_ml = ok(
         s.post(
@@ -2941,7 +3087,6 @@ def test_round5_audit_adversarial_regressions(mem_world, db_url):
     ctx_ml_next = ok(s.post(f"/v1/tasks/{t_ml_next}/memories/context", json={"prompt": "Room figures"}))
     assert any(m["memory_id"] == res_ml["memory_id"] for m in ctx_ml_next["standing_corrections"])
 
-    # ---- Non-blocking #1: Permanently unreadable personal twin (owner lost label) -> verbatim restatement recovers! ----
     m_lost = ok(
         s.post(
             "/v1/memories",
@@ -2957,12 +3102,16 @@ def test_round5_audit_adversarial_regressions(mem_world, db_url):
         ),
         201,
     )
-    # Stamp DealX label (which Bob lacks!) onto m_lost simulating revoked entitlement
     with psycopg.connect(db_url, autocommit=True) as conn:
         conn.execute("update memory set label_ids = %s where memory_id = %s", ([dealx], m_lost["memory_id"]))
     t_bob_rec = f.task("personal_bob_m", "bob_m", role="mem_lead")["task_id"]
     msg_bob_rec = _create_message(
-        s, "personal_bob_m", "bob_m", "Always format Bob tables in CHF millions.", kind="task", task_id=t_bob_rec
+        s,
+        "personal_bob_m",
+        "bob_m",
+        "Always format Bob tables in CHF millions.",
+        kind="task",
+        task_id=t_bob_rec,
     )
     rec_bob = ok(
         s.post(
@@ -2981,7 +3130,6 @@ def test_round5_audit_adversarial_regressions(mem_world, db_url):
     )
     assert rec_bob["memory_id"] != m_lost["memory_id"] and rec_bob["status"] == "active"
 
-    # ---- Non-blocking #2: First-person attribution phrasing ALLOWED! ----
     solo_r5 = f.space("alice_m", [], name="R5 First-Person Room", kind="private")
     t_fp = f.task(solo_r5, "alice_m", role="mem_lead")["task_id"]
     for idx, txt in enumerate(
@@ -3006,13 +3154,15 @@ def test_round5_audit_adversarial_regressions(mem_world, db_url):
                 },
             )
         )
-        assert rf["quote_verified"] is True and rf["authority"] == "directive", f"First-person rejected: {txt!r}"
+        assert rf["quote_verified"] is True and rf["authority"] == "directive", (
+            f"First-person rejected: {txt!r}"
+        )
 
-    # ---- Non-blocking #3 & #4: Cross-epoch replacement is undoable, AND mismatched-key kept_existing leaves
-    #      pre-join same-body row untouched (deferred atomic retire)! ----
     room_u = f.space("alice_m", [], name="R5 Undo & Atomic Room", kind="private")
     t_u1 = f.task(room_u, "alice_m", role="mem_lead")["task_id"]
-    msg_u1 = _create_message(s, room_u, "alice_m", "Always show cash conversion ratio here.", kind="task", task_id=t_u1)
+    msg_u1 = _create_message(
+        s, room_u, "alice_m", "Always show cash conversion ratio here.", kind="task", task_id=t_u1
+    )
     u1 = ok(
         s.post(
             f"/v1/tasks/{t_u1}/memories/remember",
@@ -3029,8 +3179,9 @@ def test_round5_audit_adversarial_regressions(mem_world, db_url):
     )
     ok(s.post(f"/v1/spaces/{room_u}/members", json={"principal_id": "bob_m", "added_by": "alice_m"}))
     t_u2 = f.task(room_u, "alice_m", role="mem_lead")["task_id"]
-    msg_u2 = _create_message(s, room_u, "alice_m", "Always show cash conversion ratio here.", kind="task", task_id=t_u2)
-    # Create an active epoch-2 directive on slot r5.u.k2 with a NEWER timestamp so mismatched-key call keeps it!
+    msg_u2 = _create_message(
+        s, room_u, "alice_m", "Always show cash conversion ratio here.", kind="task", task_id=t_u2
+    )
     u2_other = ok(
         s.post(
             "/v1/memories",
@@ -3047,8 +3198,6 @@ def test_round5_audit_adversarial_regressions(mem_world, db_url):
         ),
         201,
     )
-    # Now extract same body as u1 (pre-join) targeting slot r5.u.k2 (whose prior is newer than msg_u2 -> kept_existing!):
-    # Non-blocking #4: u1 MUST NOT have been prematurely expired!
     kept_u = ok(
         s.post(
             f"/v1/tasks/{t_u2}/memories/extract",
@@ -3072,7 +3221,6 @@ def test_round5_audit_adversarial_regressions(mem_world, db_url):
         "Non-blocking #4: pre-join row must NOT be retired when subject-key slot returns kept_existing!"
     )
 
-    # Now restate on matching key r5.u.k1 -> supersedes u1 AND 1-click Undo restores u1! (Non-blocking #3)
     u2_rep = ok(
         s.post(
             f"/v1/tasks/{t_u2}/memories/extract",
@@ -3106,9 +3254,10 @@ def test_round6_audit_adversarial_regressions(mem_world):
     pspace = "personal_alice_m"
     solo = f.space("alice_m", [], name="R6 Solo Room", kind="private")
 
-    # ---- R6-M1 (1): Mid-run Undo of prompt-extracted personal directive MUST NOT be reversed by finish pass! ----
     t1 = f.task(pspace, "alice_m", role="mem_lead")["task_id"]
-    msg1 = _create_message(s, pspace, "alice_m", "From now on always display R6-1 in JPY.", kind="task", task_id=t1)
+    msg1 = _create_message(
+        s, pspace, "alice_m", "From now on always display R6-1 in JPY.", kind="task", task_id=t1
+    )
     p1 = ok(
         s.post(
             f"/v1/tasks/{t1}/memories/extract",
@@ -3151,9 +3300,10 @@ def test_round6_audit_adversarial_regressions(mem_world):
     assert fin1["saved"] == [] and fin1["skipped"] == 1
     assert ok(s.get(f"/v1/memories/{p1['memory_id']}", params={"viewer": "alice_m"}))["status"] == "removed"
 
-    # ---- R6-M1 (2): Mid-run Delete of prompt-extracted session correction MUST NOT be silently resurrected! ----
     t2 = f.task(solo, "alice_m", role="mem_lead")["task_id"]
-    msg2 = _create_message(s, solo, "alice_m", "Keep R6-2 session tables strictly under 5 rows.", kind="task", task_id=t2)
+    msg2 = _create_message(
+        s, solo, "alice_m", "Keep R6-2 session tables strictly under 5 rows.", kind="task", task_id=t2
+    )
     p2 = ok(
         s.post(
             f"/v1/tasks/{t2}/memories/extract",
@@ -3193,7 +3343,6 @@ def test_round6_audit_adversarial_regressions(mem_world):
     )
     assert fin2["saved"] == [] and fin2["skipped"] == 1
 
-    # ---- R6-M1 (3) & (4): Undo of steer supersede AND subject-key drift on finish pass! ----
     t3 = f.task(solo, "alice_m", role="mem_lead")["task_id"]
     msg3 = _create_message(s, solo, "alice_m", "Report R6-3 numbers in USD only.", kind="task", task_id=t3)
     p3 = ok(
@@ -3217,7 +3366,12 @@ def test_round6_audit_adversarial_regressions(mem_world):
     st3 = ok(
         s.post(
             f"/v1/tasks/{t3}/steer:screen",
-            json={"author": "alice_m", "text": "Switch R6-3 numbers to EUR only.", "mode": "steer", "steer_id": "r6_st3"},
+            json={
+                "author": "alice_m",
+                "text": "Switch R6-3 numbers to EUR only.",
+                "mode": "steer",
+                "steer_id": "r6_st3",
+            },
         )
     )
     s3 = ok(
@@ -3240,10 +3394,8 @@ def test_round6_audit_adversarial_regressions(mem_world):
         )
     )["saved"][0]
     assert s3["action"] == "superseded"
-    # User undoes the steer supersede -> USD (p3) restored!
     undo3 = ok(s.post(f"/v1/memories/{s3['memory_id']}/undo", json={"actor": "alice_m"}))
     assert undo3["restored_memory_id"] == p3["memory_id"]
-    # Finish pass re-emits BOTH the prompt under a drifted key AND the steer -> BOTH skipped!
     fin3 = ok(
         s.post(
             f"/v1/tasks/{t3}/memories/extract",
@@ -3274,9 +3426,10 @@ def test_round6_audit_adversarial_regressions(mem_world):
     assert fin3["saved"] == [] and fin3["skipped"] == 2
     assert ok(s.get(f"/v1/memories/{p3['memory_id']}", params={"viewer": "alice_m"}))["status"] == "active"
 
-    # Fallback: when NO earlier prompt pass ran, finish:<task> STILL ingests normally!
     t4 = f.task(solo, "alice_m", role="mem_lead")["task_id"]
-    msg4 = _create_message(s, solo, "alice_m", "Include cash yield column for R6-4 tables.", kind="task", task_id=t4)
+    msg4 = _create_message(
+        s, solo, "alice_m", "Include cash yield column for R6-4 tables.", kind="task", task_id=t4
+    )
     fin4 = ok(
         s.post(
             f"/v1/tasks/{t4}/memories/extract",
@@ -3297,7 +3450,6 @@ def test_round6_audit_adversarial_regressions(mem_world):
     )
     assert len(fin4["saved"]) == 1 and fin4["saved"][0]["authority"] == "directive"
 
-    # ---- R6-L1: First-person wrapper over third-party attribution MUST still be rejected! ----
     for idx, wrapped in enumerate(
         (
             "I think Bob said we should always use CAD for European bonds.",
@@ -3318,9 +3470,10 @@ def test_round6_audit_adversarial_regressions(mem_world):
                 },
             )
         )
-        assert rw["quote_verified"] is False, f"R6-L1 failed to reject wrapped third-party attribution: {wrapped!r}"
+        assert rw["quote_verified"] is False, (
+            f"R6-L1 failed to reject wrapped third-party attribution: {wrapped!r}"
+        )
 
-    # ---- R6-L4: Undoing the middle of a supersede chain returns 200 cleanly (no 500 UniqueViolation)! ----
     m_c1 = ok(
         s.post(
             "/v1/memories",
@@ -3337,7 +3490,9 @@ def test_round6_audit_adversarial_regressions(mem_world):
         201,
     )
     t_ch2 = f.task(pspace, "alice_m", role="mem_lead")["task_id"]
-    msg_ch2 = _create_message(s, pspace, "alice_m", "From now on always follow Chain v2 rule.", kind="task", task_id=t_ch2)
+    msg_ch2 = _create_message(
+        s, pspace, "alice_m", "From now on always follow Chain v2 rule.", kind="task", task_id=t_ch2
+    )
     m_c2 = ok(
         s.post(
             f"/v1/tasks/{t_ch2}/memories/remember",
@@ -3354,7 +3509,9 @@ def test_round6_audit_adversarial_regressions(mem_world):
         )
     )
     t_ch3 = f.task(pspace, "alice_m", role="mem_lead")["task_id"]
-    msg_ch3 = _create_message(s, pspace, "alice_m", "From now on always follow Chain v3 rule.", kind="task", task_id=t_ch3)
+    msg_ch3 = _create_message(
+        s, pspace, "alice_m", "From now on always follow Chain v3 rule.", kind="task", task_id=t_ch3
+    )
     m_c3 = ok(
         s.post(
             f"/v1/tasks/{t_ch3}/memories/remember",
@@ -3372,7 +3529,6 @@ def test_round6_audit_adversarial_regressions(mem_world):
     )
     assert m_c2["superseded_memory_id"] == m_c1["memory_id"]
     assert m_c3["superseded_memory_id"] == m_c2["memory_id"]
-    # Undoing the middle row m_c2 while m_c3 still holds r6.l4.chain MUST NOT 500!
     undo_mid = ok(s.post(f"/v1/memories/{m_c2['memory_id']}/undo", json={"actor": "alice_m"}))
     assert undo_mid["undone"] is True and undo_mid["restored_memory_id"] is None
     assert undo_mid.get("restore_skipped_conflict") is True
@@ -3390,7 +3546,6 @@ def test_removal_command_never_supersedes_and_routes_to_inbox_approval(mem_world
     f, s = mem_world, mem_world.s
     pspace = f.space("alice_m", [], name="Alice Removal Guard Space", kind="personal")
 
-    # Turn 1: establish active session bullet-point rule
     t1 = f.task(pspace, "alice_m", role="mem_lead")["task_id"]
     m1 = _create_message(
         s,
@@ -3422,11 +3577,11 @@ def test_removal_command_never_supersedes_and_routes_to_inbox_approval(mem_world
     assert len(ext1["saved"]) == 1
     bullet_id = ext1["saved"][0]["memory_id"]
 
-    # Turn 2: user asks to remove the rule
     t2 = f.task(pspace, "alice_m", role="mem_lead")["task_id"]
-    m2 = _create_message(s, pspace, "alice_m", "Actually remove my bullet point rule", kind="task", task_id=t2)
+    m2 = _create_message(
+        s, pspace, "alice_m", "Actually remove my bullet point rule", kind="task", task_id=t2
+    )
 
-    # 1. Prompt-time extractor MUST skip the removal command (must NOT supersede bullet_id!)
     ext2 = ok(
         s.post(
             f"/v1/tasks/{t2}/memories/extract",
@@ -3449,7 +3604,6 @@ def test_removal_command_never_supersedes_and_routes_to_inbox_approval(mem_world
     assert ext2["saved"] == [] and ext2["skipped"] == 1
     assert ok(s.get(f"/v1/memories/{bullet_id}", params={"viewer": "alice_m"}))["status"] == "active"
 
-    # 2. Direct memory__remember and memory__update with a removal command MUST return 400
     r_rem = s.post(
         f"/v1/tasks/{t2}/memories/remember",
         json={
@@ -3474,7 +3628,6 @@ def test_removal_command_never_supersedes_and_routes_to_inbox_approval(mem_world
     )
     assert r_upd.status_code == 400
 
-    # 3. Agent calls memory__request_removal -> succeeds (NOT 404!), rule stays active until Inbox approval!
     rem_req = ok(
         s.post(
             f"/v1/tasks/{t2}/memories/{bullet_id}/request-removal",
@@ -3485,7 +3638,6 @@ def test_removal_command_never_supersedes_and_routes_to_inbox_approval(mem_world
     assert rem_req["status"] == "pending"
     assert ok(s.get(f"/v1/memories/{bullet_id}", params={"viewer": "alice_m"}))["status"] == "active"
 
-    # 4. Real formatting / replacement rules containing 'remove' or 'actually' MUST still verify normally!
     t3 = f.task(pspace, "alice_m", role="mem_lead")["task_id"]
     m3 = _create_message(
         s,
@@ -3526,7 +3678,6 @@ def test_removal_command_never_supersedes_and_routes_to_inbox_approval(mem_world
     assert len(ext3["saved"]) == 2
     assert all(x["authority"] == "directive" for x in ext3["saved"])
 
-    # 5. H1 ReDoS timing guard + H2 natural phrasings + M1 genuine domain rules
     import time
 
     from session_svc.memory_engine import is_memory_removal_command
@@ -3554,7 +3705,9 @@ def test_removal_command_never_supersedes_and_routes_to_inbox_approval(mem_world
         "I don't want the bullet point rule anymore",
         "Remove the bullet points rule we set",
     ):
-        assert is_memory_removal_command(natural_removal) is True, f"H2 missed removal phrasing: {natural_removal!r}"
+        assert is_memory_removal_command(natural_removal) is True, (
+            f"H2 missed removal phrasing: {natural_removal!r}"
+        )
 
     for genuine_rule in (
         "Do not apply the old IFRS 16 rules",
@@ -3563,12 +3716,14 @@ def test_removal_command_never_supersedes_and_routes_to_inbox_approval(mem_world
         "Don't follow the LMA drafting instructions",
         "Remove all footnotes to the rules",
     ):
-        assert is_memory_removal_command(genuine_rule) is False, f"M1 false positive on genuine rule: {genuine_rule!r}"
+        assert is_memory_removal_command(genuine_rule) is False, (
+            f"M1 false positive on genuine rule: {genuine_rule!r}"
+        )
 
-    # 6. H2 partial-quote DB repro: quoting only "my bullet point rule" from "Actually remove my bullet point rule"
-    #    with a neutral body MUST still be blocked via enclosing-clause classification!
     t4 = f.task(pspace, "alice_m", role="mem_lead")["task_id"]
-    m4 = _create_message(s, pspace, "alice_m", "Actually remove my bullet point rule", kind="task", task_id=t4)
+    m4 = _create_message(
+        s, pspace, "alice_m", "Actually remove my bullet point rule", kind="task", task_id=t4
+    )
     ext4 = ok(
         s.post(
             f"/v1/tasks/{t4}/memories/extract",
@@ -3591,8 +3746,6 @@ def test_removal_command_never_supersedes_and_routes_to_inbox_approval(mem_world
     assert ext4["saved"] == [] and ext4["skipped"] == 1
     assert ok(s.get(f"/v1/memories/{bullet_id}", params={"viewer": "alice_m"}))["status"] == "active"
 
-    # 7. H2 mixed prompt DB repro: "Remove my bullet point rule and always report figures in CHF millions"
-    #    -> removal clause item skipped, separate non-removal clause item saved as directive!
     t5 = f.task(pspace, "alice_m", role="mem_lead")["task_id"]
     m5 = _create_message(
         s,
@@ -3633,10 +3786,3 @@ def test_removal_command_never_supersedes_and_routes_to_inbox_approval(mem_world
     assert len(ext5["saved"]) == 1 and ext5["skipped"] == 1
     assert ext5["saved"][0]["authority"] == "directive"
     assert ok(s.get(f"/v1/memories/{bullet_id}", params={"viewer": "alice_m"}))["status"] == "active"
-
-
-
-
-
-
-

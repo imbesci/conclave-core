@@ -113,7 +113,9 @@ def _authorization(endpoint: str, key: ec.EllipticCurvePrivateKey) -> str:
     return f"vapid t={signed}.{_b64(r.to_bytes(32, 'big') + s.to_bytes(32, 'big'))}, k={_b64(_point(key.public_key()))}"
 
 
-def send(endpoint: str, p256dh: str, auth: str, payload: dict, *, topic: str, urgent: bool, ttl: int = 86_400) -> None:
+def send(
+    endpoint: str, p256dh: str, auth: str, payload: dict, *, topic: str, urgent: bool, ttl: int = 86_400
+) -> None:
     """Send one push. ``topic`` makes a repeat replace the first one instead of showing twice."""
     key = _private_key()
     if key is None or not endpoint_ok(endpoint):

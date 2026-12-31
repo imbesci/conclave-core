@@ -20,18 +20,15 @@ def test_core_end_to_end_w3c_trace_and_db_audit_persistence(apps, cf):
     origin_tp = f"00-{origin_tid}-1234567890abcdef-01"
     hdrs = {"traceparent": origin_tp, "tracestate": "evil=should-be-dropped"}
 
-    # 0. Ensure lead agent definition exists
     r_def = s.post("/v1/agent-definitions", json={"role": "lead", "version": 1, "tools": ["store1.search"]})
     assert r_def.status_code == 200
 
-    # 1. Policy service extracts traceparent and echoes X-Trace-Id + traceparent
     grp = cf.group("obs_grp")
     r_pol = p.post("/v1/labels:intern", json={"all_of": [grp]}, headers=hdrs)
     assert r_pol.status_code == 200
     assert r_pol.headers["x-trace-id"] == origin_tid
     assert r_pol.headers["traceparent"].startswith(f"00-{origin_tid}-")
 
-    # 2. Session service creates principal, space, task under origin_tid
     alice = cf.uid("p:obs_alice")
     r_p = s.post(
         "/v1/principals",
@@ -57,7 +54,6 @@ def test_core_end_to_end_w3c_trace_and_db_audit_persistence(apps, cf):
     assert r_t.status_code == 200
     task_id = r_t.json()["task_id"]
 
-    # Verify DB persisted trace_id & traceparent on task and WORM audit_event
     task_row = db.one("select trace_id, traceparent from task where task_id = %s", task_id)
     assert task_row is not None
     assert task_row["trace_id"] == origin_tid
@@ -69,7 +65,6 @@ def test_core_end_to_end_w3c_trace_and_db_audit_persistence(apps, cf):
     assert audit_rows, "audit_event should stamp trace_id from conclave.trace_id GUC"
     assert any(r["record"].get("_trace_id") == origin_tid for r in audit_rows)
 
-    # 3. Broker mints token under origin_tid -> token_mint_log.trace_id matches
     r_tok = b.post("/v1/task-tokens", json={"task_id": task_id, "tool": "store1.search"}, headers=hdrs)
     assert r_tok.status_code == 200
     assert r_tok.headers["x-trace-id"] == origin_tid
@@ -109,7 +104,6 @@ def test_launch_queue_preserves_originating_trace_across_poll_claim(apps, cf):
             group_key=f"obs:{space_id}",
         )
 
-    # Simulate agents-api polling under a completely different poll trace ID
     poll_tid = "6952be24ffffffffffffffffffffffff"
     poll_tp = f"00-{poll_tid}-aaaaaaaaaaaaaaaa-01"
     claimed = s.post("/v1/launches/claim", json={"limit": 10}, headers={"traceparent": poll_tp}).json()
@@ -118,15 +112,16 @@ def test_launch_queue_preserves_originating_trace_across_poll_claim(apps, cf):
     assert mine[0]["traceparent"] == origin_tp
     assert "tracestate" not in mine[0]
 
-    # Created task must inherit the ORIGINATING trace, NOT the poll trace!
     task_row = db.one("select trace_id, traceparent from task where task_id = %s", mine[0]["task_id"])
     assert task_row["trace_id"] == origin_tid
     assert task_row["traceparent"] == origin_tp
 
-    # Verify set_tx_trace_context genuinely clears GUCs when passed empty strings.
     with db.tx() as conn:
         set_tx_trace_context(conn, trace_id=origin_tid, traceparent=origin_tp)
-        assert conn.execute("select current_setting('conclave.trace_id', true) as v").fetchone()["v"] == origin_tid
+        assert (
+            conn.execute("select current_setting('conclave.trace_id', true) as v").fetchone()["v"]
+            == origin_tid
+        )
         set_tx_trace_context(conn, trace_id="", traceparent="")
         assert conn.execute("select current_setting('conclave.trace_id', true) as v").fetchone()["v"] == ""
 
@@ -171,7 +166,6 @@ def test_real_postgres_check_violation_never_leaks_row_detail_to_spans_or_logs(a
 
     fmt = ConclaveJsonFormatter("session-svc")
     formatted_log = ""
-    # Kept out of the statements below: a traceback quotes the lines of code it passes through.
     secret = "PROMPT: acquire Falcon Corp at $42/share"
     with pytest.raises(psycopg.errors.CheckViolation):
         try:

@@ -81,9 +81,7 @@ def series_origin_creators(
     return {r["series_id"]: r["origin_creator"] for r in rows}
 
 
-def can_remove_room_calculator(
-    conn, space: dict, origin_creator: str | None, actor: str | None
-) -> bool:
+def can_remove_room_calculator(conn, space: dict, origin_creator: str | None, actor: str | None) -> bool:
     """Whether ``actor`` (already verified as a reader in ``space`` via ``viewer_access``) may remove a room
     calculator. Personal rooms: sole owner; private rooms: creator or room owner; division rooms: creator or
     division content moderator / calculator manager."""
@@ -99,8 +97,7 @@ def can_remove_room_calculator(
             return True
         div_id = space.get("division_id")
         return bool(
-            can(conn, actor, "content.moderate", div_id)
-            or can(conn, actor, "calculators.manage", div_id)
+            can(conn, actor, "content.moderate", div_id) or can(conn, actor, "calculators.manage", div_id)
         )
     return False
 
@@ -355,7 +352,6 @@ def effective_thread_visibility(
                 eff_epoch = min(eff_epoch, int(root["epoch"]))
             eff_labels |= {int(x) for x in (root["label_ids"] or [])}
         elif space["kind"] == "private":
-            # Fail closed if a referenced thread root is missing or malformed.
             eff_epoch = 0
     return eff_epoch, sorted(eff_labels), root_id
 
@@ -469,7 +465,9 @@ def visible_artifact_scope(
     not_member_status: int = 404,
 ) -> tuple[dict, dict, int, set[int]]:
     """Return ``(art, space, min_epoch, mine)`` when ``viewer`` may see ``artifact_id``."""
-    art = conn.execute("select * from artifact where artifact_id = %s and deleted_at is null", (artifact_id,)).fetchone()
+    art = conn.execute(
+        "select * from artifact where artifact_id = %s and deleted_at is null", (artifact_id,)
+    ).fetchone()
     if not art or (space_id is not None and art["space_id"] != space_id):
         raise HTTPException(404, "unknown artifact")
     try:
@@ -484,7 +482,6 @@ def visible_artifact_scope(
         raise HTTPException(404, "unknown artifact") if exc.status_code == 404 else exc from None
     if art["epoch"] < min_epoch or not label_set_readable(art["label_ids"], mine):
         raise HTTPException(404, "unknown artifact")
-    # P2-H5: Pending/failed deferred uploads are visible ONLY to their uploader until security classification finishes!
     if (art.get("classification_state") or "ready") != "ready" and art.get("uploaded_by") != viewer:
         raise HTTPException(404, "unknown artifact")
     return art, space, min_epoch, mine
@@ -508,8 +505,7 @@ def visible_artifact(
 def approval_has_compliance_stage(approval: dict) -> bool:
     """True when ``approval`` has a Compliance review stage (``role == 'compliance'``)."""
     return any(
-        isinstance(st, dict) and st.get("role") == "compliance"
-        for st in (approval.get("stages") or [])
+        isinstance(st, dict) and st.get("role") == "compliance" for st in (approval.get("stages") or [])
     )
 
 
@@ -537,10 +533,13 @@ def compliance_may_see_space_item(
         return False
     if approval is not None and approval_has_compliance_stage(approval):
         return True
-    if message_id and conn.execute(
-        "select 1 from release_request where source_message_id = %s or released_message_id = %s limit 1",
-        (message_id, message_id),
-    ).fetchone():
+    if (
+        message_id
+        and conn.execute(
+            "select 1 from release_request where source_message_id = %s or released_message_id = %s limit 1",
+            (message_id, message_id),
+        ).fetchone()
+    ):
         return True
     if task_id:
         task_aprs = conn.execute("select stages from approval where task_id = %s", (task_id,)).fetchall()
@@ -623,7 +622,12 @@ def viewer_may_read_approval(
         return True
 
     elsewhere = about_elsewhere(approval)
-    if allow_division_compliance and not elsewhere and space["kind"] == "division" and can(conn, viewer, "oversight.read"):
+    if (
+        allow_division_compliance
+        and not elsewhere
+        and space["kind"] == "division"
+        and can(conn, viewer, "oversight.read")
+    ):
         return True
     readable = confirmation_blocked(conn, approval, viewer, task=task) is None
     if readable and approval_has_compliance_stage(approval) and can(conn, viewer, "approvals.compliance"):
@@ -640,7 +644,11 @@ def viewer_may_read_approval(
             return True
         if role == "access_role" and role_step_blocked(conn, approval, st, viewer, task=task) is None:
             return True
-        if role == "division_admin" and readable and can(conn, viewer, "approvals.division", str(st.get("division_id") or "*")):
+        if (
+            role == "division_admin"
+            and readable
+            and can(conn, viewer, "approvals.division", str(st.get("division_id") or "*"))
+        ):
             return True
     return False
 
@@ -660,7 +668,9 @@ def cancel_member_work_in_space(conn, space_id: str, principal_id: str) -> list[
            returning purpose, purpose_ref""",
         (space_id, principal_id),
     ).fetchall()
-    wf_run_ids = [r["purpose_ref"] for r in cancelled_launches if r["purpose"] == "workflow" and r.get("purpose_ref")]
+    wf_run_ids = [
+        r["purpose_ref"] for r in cancelled_launches if r["purpose"] == "workflow" and r.get("purpose_ref")
+    ]
     if wf_run_ids:
         conn.execute(
             "update workflow_run set status = 'cancelled', completed_at = now() where run_id = any(%s) and status in ('queued', 'running')",

@@ -18,10 +18,15 @@ _SCRIPT = re.compile(r"<script\b[^>]*?[\s\"']src\s*=\s*[\"']?([^\"'\s>]+)", re.I
 def check_scripts(html: str, *, libraries: bool) -> None:
     """Tell an agent now, rather than its reader later, that a script in the page won't load."""
     wrong = [
-        src for src in _SCRIPT.findall(html)
-        if not src.lower().startswith("data:") and not (libraries and src.removeprefix("conclave:") in LIBRARIES and src.startswith("conclave:"))
-    ]  # fmt: skip
+        src
+        for src in _SCRIPT.findall(html)
+        if not src.lower().startswith("data:")
+        and not (libraries and src.removeprefix("conclave:") in LIBRARIES and src.startswith("conclave:"))
+    ]
     if not wrong:
         return
     has = f" The libraries are {', '.join(f'conclave:{name}' for name in LIBRARIES)}." if libraries else ""
-    raise HTTPException(422, f"Nothing in a page can load from elsewhere, so this script won't: {wrong[0][:200]}. Write it inline.{has}")
+    raise HTTPException(
+        422,
+        f"Nothing in a page can load from elsewhere, so this script won't: {wrong[0][:200]}. Write it inline.{has}",
+    )

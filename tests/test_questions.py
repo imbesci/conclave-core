@@ -15,22 +15,31 @@ from session_svc.questions import (
 
 BASE = {"question": "Which one?", "why": "It changes the result."}
 YES_NO = {**BASE, "kind": "yes_no", "yes_label": "Include it", "no_label": "Leave it out"}
-PICK = {**BASE, "kind": "pick_one", "options": [{"label": "Base", "description": "As in the plan"}, {"label": "Downside"}]}
+PICK = {
+    **BASE,
+    "kind": "pick_one",
+    "options": [{"label": "Base", "description": "As in the plan"}, {"label": "Downside"}],
+}
 SEVERAL = {**BASE, "kind": "pick_several", "min_picks": 1, "max_picks": 2, "options": ["A", "B", "C"]}
 RANK = {**BASE, "kind": "rank", "options": ["Price", "Speed", "Risk"]}
 COMPARE = {
-    **BASE, "kind": "compare", "points": ["Cost", "Time"], "recommended": ["Buy"], "recommended_reason": "Faster",
+    **BASE,
+    "kind": "compare",
+    "points": ["Cost", "Time"],
+    "recommended": ["Buy"],
+    "recommended_reason": "Faster",
     "options": [{"label": "Build", "values": ["low", "long"]}, {"label": "Buy", "values": ["high", "short"]}],
-}  # fmt: skip
+}
 TEXT = {**BASE, "kind": "text", "max_length": 20, "example": "For the board"}
 NUMBER = {**BASE, "kind": "number", "unit": "%", "min": 0, "max": "20", "decimals": 1, "recommended": 8.5}
 ASSUMED = {
-    **BASE, "kind": "assumptions",
+    **BASE,
+    "kind": "assumptions",
     "assumptions": [
         {"text": "Tax rate", "value": "25%", "source": "Last year's accounts"},
         {"text": "Currency", "value": "EUR", "source": "The request"},
     ],
-}  # fmt: skip
+}
 FORM = {**BASE, "kind": "questionnaire", "questions": [PICK, {**NUMBER, "required": False}, TEXT]}
 
 
@@ -49,21 +58,23 @@ FORM = {**BASE, "kind": "questionnaire", "questions": [PICK, {**NUMBER, "require
         (NUMBER, {"number": "07.0"}, "7 %"),
         (ASSUMED, {"items": [{"id": "a1", "keep": True}, {"id": "a2", "keep": True}]}, "All correct"),
         (
-            ASSUMED, {"items": [{"id": "a1", "correction": "19%"}, {"id": "a2", "keep": True}]},
+            ASSUMED,
+            {"items": [{"id": "a1", "correction": "19%"}, {"id": "a2", "keep": True}]},
             "Tax rate: not 25%, but 19%; Currency: EUR is correct",
         ),
         (
-            FORM, {"answers": {"q1": {"option": "o1"}, "q3": {"you_decide": True}}},
+            FORM,
+            {"answers": {"q1": {"option": "o1"}, "q3": {"you_decide": True}}},
             "Which one? — Base\nWhich one? — not answered\nWhich one? — You decide",
         ),
     ],
-)  # fmt: skip
+)
 def test_each_kind_is_read_and_answered(raw, answer, words):
     spec = read_question(raw)
     assert spec["kind"] == raw["kind"]
     got = read_answer(spec, answer)
     assert answer_words(spec, got) == words
-    assert read_answer(spec, got) == got  # what is kept is itself a valid answer
+    assert read_answer(spec, got) == got
     assert read_answer(spec, {"you_decide": True}) == {"you_decide": True}
 
 
@@ -121,7 +132,10 @@ def test_an_answer_that_does_not_fit_is_refused_with_the_reason(raw, answer, why
         ({**SEVERAL, "min_picks": 3}, "more than max_picks"),
         ({**RANK, "recommended": ["Price"]}, "every item"),
         ({**COMPARE, "recommended": None}, "recommended is missing"),
-        ({**COMPARE, "options": [{"label": "A", "values": ["x"]}, {"label": "B", "values": ["x", "y"]}]}, "one entry for each"),
+        (
+            {**COMPARE, "options": [{"label": "A", "values": ["x"]}, {"label": "B", "values": ["x", "y"]}]},
+            "one entry for each",
+        ),
         ({**COMPARE, "options": ["A", "B", "C", "D", "E"]}, "2 to 4 entries"),
         ({**NUMBER, "min": 30}, "min is more than max"),
         ({**NUMBER, "recommended": 40}, "doesn't fit"),
@@ -146,7 +160,9 @@ def test_every_problem_is_told_at_once():
 
 
 def test_loose_writing_with_one_meaning_is_accepted():
-    spec = read_question({**PICK, "kind": "Pick-One", "options": ["Base", "Downside"], "recommended": "downside"})
+    spec = read_question(
+        {**PICK, "kind": "Pick-One", "options": ["Base", "Downside"], "recommended": "downside"}
+    )
     assert spec["recommended"] == {"option": "o2"}
     assert read_question({**YES_NO, "recommended": True})["recommended"] == {"yes": True}
     assert read_question({**YES_NO, "recommended": ["leave it out"]})["recommended"] == {"yes": False}
@@ -154,7 +170,9 @@ def test_loose_writing_with_one_meaning_is_accepted():
 
 
 def test_characters_that_could_mislead_are_taken_out():
-    spec = read_question({**PICK, "question": "Sell \u202eton\u202c now?\x00\ud800", "options": ["A\nB", "C\u200b"]})
+    spec = read_question(
+        {**PICK, "question": "Sell \u202eton\u202c now?\x00\ud800", "options": ["A\nB", "C\u200b"]}
+    )
     assert spec["question"] == "Sell ton now?"
     assert [o["label"] for o in spec["options"]] == ["A B", "C"]
 
@@ -163,12 +181,17 @@ def test_what_to_go_on_with_when_nobody_answers():
     assert recommended_answer(read_question(NUMBER)) == {"number": "8.5"}
     assert recommended_answer(read_question(PICK)) is None
     assert answer_words(read_question(ASSUMED), recommended_answer(read_question(ASSUMED))) == "All correct"
-    assert recommended_answer(read_question(FORM)) is None  # two required questions have no recommendation
+    assert recommended_answer(read_question(FORM)) is None
     form = read_question({**FORM, "questions": [NUMBER, {**TEXT, "required": False}]})
     assert recommended_answer(form) == {"answers": {"q1": {"number": "8.5"}}}
 
 
 def test_a_settled_card_reads_as_a_turn():
-    body = {"status": "answered", "spec": {"question": "Which?"}, "answered_by_name": "Ada", "answer_text": "Base"}
+    body = {
+        "status": "answered",
+        "spec": {"question": "Which?"},
+        "answered_by_name": "Ada",
+        "answer_text": "Base",
+    }
     assert question_turn(body) == "I asked: Which?\nAda answered: Base"
     assert question_turn({**body, "status": "pending"}) == ""

@@ -28,11 +28,9 @@ log = logging.getLogger("conclave.events")
 
 RETENTION_DAYS = 30
 MAX_EVENT_ATTEMPTS = 4
-RETRY_AFTER_SECONDS = (10, 60, 300)  # long enough apart to outlast a restart or a passing lock
+RETRY_AFTER_SECONDS = (10, 60, 300)
 EXTERNAL_KINDS = {"data.changed", "document.added", "document.changed"}
 
-# What a reader is given of each event; ``e`` is ``domain_event``. The columns from ``bus_event_id`` on are the
-# workflow bus's (see ``session_svc.event_bus.as_bus_event``).
 _COLUMNS = """e.event_id, e.txid::text as txid, e.kind, e.space_id, e.epoch, e.actor, e.ref_id, e.label_ids, e.payload,
               e.created_at, e.bus_event_id, e.source_id, e.bus_event_type, e.subject_ref, e.principal_id,
               e.trust_level, e.idempotency_key, e.causation_id, e.chain_depth, e.occurred_at"""
@@ -77,7 +75,15 @@ def emit(
     row = conn.execute(
         """insert into domain_event (kind, space_id, epoch, actor, ref_id, label_ids, payload, trust_level)
            values (%s, %s, %s, %s, %s, %s, %s, 'internal_verified') returning event_id""",
-        (kind, space_id, epoch, actor, ref_id, sorted(set(label_ids)), json.dumps(payload or {}, default=str)),
+        (
+            kind,
+            space_id,
+            epoch,
+            actor,
+            ref_id,
+            sorted(set(label_ids)),
+            json.dumps(payload or {}, default=str),
+        ),
     ).fetchone()
     return int(row["event_id"])
 
@@ -126,16 +132,17 @@ def drain(
     Only the platform's own events are returned (``source_id = 'internal'``) unless ``include_external`` is set: what
     a webhook or an agent sent is passed over, whatever it calls itself.
     """
-    # Fast path for idle polling ticks: if this consumer already has a cursor and no newer event is visible in
-    # domain_event_order_idx, avoid hitting pg_locks/pg_stat_activity, INSERT ON CONFLICT, and FOR UPDATE locks.
     existing_cur = conn.execute(
         "select last_txid::text as last_txid, last_event from domain_event_cursor where consumer = %s",
         (consumer,),
     ).fetchone()
-    if existing_cur is not None and not conn.execute(
-        "select 1 from domain_event where (txid, event_id) > (%s::xid8, %s) limit 1",
-        (existing_cur["last_txid"], existing_cur["last_event"]),
-    ).fetchone():
+    if (
+        existing_cur is not None
+        and not conn.execute(
+            "select 1 from domain_event where (txid, event_id) > (%s::xid8, %s) limit 1",
+            (existing_cur["last_txid"], existing_cur["last_event"]),
+        ).fetchone()
+    ):
         return []
 
     xmin = _horizon(conn)
@@ -162,7 +169,7 @@ def drain(
     if payload_eq:
         clauses.append("e.payload @> %s::jsonb")
         params.append(json.dumps(payload_eq))
-    passes_over = len(clauses) > 2  # some events in the range are not returned, and the cursor moves past them too
+    passes_over = len(clauses) > 2
     rows = conn.execute(
         f"""
         select {_COLUMNS}
@@ -218,8 +225,14 @@ def record_failure(
         returning attempts, status
         """,
         (
-            consumer, event_id, max_attempts, RETRY_AFTER_SECONDS[0], err, max_attempts,
-            list(RETRY_AFTER_SECONDS), len(RETRY_AFTER_SECONDS),
+            consumer,
+            event_id,
+            max_attempts,
+            RETRY_AFTER_SECONDS[0],
+            err,
+            max_attempts,
+            list(RETRY_AFTER_SECONDS),
+            len(RETRY_AFTER_SECONDS),
         ),
     ).fetchone()
     return int(row["attempts"]), str(row["status"])
@@ -279,9 +292,16 @@ def consume(
         attempts, status = record_failure(conn, consumer, int(e["event_id"]), exc, max_attempts=max_attempts)
         log.error(
             "consumer %s failed on event %s (%s ref=%s space=%s, attempt %d/%d -> %s)",
-            consumer, e["event_id"], e["kind"], e["ref_id"], e["space_id"], attempts, max_attempts, status,
+            consumer,
+            e["event_id"],
+            e["kind"],
+            e["ref_id"],
+            e["space_id"],
+            attempts,
+            max_attempts,
+            status,
             exc_info=exc,
-        )  # fmt: skip
+        )
         if status == "failed" and on_give_up is not None:
             try:
                 with conn.transaction():
@@ -289,7 +309,11 @@ def consume(
             except Exception:
                 log.exception(
                     "consumer %s give-up handler failed on event %s (%s ref=%s space=%s)",
-                    consumer, e["event_id"], e["kind"], e["ref_id"], e["space_id"],
+                    consumer,
+                    e["event_id"],
+                    e["kind"],
+                    e["ref_id"],
+                    e["space_id"],
                 )
 
     handled: list[tuple[dict, bool]] = []
@@ -297,7 +321,7 @@ def consume(
         try:
             with conn.transaction():
                 handle(conn, e)
-        except Exception as exc:  # noqa: BLE001 - recorded, and tried again
+        except Exception as exc:
             failed(e, exc)
         else:
             handled.append((e, is_retry))
@@ -341,7 +365,10 @@ def warn_when_late(conn) -> int:
             (LATE_AFTER_SECONDS,),
         ).fetchone()["pids"]
         log.warning(
-            "%d events have waited up to %d s behind an open transaction (Postgres sessions %s)", late["n"], late["seconds"], pids
+            "%d events have waited up to %d s behind an open transaction (Postgres sessions %s)",
+            late["n"],
+            late["seconds"],
+            pids,
         )
     return late["n"]
 

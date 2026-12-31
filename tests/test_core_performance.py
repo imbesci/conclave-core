@@ -44,7 +44,9 @@ def _fake_jwt(exp: float | None = None, sub: str = "system:serviceaccount:core:e
     return f"{hdr}.{body}.sig"
 
 
-def test_service_auth_k8s_token_review_cache_and_exp_cap(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+def test_service_auth_k8s_token_review_cache_and_exp_cap(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
     monkeypatch.setenv("CONCLAVE_SERVICE_AUTH", "k8s")
     monkeypatch.setenv("CONCLAVE_K8S_TOKEN_CACHE_TTL", "999")
     assert ServiceAuth().k8s_cache_ttl == 60.0
@@ -66,30 +68,25 @@ def test_service_auth_k8s_token_review_cache_and_exp_cap(monkeypatch: pytest.Mon
     assert id1 == id2 == ServiceIdentity("conclave-edge-api", "edge")
     assert len(calls) == 1
 
-    # Different token misses the cache.
     tok2 = _fake_jwt(exp=time.time() + 300, sub="system:serviceaccount:agents:worker")
     auth.verify(f"Bearer {tok2}", None)
     assert len(calls) == 2
 
-    # Clearing cache forces a fresh TokenReview.
     auth.clear_cache()
     auth.verify(f"Bearer {tok1}", None)
     assert len(calls) == 3
 
-    # Rejected tokens are never cached.
     with pytest.raises(ServiceAuthError):
         auth.verify("Bearer bad-token", None)
     with pytest.raises(ServiceAuthError):
         auth.verify("Bearer bad-token", None)
     assert calls.count("bad-token") == 2
 
-    # Already-expiring JWT (remaining <= 1.0s) is not cached.
     expiring_tok = _fake_jwt(exp=time.time() + 0.5)
     auth.verify(f"Bearer {expiring_tok}", None)
     auth.verify(f"Bearer {expiring_tok}", None)
     assert calls.count(expiring_tok) == 2
 
-    # TTL=0 disables caching completely.
     monkeypatch.setenv("CONCLAVE_K8S_TOKEN_CACHE_TTL", "0")
     auth_nocache = ServiceAuth()
     nocache_calls = 0
@@ -104,12 +101,10 @@ def test_service_auth_k8s_token_review_cache_and_exp_cap(monkeypatch: pytest.Mon
     auth_nocache.verify(f"Bearer {tok1}", None)
     assert nocache_calls == 2
 
-    # Projected token file cache serves reads and refreshes on mtime/size change once TTL lapses.
     tok_file = tmp_path / "token"
     tok_file.write_text("first-token\n")
     assert _read_token_file(tok_file) == "first-token"
     tok_file.write_text("second-token-longer\n")
-    # Force cache entry expiry to test stat reload path immediately.
     from conclave_db import service_auth as sa_mod
 
     with sa_mod._FILE_CACHE_LOCK:
@@ -137,7 +132,6 @@ def test_db_readonly_autocommit_and_cte_classification(apps: dict[str, Any]) -> 
             assert conn.autocommit is True
             row = conn.execute("with cte as (select 42 as v) select v from cte").fetchone()
             assert row == {"v": 42}
-        # Autocommit must be restored to False on pool return, even if an error occurred inside readonly().
         with pytest.raises(RuntimeError), db.readonly() as conn:
             assert conn.autocommit is True
             raise RuntimeError("boom")
@@ -152,8 +146,9 @@ def test_db_readonly_autocommit_and_cte_classification(apps: dict[str, Any]) -> 
         db.close()
 
 
-def test_mcp_kit_labeled_tx_pooling_and_guc_isolation(apps: dict[str, Any], monkeypatch: pytest.MonkeyPatch) -> None:
-    # Pin max_size=1 so calls 2 & 3 wait for async _reset_connection and deterministically reuse the same backend PID.
+def test_mcp_kit_labeled_tx_pooling_and_guc_isolation(
+    apps: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
     monkeypatch.setenv("CONCLAVE_STORE_POOL_MAX", "1")
     url = os.environ["CONCLAVE_APP_DB_URL"]
 
@@ -287,14 +282,12 @@ def test_mcp_kit_guard_parallel_and_fail_closed_precedence() -> None:
         )
         reset = auth_context_var.set(AuthenticatedUser(tok))
         try:
-            # 1. All 4 checks (epoch, child task, runtime_config, root task) run concurrently.
             core = ParallelFakeCore()
-            call = await Guard("store1", core).check("query")  # type: ignore[arg-type]
+            call = await Guard("store1", core).check("query")
             assert call.permitted == [1, 2]
             assert core.max_in_flight == 4
             assert core.seen_cfg_max_age == [2.0]
 
-            # 2. Revoked epoch takes precedence over stopped task / disabled tool.
             revoked_core = ParallelFakeCore(
                 epoch_ended=True,
                 end_reason="revocation",
@@ -302,22 +295,21 @@ def test_mcp_kit_guard_parallel_and_fail_closed_precedence() -> None:
                 cfg={"disabled_tools": ["store1.query"]},
             )
             with pytest.raises(PermissionError, match="access changed for this space"):
-                await Guard("store1", revoked_core).check("query")  # type: ignore[arg-type]
+                await Guard("store1", revoked_core).check("query")
 
-            # 3. Stopped root task blocks subagent call.
             stopped_root = ParallelFakeCore(root_status="stopped")
             with pytest.raises(PermissionError, match="access changed or task stopped"):
-                await Guard("store1", stopped_root).check("query")  # type: ignore[arg-type]
+                await Guard("store1", stopped_root).check("query")
 
-            # 4. Disabled tool fails closed.
             disabled_core = ParallelFakeCore(cfg={"disabled_tools": ["store1.query"]})
             with pytest.raises(PermissionError, match="store1.query is disabled"):
-                await Guard("store1", disabled_core).check("query")  # type: ignore[arg-type]
+                await Guard("store1", disabled_core).check("query")
         finally:
             auth_context_var.reset(reset)
 
-        # 5. Actions server forces runtime_config(max_age=0.0) and enforces actions_frozen.
-        act_claims = claims.model_copy(update={"aud": "https://mcp.test/actions", "scope": "actions.send_email"})
+        act_claims = claims.model_copy(
+            update={"aud": "https://mcp.test/actions", "scope": "actions.send_email"}
+        )
         act_tok = _ParsedAccessToken(
             token="raw",
             client_id="agent:research",
@@ -332,7 +324,7 @@ def test_mcp_kit_guard_parallel_and_fail_closed_precedence() -> None:
         try:
             frozen_core = ParallelFakeCore(cfg={"actions_frozen": True})
             with pytest.raises(PermissionError, match="outbound actions are frozen"):
-                await Guard("actions", frozen_core).check("send_email")  # type: ignore[arg-type]
+                await Guard("actions", frozen_core).check("send_email")
             assert frozen_core.seen_cfg_max_age == [0.0]
         finally:
             auth_context_var.reset(reset2)
@@ -419,7 +411,10 @@ def test_telemetry_scrub_text_parity() -> None:
     assert scrub_text("") == ""
     assert scrub_text("ok") == "ok"
     assert scrub_text("clean status message") == "clean status message"
-    assert scrub_text("postgresql://user:s3cr3t@db.internal:5432/app") == "postgresql://user:[REDACTED]@db.internal:5432/app"
+    assert (
+        scrub_text("postgresql://user:s3cr3t@db.internal:5432/app")
+        == "postgresql://user:[REDACTED]@db.internal:5432/app"
+    )
     assert scrub_text("redis://:pw123@cache:6379/0") == "redis://:[REDACTED]@cache:6379/0"
     assert scrub_text("https://hooks.slack.com/webhooks/T00/B00/XXXX") == (
         "https://hooks.slack.com/webhooks/[REDACTED]"
@@ -434,7 +429,10 @@ def test_telemetry_scrub_text_parity() -> None:
     assert "alice@example.com" not in scrub_text("DETAIL:  Key (email)=(alice@example.com) already exists.")
     assert "[REDACTED]" in scrub_text("Failing row contains (secret_payload)")
     assert "secret_payload" not in scrub_text("Failing row contains (secret_payload)")
-    assert scrub_text("err [input_value=topsecret, input_type=str]") == "err [input_value=[REDACTED], input_type=str]"
+    assert (
+        scrub_text("err [input_value=topsecret, input_type=str]")
+        == "err [input_value=[REDACTED], input_type=str]"
+    )
     assert scrub_text("sig=abcdef123456") == "sig=[REDACTED]"
     assert scrub_text("xoxb-1234567890") == "[REDACTED]"
     assert scrub_text("Bearer abcdefghijkl1234") == "[REDACTED]"
@@ -450,19 +448,29 @@ def test_json_safety_validation_parity(apps: dict[str, Any]) -> None:
     assert _validate_json_tree({"a": float("nan")}, check_strings=False) is not None
 
     s = apps["session"]
-    # Escaped NUL and lone surrogate still rejected by middleware even with clean ASCII fast path.
-    r_nul = s.post("/v1/groups", content=b'{"group_id":"g_x","display_name":"a\\u0000b"}', headers={"content-type": "application/json"})
+    r_nul = s.post(
+        "/v1/groups",
+        content=b'{"group_id":"g_x","display_name":"a\\u0000b"}',
+        headers={"content-type": "application/json"},
+    )
     assert r_nul.status_code == 400
-    r_surr = s.post("/v1/groups", content=b'{"group_id":"g_x","display_name":"\\ud800"}', headers={"content-type": "application/json"})
+    r_surr = s.post(
+        "/v1/groups",
+        content=b'{"group_id":"g_x","display_name":"\\ud800"}',
+        headers={"content-type": "application/json"},
+    )
     assert r_surr.status_code == 400
-    # Raw UTF-8 surrogate bytes (0xED 0xA0 0x80 decoded via surrogatepass by json.loads) must also return 400.
     r_raw_surr = s.post(
         "/v1/groups",
         content=b'{"group_id":"g_x","display_name":"a\xed\xa0\x80b"}',
         headers={"content-type": "application/json"},
     )
     assert r_raw_surr.status_code == 400
-    r_nan = s.post("/v1/groups", content=b'{"group_id":"g_x","display_name":NaN}', headers={"content-type": "application/json"})
+    r_nan = s.post(
+        "/v1/groups",
+        content=b'{"group_id":"g_x","display_name":NaN}',
+        headers={"content-type": "application/json"},
+    )
     assert r_nan.status_code == 400
 
 
@@ -473,7 +481,12 @@ def test_sandbox_scopes_batch_check(apps: dict[str, Any]) -> None:
     alice = cf.principal("alice", groups=[g])
     bob = cf.principal("bob", groups=[g])
     role = cf.uid("sbx_lead")
-    ok(s.post("/v1/agent-definitions", json={"role": role, "version": 1, "tools": ["sandbox.*"], "description": "t"}))
+    ok(
+        s.post(
+            "/v1/agent-definitions",
+            json={"role": role, "version": 1, "tools": ["sandbox.*"], "description": "t"},
+        )
+    )
 
     personal_sp = f"personal_{alice}"
     private_sp = cf.space(alice, members=[bob], name="Batch Room")
@@ -481,11 +494,9 @@ def test_sandbox_scopes_batch_check(apps: dict[str, Any]) -> None:
     t_personal = cf.task(personal_sp, alice, role=role)
     t_sub = ok(s.post("/v1/tasks", json={"agent_role": role, "parent_task_id": t_personal["task_id"]}))
     t_private = cf.task(private_sp, alice, role=role)
-    # Create a chat thread in private room so thread_root_id exists.
     msg = ok(s.post(f"/v1/spaces/{private_sp}/messages", json={"author": alice, "body": {"text": "root"}}))
     thread_root_id = msg["message_id"]
 
-    # Revoke bob from private_sp so epoch 1 ends with end_reason='revocation'.
     ok(s.delete(f"/v1/spaces/{private_sp}/members/{bob}", params={"actor": alice}))
 
     res = ok(
@@ -493,44 +504,37 @@ def test_sandbox_scopes_batch_check(apps: dict[str, Any]) -> None:
             "/v1/sandbox-scopes/check",
             json={
                 "scopes": [
-                    # 1. Running run scope
                     {
                         "session_kind": "run",
                         "space_id": personal_sp,
                         "epoch": t_personal["epoch"],
                         "owner_task_id": t_personal["task_id"],
                     },
-                    # 2. Stopped/missing run scope
                     {
                         "session_kind": "run",
                         "space_id": personal_sp,
                         "epoch": t_personal["epoch"],
                         "owner_task_id": "t_does_not_exist",
                     },
-                    # 3. Current personal conversation scope
                     {"session_kind": "conversation", "space_id": personal_sp, "epoch": t_personal["epoch"]},
-                    # 4. Revoked private conversation scope (epoch 1)
                     {
                         "session_kind": "conversation",
                         "space_id": private_sp,
                         "epoch": t_private["epoch"],
                         "thread_root_id": thread_root_id,
                     },
-                    # 5. Current private conversation scope with existing thread (epoch 2)
                     {
                         "session_kind": "conversation",
                         "space_id": private_sp,
                         "epoch": t_private["epoch"] + 1,
                         "thread_root_id": thread_root_id,
                     },
-                    # 6. Current private conversation scope with missing thread
                     {
                         "session_kind": "conversation",
                         "space_id": private_sp,
                         "epoch": t_private["epoch"] + 1,
                         "thread_root_id": "m_missing_thread",
                     },
-                    # 7. Subagent scope tied to running personal task
                     {
                         "session_kind": "sub",
                         "space_id": personal_sp,
@@ -575,7 +579,7 @@ def test_core_client_keeps_separate_clients_across_concurrent_event_loops() -> N
 
         try:
             asyncio.run(_run())
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:
             errors.append(exc)
 
     t1 = threading.Thread(target=_worker)
@@ -606,7 +610,6 @@ def test_external_events_deduplicate_by_idempotency_key(apps: dict[str, Any]) ->
     )
     assert r1.status_code == 202 and r1.json()["recorded"] == 1
 
-    # Exact replay with same idempotency_key is ignored
     r2 = s.post(
         "/v1/events",
         json={
@@ -623,7 +626,6 @@ def test_external_events_deduplicate_by_idempotency_key(apps: dict[str, Any]) ->
     )
     assert r2.status_code == 202 and r2.json()["recorded"] == 0
 
-    # Later cursor_version with same note/digest (e.g. A->B->A edit) is NOT swallowed
     r3 = s.post(
         "/v1/events",
         json={
@@ -668,7 +670,7 @@ def test_database_readonly_does_not_mask_error_when_connection_closes() -> None:
             yield _FakeConn()
 
     fake_db = object.__new__(Database)
-    fake_db.pool = _FakePool()  # type: ignore[assignment]
+    fake_db.pool = _FakePool()
 
     with pytest.raises(ValueError, match="original admin shutdown"), fake_db.readonly() as conn:
         conn.closed = True

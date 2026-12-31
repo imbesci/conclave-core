@@ -16,7 +16,9 @@ def _tag() -> str:
 
 
 def _seed_group(s, gid: str) -> None:
-    s.post("/v1/groups", json={"group_id": gid, "display_name": gid, "allow_release": True}).raise_for_status()
+    s.post(
+        "/v1/groups", json={"group_id": gid, "display_name": gid, "allow_release": True}
+    ).raise_for_status()
 
 
 def _seed_user(s, pid: str, name: str, *, groups: list[str] | None = None) -> None:
@@ -46,7 +48,6 @@ def test_review_comments_on_refuses_prejoin_and_restricted_source_and_inherits_l
     lbl_div = _intern_label(p, [g_div])
     lbl_sec = _intern_label(p, [g_sec])
 
-    # (a) Private room: pre-join PDF passed as comments_on -> 403, zero agent_launch
     room = s.post(
         "/v1/spaces",
         json={"kind": "private", "name": f"Review Leak Room {t}", "created_by": alice, "members": [alice]},
@@ -98,7 +99,9 @@ def test_review_comments_on_refuses_prejoin_and_restricted_source_and_inherits_l
             "content": "# Overview\nDraft text for review.\n",
         },
     )
-    assert r_pre.status_code == 403, f"Expected 403 for pre-join comments_on, got {r_pre.status_code}: {r_pre.text}"
+    assert r_pre.status_code == 403, (
+        f"Expected 403 for pre-join comments_on, got {r_pre.status_code}: {r_pre.text}"
+    )
     with _tx() as conn:
         leaked = conn.execute(
             "select 1 from agent_launch where space_id = %s and prompt like %s",
@@ -106,7 +109,6 @@ def test_review_comments_on_refuses_prejoin_and_restricted_source_and_inherits_l
         ).fetchone()
     assert leaked is None
 
-    # (b) Division room: restricted-label PDF (lbl_sec, unreadable by Bob) passed as comments_on -> 403
     div = s.post(
         "/v1/spaces",
         json={
@@ -172,9 +174,10 @@ def test_review_comments_on_refuses_prejoin_and_restricted_source_and_inherits_l
             "content": "# Notes\nDivision draft.\n",
         },
     )
-    assert r_sec.status_code == 403, f"Expected 403 for restricted comments_on, got {r_sec.status_code}: {r_sec.text}"
+    assert r_sec.status_code == 403, (
+        f"Expected 403 for restricted comments_on, got {r_sec.status_code}: {r_sec.text}"
+    )
 
-    # Positive check: room-visible PDF (lbl_div) succeeds and inherits lbl_div onto artifact_review.
     r_ok = s.post(
         f"/v1/spaces/{div}/artifacts/{div_doc}/reviews",
         json={

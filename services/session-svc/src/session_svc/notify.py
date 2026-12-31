@@ -13,7 +13,7 @@ from .live import hub
 
 Severity = Literal["info", "action", "alert"]
 
-GROUP_HOURS = 6  # a burst stops growing after this, so tomorrow's comments are a new notification
+GROUP_HOURS = 6
 GROUP_ITEMS = 50
 
 
@@ -46,9 +46,21 @@ def notify(
     """
     return list(
         _tell(
-            conn, recipients, kind=kind, title=title, body=body, link=link, severity=severity, space_id=space_id,
-            epoch=epoch, label_ids=label_ids, source=source, dedupe_key=dedupe_key, safe_title=safe_title,
-            group_key=group_key, group_title=group_title,
+            conn,
+            recipients,
+            kind=kind,
+            title=title,
+            body=body,
+            link=link,
+            severity=severity,
+            space_id=space_id,
+            epoch=epoch,
+            label_ids=label_ids,
+            source=source,
+            dedupe_key=dedupe_key,
+            safe_title=safe_title,
+            group_key=group_key,
+            group_title=group_title,
         )
     )
 
@@ -61,7 +73,8 @@ def notify_one(conn, principal_id: str, *, dedupe_key: str | None = None, **what
     if principal_id in told or not dedupe_key:
         return told.get(principal_id)
     row = conn.execute(
-        "select notification_id from notification where principal_id = %s and dedupe_key = %s", (principal_id, dedupe_key)
+        "select notification_id from notification where principal_id = %s and dedupe_key = %s",
+        (principal_id, dedupe_key),
     ).fetchone()
     return row["notification_id"] if row else None
 
@@ -113,7 +126,9 @@ def _tell(
                    where m.space_id = %s and m.principal_id = %s""",
                 (space_id, pid),
             ).fetchone()
-            if not member or (member["kind"] == "private" and epoch is not None and epoch < member["joined_epoch"]):
+            if not member or (
+                member["kind"] == "private" and epoch is not None and epoch < member["joined_epoch"]
+            ):
                 continue
         readable = not labels or set(labels) <= viewer_permitted(conn, pid)
         if not readable:
@@ -121,8 +136,18 @@ def _tell(
         kept_body = body[:2000] if readable else ""
         grown = (
             _add_to_group(
-                conn, pid, group_key, group_title, title=title, safe_title=safe_title, body=kept_body, link=link,
-                epoch=epoch, labels=labels, source=source or {}, dedupe_key=dedupe_key,
+                conn,
+                pid,
+                group_key,
+                group_title,
+                title=title,
+                safe_title=safe_title,
+                body=kept_body,
+                link=link,
+                epoch=epoch,
+                labels=labels,
+                source=source or {},
+                dedupe_key=dedupe_key,
             )
             if group_key and severity != "alert"
             else None
@@ -162,8 +187,19 @@ def _tell(
 
 
 def _add_to_group(
-    conn, pid: str, group_key: str, group_title: str, *, title: str, safe_title: str, body: str, link: str,
-    epoch: int | None, labels: list[int], source: dict[str, Any], dedupe_key: str | None,
+    conn,
+    pid: str,
+    group_key: str,
+    group_title: str,
+    *,
+    title: str,
+    safe_title: str,
+    body: str,
+    link: str,
+    epoch: int | None,
+    labels: list[int],
+    source: dict[str, Any],
+    dedupe_key: str | None,
 ) -> str | None:
     """Count one more thing on the person's unread notification for this group while it hasn't been fanned out yet, and
     say which notification that is. None when there is none to add to, so grouping folds bursts before delivery without
@@ -181,7 +217,11 @@ def _add_to_group(
     if dedupe_key and (dedupe_key == row["dedupe_key"] or dedupe_key in seen):
         return row["notification_id"]
     n = row["group_count"] + 1
-    merged = {**row["source"], **source, "grouped": (seen + ([dedupe_key] if dedupe_key else []))[-GROUP_ITEMS:]}
+    merged = {
+        **row["source"],
+        **source,
+        "grouped": (seen + ([dedupe_key] if dedupe_key else []))[-GROUP_ITEMS:],
+    }
     conn.execute(
         """update notification set group_count = %s, title = %s, safe_title = %s, body = %s, link = %s, label_ids = %s,
                   source = %s, epoch = least(epoch, %s), updated_at = now() where notification_id = %s""",

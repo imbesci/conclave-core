@@ -92,7 +92,13 @@ from .workflows_api import build_workflows_router
 async def _lifespan(_app):
     conn_cls = IamConnection if os.environ.get("CONCLAVE_APP_DB_IAM") == "1" else psycopg.Connection
     hub.start_pg_listener(lambda: conn_cls.connect(db.url, autocommit=True))
-    alive = {"connect_timeout": 5, "keepalives_idle": 5, "keepalives_interval": 5, "keepalives_count": 2, "tcp_user_timeout": 10000}
+    alive = {
+        "connect_timeout": 5,
+        "keepalives_idle": 5,
+        "keepalives_interval": 5,
+        "keepalives_count": 2,
+        "tcp_user_timeout": 10000,
+    }
     watch.start(lambda: conn_cls.connect(db.url, autocommit=True, **alive))
     jobs = JobLoop(db)
     jobs.start()
@@ -104,7 +110,6 @@ async def _lifespan(_app):
         hub.stop()
 
 
-# Initialize app & OTel instrumentation BEFORE opening the DB pool so connection #1 is also instrumented.
 app = create_app("session-svc", ready=lambda: db.check(), lifespan=_lifespan)
 db = Database()
 
@@ -126,11 +131,10 @@ class _ApprovalContextMiddleware:
         inner_receive = receive
         method = str(scope.get("method") or "").upper()
         path = str(scope.get("path") or "")
-        # Buffer request body whenever approval verification headers are supplied on task tool calls (including /v1/bus-events/emit).
-        # Pass 3 #7: Always inspect regardless of Content-Type, decode via json.loads(bytes) (supporting UTF-8/16/32),
-        # and fail closed if the body exceeds 2 MB or is non-empty and unparseable / not a JSON object!
-        if approval_id and method in ("POST", "PUT", "PATCH", "DELETE") and (
-            path.startswith("/v1/tasks/") or path == "/v1/bus-events/emit"
+        if (
+            approval_id
+            and method in ("POST", "PUT", "PATCH", "DELETE")
+            and (path.startswith("/v1/tasks/") or path == "/v1/bus-events/emit")
         ):
             chunks: list[bytes] = []
             total = 0
@@ -252,5 +256,7 @@ app.include_router(build_tool_catalog_router(db))
 async def _database_refused(_request, exc: psycopg.DatabaseError):
     """A closed room refuses writes in the database itself (migration 0034). Any other database error is still a 500."""
     if exc.sqlstate == "CL001":
-        return JSONResponse({"detail": "This room is closed, so nothing in it can be changed."}, status_code=409)
+        return JSONResponse(
+            {"detail": "This room is closed, so nothing in it can be changed."}, status_code=409
+        )
     raise exc

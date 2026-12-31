@@ -15,7 +15,6 @@ from .compliance import expire_wall_crossings
 from .helpers import LEFT_BY_UNFINISHED_CHILD, _context_label_set, _space, _task
 from .viewer_access import thread_root_visible
 
-# High enough that a long run keeps every source: the list is sorted by server, so a low cap silently drops whole servers.
 MAX_TASK_SOURCES = 300
 
 
@@ -51,12 +50,14 @@ def _task_sources(conn, root_task_id: str) -> list[dict]:
         if ev.get("title"):
             item["title"] = str(ev["title"])[:140]
         if r["server"] == "store1" and isinstance(ev.get("query"), dict):
-            item["widget"] = True  # it can be put on somebody's Home page (`widget_making`)
+            item["widget"] = True
         out.append(item)
     return out
 
 
-_ALLOWED_CITATION_SERVERS = frozenset({"store1", "docs", "room_files", "memory", "crm", "sandbox", "artifacts", "grids", "conclave"})
+_ALLOWED_CITATION_SERVERS = frozenset(
+    {"store1", "docs", "room_files", "memory", "crm", "sandbox", "artifacts", "grids", "conclave"}
+)
 
 
 def _validate_citation_params(server: str, object_ref: str) -> tuple[str, str]:
@@ -103,7 +104,6 @@ def _load_citation_evidence(
             if not msg or not msg.get("task_id"):
                 raise HTTPException(404, "citation not found")
             t = conn.execute("select * from task where task_id = %s", (msg["task_id"],)).fetchone()
-            # H3: Shared or redirected messages MUST NOT expose another space's task tree reads or artifacts!
             if not t or t["space_id"] != msg["space_id"]:
                 raise HTTPException(404, "citation not found")
             root_task_id = t["root_task_id"]
@@ -129,7 +129,6 @@ def _load_citation_evidence(
             (space_id, viewer),
         ).fetchone()
         min_epoch = int(mem["joined_epoch"]) if (mem and space["kind"] == "private") else 0
-        # Single Compliance rule: division rooms or explicitly submitted releases / compliance approvals only.
         allow_comp_override = (not mem) and compliance_may_see_space_item(
             conn,
             space,
@@ -149,12 +148,14 @@ def _load_citation_evidence(
         elif not mem or (target_epoch or 0) < min_epoch:
             raise HTTPException(404, "citation not found")
 
-        # C3: A reply or task inside a pre-join or restricted-label thread stays hidden.
         if not allow_comp_override and not thread_root_visible(conn, space, min_epoch, mine, thread_root_id):
             raise HTTPException(404, "citation not found")
 
-        # H2: On message_id path, viewer must ALSO be entitled to read the message's own label set!
-        if msg_label_ids is not None and not allow_comp_override and not label_set_readable(msg_label_ids, mine):
+        if (
+            msg_label_ids is not None
+            and not allow_comp_override
+            and not label_set_readable(msg_label_ids, mine)
+        ):
             raise HTTPException(404, "citation not found")
 
         rows = conn.execute(
@@ -169,8 +170,6 @@ def _load_citation_evidence(
         if not rows:
             raise HTTPException(404, "citation not found")
 
-        # Live entitlement re-check: viewer must STILL be permitted to read every label on this source
-        # (and for sandbox cells, every label in the task tree's context since sandbox outputs carry the union).
         required_labels = {r["label_id"] for r in rows}
         if srv == "sandbox":
             required_labels |= set(_context_label_set(conn, {"root_task_id": root_task_id}))
@@ -184,8 +183,6 @@ def _load_citation_evidence(
                 evidence = dict(ev)
                 break
 
-        # P1-H2 / B4: Never reveal quoted evidence from ANY unpromoted (pre-join), deleted, or unclassified
-        # room source (files/artifacts, chunks, memories, messages, grids, monitors, or cross-room conclave citations)!
         if not allow_comp_override:
             from .viewer_access import message_visible_in_scope
 
@@ -195,7 +192,9 @@ def _load_citation_evidence(
             ev_from_space = evidence.get("from_space")
             if isinstance(ev_from_space, str) and ev_from_space.strip() and ev_from_space.strip() != space_id:
                 src_space_id = ev_from_space.strip()
-                src_space = conn.execute("select * from space where space_id = %s", (src_space_id,)).fetchone()
+                src_space = conn.execute(
+                    "select * from space where space_id = %s", (src_space_id,)
+                ).fetchone()
                 if not src_space:
                     raise HTTPException(404, "citation not found")
                 src_mem = conn.execute(
@@ -207,7 +206,17 @@ def _load_citation_evidence(
                 src_min_epoch = int(src_mem["joined_epoch"]) if src_space["kind"] == "private" else 0
 
             _IN_ROOM_SERVERS = frozenset(
-                {"room_files", "memory", "grids", "conclave", "history", "artifacts", "diagrams", "scenarios", "monitors"}
+                {
+                    "room_files",
+                    "memory",
+                    "grids",
+                    "conclave",
+                    "history",
+                    "artifacts",
+                    "diagrams",
+                    "scenarios",
+                    "monitors",
+                }
             )
             base_ref = (ref or "").split("#", 1)[0].split(":", 1)[0].strip()
             referenced_art_ids: set[str] = set()
@@ -242,7 +251,6 @@ def _load_citation_evidence(
                 ("grid_id", referenced_grid_ids),
                 ("monitor_id", referenced_mon_ids),
             ]
-            # Only resolve chunk_id against room-local space_file_chunk for in-room servers (not external `docs` store!).
             if srv in _IN_ROOM_SERVERS:
                 ev_buckets.append(("chunk_id", referenced_chunk_ids))
             for key, bucket in ev_buckets:
@@ -250,7 +258,6 @@ def _load_citation_evidence(
                 if isinstance(val, str) and val.strip():
                     bucket.add(val.strip())
 
-            # For server='conclave' / 'history', extract any room object IDs from compound refs.
             if srv in ("conclave", "history"):
                 for part in (ref or "").replace(":", " ").replace("/", " ").replace("#", " ").split():
                     if part.startswith("art_"):
@@ -288,7 +295,9 @@ def _load_citation_evidence(
                     a = by_aid.get(aid)
                     if not a or a.get("deleted_at") is not None:
                         raise HTTPException(404, "citation not found")
-                    if (a.get("classification_state") or "ready") != "ready" and a.get("uploaded_by") != viewer:
+                    if (a.get("classification_state") or "ready") != "ready" and a.get(
+                        "uploaded_by"
+                    ) != viewer:
                         raise HTTPException(404, "citation not found")
                     if int(a["epoch"]) < src_min_epoch or not label_set_readable(a["label_ids"], mine):
                         raise HTTPException(404, "citation not found")
@@ -296,7 +305,6 @@ def _load_citation_evidence(
             if referenced_mem_ids:
                 from .memory_engine import can_viewer_read_memory
 
-                # Also reject private_to_owner memory citations for anyone other than the owner.
                 priv_owner = evidence.get("private_to_owner")
                 if priv_owner and priv_owner != viewer:
                     raise HTTPException(404, "citation not found")
@@ -311,8 +319,6 @@ def _load_citation_evidence(
                         conn, m, viewer, space=src_space, min_epoch=src_min_epoch, mine=mine
                     ):
                         raise HTTPException(404, "citation not found")
-                # C3: Personal/session/shared read_log evidence stores only metadata+hash (zero plaintext in WORM),
-                # so hydrate title/body live from the authorized memory row (or accepted share copy) for the viewer.
                 if srv == "memory" and ref in by_mid:
                     lm = by_mid[ref]
                     hyd_title = lm.get("title") or ""
@@ -349,13 +355,9 @@ def _load_citation_evidence(
             ).fetchone()
             src_task_ep = int(src_task_ep_row["epoch"]) if src_task_ep_row else 0
 
-            # R3-H2: Sandbox Python cell evidence (stdout/code/inputs) from a pre-join task may contain
-            # text from pre-join room files and carries no artifact_id — block when task predates viewer join!
             if srv == "sandbox" and min_epoch > 0 and src_task_ep < min_epoch:
                 raise HTTPException(404, "citation not found")
 
-            # R3-M-c: Grid citations snapshot answers at read time, including rows later deleted before promotion —
-            # block ANY grid citation from a task that predates the viewer's join epoch!
             if srv == "grids" and src_min_epoch > 0 and src_task_ep < src_min_epoch:
                 raise HTTPException(404, "citation not found")
 
@@ -367,7 +369,11 @@ def _load_citation_evidence(
                 by_gid = {g["grid_id"]: g for g in src_grids}
                 for gid in referenced_grid_ids:
                     g = by_gid.get(gid)
-                    if not g or int(g["epoch"]) < src_min_epoch or not label_set_readable(g["label_ids"], mine):
+                    if (
+                        not g
+                        or int(g["epoch"]) < src_min_epoch
+                        or not label_set_readable(g["label_ids"], mine)
+                    ):
                         raise HTTPException(404, "citation not found")
                     if src_min_epoch > 0 and src_task_ep < src_min_epoch:
                         raise HTTPException(404, "citation not found")
@@ -392,14 +398,32 @@ def _load_citation_evidence(
                 by_mon = {m["monitor_id"]: m for m in src_mons}
                 for mon_id in referenced_mon_ids:
                     m = by_mon.get(mon_id)
-                    if not m or int(m["epoch"]) < src_min_epoch or not label_set_readable(m["label_ids"], mine):
+                    if (
+                        not m
+                        or int(m["epoch"]) < src_min_epoch
+                        or not label_set_readable(m["label_ids"], mine)
+                    ):
                         raise HTTPException(404, "citation not found")
 
-            # Fail closed for any room-local server whose object_ref could not be resolved to a visible live object
-            # when the citation came from an earlier (pre-join) task epoch!
-            _IN_ROOM_SERVERS = frozenset({"room_files", "memory", "grids", "conclave", "history", "artifacts", "diagrams", "scenarios", "monitors"})
+            _IN_ROOM_SERVERS = frozenset(
+                {
+                    "room_files",
+                    "memory",
+                    "grids",
+                    "conclave",
+                    "history",
+                    "artifacts",
+                    "diagrams",
+                    "scenarios",
+                    "monitors",
+                }
+            )
             resolved = (
-                referenced_art_ids or referenced_mem_ids or referenced_grid_ids or referenced_msg_ids or referenced_mon_ids
+                referenced_art_ids
+                or referenced_mem_ids
+                or referenced_grid_ids
+                or referenced_msg_ids
+                or referenced_mon_ids
             )
             if srv in _IN_ROOM_SERVERS and not resolved and src_task_ep < min_epoch:
                 raise HTTPException(404, "citation not found")
@@ -409,7 +433,9 @@ def _load_citation_evidence(
         if srv == "sandbox" or evidence.get("artifact_id"):
             tids = [
                 r["task_id"]
-                for r in conn.execute("select task_id from task where root_task_id = %s", (root_task_id,)).fetchall()
+                for r in conn.execute(
+                    "select task_id from task where root_task_id = %s", (root_task_id,)
+                ).fetchall()
             ]
             arts = conn.execute(
                 f"""select a.artifact_id, a.name, a.kind, a.size_bytes, a.label_ids, a.epoch, a.space_id, a.created_at
@@ -482,7 +508,6 @@ def build_citations_router(db: Database) -> APIRouter:
     ) -> dict:
         """Query-parameter citation lookup (C1: immune to URL path-traversal/normalization)."""
         return _load_citation_evidence(db, server, object_ref, viewer, message_id=message_id, task_id=task_id)
-
 
     @router.get("/v1/citations/{server}/{object_ref:path}")
     def get_citation_evidence(

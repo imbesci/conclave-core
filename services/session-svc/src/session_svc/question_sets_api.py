@@ -29,7 +29,7 @@ class SetIn(BaseModel):
     name: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=120)]
     description: Annotated[str, StringConstraints(strip_whitespace=True, max_length=400)] = ""
     questions: list[Question] = Field(min_length=1, max_length=MAX_COLUMNS)
-    space_id: str | None = Field(default=None, max_length=120)  # share with this space, or null to keep it private
+    space_id: str | None = Field(default=None, max_length=120)
 
 
 def set_labels(conn, set_ids: list[str], reader: Reader) -> list[int]:
@@ -82,7 +82,9 @@ def _where_kept(conn, body: SetIn) -> tuple[int | None, list[int]]:
         return None, dlp_lids
     from .viewer_access import room_scope
 
-    space, _min_epoch, _mine = room_scope(conn, body.space_id, body.actor, not_member_detail="You're not in that space.")
+    space, _min_epoch, _mine = room_scope(
+        conn, body.space_id, body.actor, not_member_detail="You're not in that space."
+    )
     labels = _division_upload_labels(conn, space)
     if labels and not label_set_readable(labels, viewer_permitted(conn, body.actor)):
         raise HTTPException(403, "You don't have the access this space's files need.")
@@ -134,7 +136,17 @@ def build_question_sets_router(db: Database) -> APIRouter:
                    order by q.updated_at desc limit 200""",
                 {"me": viewer, "labels": sorted(viewer_permitted(conn, viewer))},
             ).fetchall()
-            starters = [{**s, "space_id": None, "space_name": None, "owner_name": None, "mine": False, "starter": True} for s in STARTER_SETS]
+            starters = [
+                {
+                    **s,
+                    "space_id": None,
+                    "space_name": None,
+                    "owner_name": None,
+                    "mine": False,
+                    "starter": True,
+                }
+                for s in STARTER_SETS
+            ]
             return [_shown(r, viewer) for r in rows] + starters
 
     @router.post("/v1/question-sets", status_code=201)
@@ -147,16 +159,27 @@ def build_question_sets_router(db: Database) -> APIRouter:
             if not is_feature_enabled(conn, "data_rooms", body.actor, space_id=body.space_id):
                 raise HTTPException(403, "Data rooms are disabled by feature flag policy.")
             epoch, labels = _where_kept(conn, body)
-            n = conn.execute("select count(*)::int as n from question_set where owner_id = %s", (body.actor,)).fetchone()["n"]
+            n = conn.execute(
+                "select count(*)::int as n from question_set where owner_id = %s", (body.actor,)
+            ).fetchone()["n"]
             if n >= MAX_SETS_PER_PERSON:
-                raise HTTPException(409, f"You can keep up to {MAX_SETS_PER_PERSON} question sets. Delete one first.")
+                raise HTTPException(
+                    409, f"You can keep up to {MAX_SETS_PER_PERSON} question sets. Delete one first."
+                )
             conn.execute("select set_config('conclave.actor', %s, true)", (body.actor,))
             row = conn.execute(
                 """insert into question_set (set_id, owner_id, space_id, epoch, label_ids, name, description, questions, updated_by)
                    values (%s, %s, %s, %s, %s, %s, %s, %s, %s) returning *""",
                 (
-                    new_id("qst"), body.actor, body.space_id, epoch, labels, body.name, body.description,
-                    json.dumps([q.model_dump() for q in body.questions]), body.actor,
+                    new_id("qst"),
+                    body.actor,
+                    body.space_id,
+                    epoch,
+                    labels,
+                    body.name,
+                    body.description,
+                    json.dumps([q.model_dump() for q in body.questions]),
+                    body.actor,
                 ),
             ).fetchone()
             return _shown(row, body.actor)
@@ -179,14 +202,22 @@ def build_question_sets_router(db: Database) -> APIRouter:
             old = _own(conn, set_id, body.actor)
             epoch, labels = _where_kept(conn, body)
             if not set(old["label_ids"]) <= set(labels):
-                raise HTTPException(409, "This set belongs to its space. Save a copy to use it somewhere else.")
+                raise HTTPException(
+                    409, "This set belongs to its space. Save a copy to use it somewhere else."
+                )
             conn.execute("select set_config('conclave.actor', %s, true)", (body.actor,))
             row = conn.execute(
                 """update question_set set space_id = %s, epoch = %s, label_ids = %s, name = %s, description = %s,
                           questions = %s, updated_by = %s, updated_at = now() where set_id = %s returning *""",
                 (
-                    body.space_id, epoch, labels, body.name, body.description,
-                    json.dumps([q.model_dump() for q in body.questions]), body.actor, set_id,
+                    body.space_id,
+                    epoch,
+                    labels,
+                    body.name,
+                    body.description,
+                    json.dumps([q.model_dump() for q in body.questions]),
+                    body.actor,
+                    set_id,
                 ),
             ).fetchone()
             return _shown(row, body.actor)

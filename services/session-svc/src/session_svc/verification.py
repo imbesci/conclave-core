@@ -71,6 +71,8 @@ def has_failed_batches(conn, check_id: str) -> bool:
             (check_id, _BATCH_FAILED_NOTE),
         ).fetchone()
     )
+
+
 RULE_BUDGET_SECONDS = 5.0
 _STRUCTURED = {"sql_row", "sql_aggregate", "crm_note"}
 
@@ -94,7 +96,16 @@ RESULT_SCHEMA: dict[str, Any] = {
                 "additionalProperties": False,
                 "properties": {
                     "n": {"type": "integer"},
-                    "verdict": {"type": "string", "enum": ["supported", "calculated", "partly_supported", "not_supported", "couldnt_check"]},
+                    "verdict": {
+                        "type": "string",
+                        "enum": [
+                            "supported",
+                            "calculated",
+                            "partly_supported",
+                            "not_supported",
+                            "couldnt_check",
+                        ],
+                    },
                     "reason": {"type": "string", "description": "One short plain sentence"},
                     "sources": {
                         "type": "array",
@@ -125,7 +136,10 @@ RESULT_SCHEMA: dict[str, Any] = {
                                         "additionalProperties": False,
                                         "properties": {
                                             "name": {"type": "string", "description": "One lowercase word"},
-                                            "value": {"type": "string", "description": "As written, e.g. $344M"},
+                                            "value": {
+                                                "type": "string",
+                                                "description": "As written, e.g. $344M",
+                                            },
                                             **_EVIDENCE_PROPS,
                                         },
                                     },
@@ -138,9 +152,6 @@ RESULT_SCHEMA: dict[str, Any] = {
         }
     },
 }
-
-
-# ---------------------------------------------------------------- settings
 
 
 def _verification_enabled_for_space(conn, space_id: str, principal_id: str | None = None) -> bool:
@@ -162,7 +173,9 @@ def _verification_enabled_for_space(conn, space_id: str, principal_id: str | Non
 
 def room_modes(conn, space_id: str, *, principal_id: str | None = None) -> dict[str, Mode]:
     """The room's own setting, the firm's minimum, and the stricter of the two, which is what applies."""
-    row = conn.execute("select verification_mode as mode from space where space_id = %s", (space_id,)).fetchone()
+    row = conn.execute(
+        "select verification_mode as mode from space where space_id = %s", (space_id,)
+    ).fetchone()
     mode: Mode = row["mode"] if row else "off"
     floor: Mode = latest_platform_config(conn).get("verification_floor") or "off"
     if not _verification_enabled_for_space(conn, space_id, principal_id):
@@ -174,20 +187,28 @@ def text_digest(text: str) -> str:
     return "sha256:" + hashlib.sha256(text.encode("utf-8", "surrogatepass")).hexdigest()
 
 
-# ---------------------------------------------------------------- starting a check
-
-
 def current_check(conn, kind: str, subject_id: str, *, lock: bool = False) -> dict | None:
     return conn.execute(
-        "select * from content_check where subject_kind = %s and subject_id = %s and current" + (" for update" if lock else ""),
+        "select * from content_check where subject_kind = %s and subject_id = %s and current"
+        + (" for update" if lock else ""),
         (kind, subject_id),
     ).fetchone()
 
 
 def start_check(
-    conn, *, kind: str, subject_id: str, space_id: str, epoch: int, label_ids: Iterable[int], sha: str,
-    root_task_id: str | None, requested_by: str | None, required: bool = False, again: bool = False,
-) -> dict:  # fmt: skip
+    conn,
+    *,
+    kind: str,
+    subject_id: str,
+    space_id: str,
+    epoch: int,
+    label_ids: Iterable[int],
+    sha: str,
+    root_task_id: str | None,
+    requested_by: str | None,
+    required: bool = False,
+    again: bool = False,
+) -> dict:
     """The check of exactly this content: the existing one, or a new one that replaces a check of older content.
 
     ``again`` replaces a finished check too. A check still running is never restarted.
@@ -232,10 +253,18 @@ def start_check(
            values (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
            on conflict (subject_kind, subject_id) where current do nothing returning *""",
         (
-            new_id("chk"), kind, subject_id, space_id, eff_epoch, eff_labels, sha, root_task_id, requested_by,
+            new_id("chk"),
+            kind,
+            subject_id,
+            space_id,
+            eff_epoch,
+            eff_labels,
+            sha,
+            root_task_id,
+            requested_by,
             required or bool(cur and cur["required"]),
         ),
-    ).fetchone()  # fmt: skip
+    ).fetchone()
     return row or current_check(conn, kind, subject_id)
 
 
@@ -244,7 +273,12 @@ def message_run(conn, msg: dict) -> dict | None:
     if msg["kind"] != "agent" or not msg["task_id"] or msg["body"].get("released"):
         return None
     task = conn.execute("select * from task where task_id = %s", (msg["task_id"],)).fetchone()
-    if not task or task["space_id"] != msg["space_id"] or task["status"] != "done" or not message_text(msg).strip():
+    if (
+        not task
+        or task["space_id"] != msg["space_id"]
+        or task["status"] != "done"
+        or not message_text(msg).strip()
+    ):
         return None
     return task
 
@@ -256,10 +290,17 @@ def message_text(msg: dict) -> str:
 
 def check_message(conn, msg: dict, task: dict, *, requested_by: str, again: bool = False) -> dict:
     return start_check(
-        conn, kind="message", subject_id=msg["message_id"], space_id=msg["space_id"], epoch=msg["epoch"],
-        label_ids=msg["label_ids"] or [], sha=text_digest(message_text(msg)), root_task_id=task["root_task_id"],
-        requested_by=requested_by, again=again,
-    )  # fmt: skip
+        conn,
+        kind="message",
+        subject_id=msg["message_id"],
+        space_id=msg["space_id"],
+        epoch=msg["epoch"],
+        label_ids=msg["label_ids"] or [],
+        sha=text_digest(message_text(msg)),
+        root_task_id=task["root_task_id"],
+        requested_by=requested_by,
+        again=again,
+    )
 
 
 @periodic("verify-new-answers", seconds=1)
@@ -311,9 +352,6 @@ def answers_checked(conn, space_id: str, viewer: str, *, mode: Mode | None = Non
     return is_feature_enabled(conn, ANSWER_CHECKS, viewer, space_id=space_id)
 
 
-# ---------------------------------------------------------------- running a check
-
-# Each kind of content re-reads itself by id and says what it is now, so a check can never be about stale content.
 _CONTENT: dict[str, Callable[[Any, str], tuple[str, str, list[str]] | None]] = {}
 
 
@@ -345,8 +383,9 @@ def _run_queued(conn) -> int:
     ).fetchall()
     ran = 0
     for row in rows:
-        if row.get("requested_by") and not is_feature_enabled(conn, "verification", row["requested_by"], space_id=row["space_id"]):
-            # Clear denied queued rows so they cannot starve allowed checks behind them (High #6).
+        if row.get("requested_by") and not is_feature_enabled(
+            conn, "verification", row["requested_by"], space_id=row["space_id"]
+        ):
             conn.execute(
                 """update content_check
                    set status = 'failed', current = false,
@@ -376,8 +415,6 @@ def _open_checks(conn) -> list[dict]:
 
 def tend_check(conn, check_id: str) -> float | None:
     """End the batches of this check that ran out of time, or the check itself. The rest is decided without them."""
-    # Batches first: each has its own time, so one that hangs doesn't take the others with it. A batch whose task has
-    # ended is left alone, because its result is on the way.
     late = conn.execute(
         """select l.launch_id, l.task_id, l.spec from agent_launch l
            where l.purpose = %s and l.purpose_ref = %s and l.status in ('queued', 'claimed', 'started')
@@ -407,7 +444,6 @@ def tend_check(conn, check_id: str) -> float | None:
         cancel_runs(conn, purpose_ref=check_id)
         _give_up(conn, check_id)
         return None
-    # At least every minute: a batch that waits for its turn may be claimed at any moment, and its time starts then.
     return min([60.0, *(b["left_to_work"] for b in batches if (b["left_to_work"] or 0) > 0)])
 
 
@@ -416,11 +452,14 @@ supervise("check", open=_open_checks, tend=tend_check)
 
 def _end_late_batch(conn, check_id: str, launch: dict) -> None:
     if launch["task_id"]:
-        task = conn.execute("select status from task where task_id = %s for update", (launch["task_id"],)).fetchone()
+        task = conn.execute(
+            "select status from task where task_id = %s for update", (launch["task_id"],)
+        ).fetchone()
         if task and task["status"] != "running":
             return
     conn.execute(
-        "update agent_launch set status = 'cancelled', error = 'timed out' where launch_id = %s", (launch["launch_id"],)
+        "update agent_launch set status = 'cancelled', error = 'timed out' where launch_id = %s",
+        (launch["launch_id"],),
     )
     if launch["task_id"]:
         conn.execute(
@@ -446,13 +485,19 @@ def _leave_unchecked(conn, check_id: str, only: Iterable[int] | None = None) -> 
     conn.execute(
         """update content_claim set verdict = %s, method = %s, evidence = %s, calculations = %s, note = %s
            where check_id = %s and method is null and (%s::int[] is null or n = any(%s::int[]))""",
-        (*_columns(Finding("unchecked", "agent", note=_BATCH_FAILED_NOTE)), check_id, *([None if only is None else sorted(only)] * 2)),
+        (
+            *_columns(Finding("unchecked", "agent", note=_BATCH_FAILED_NOTE)),
+            check_id,
+            *([None if only is None else sorted(only)] * 2),
+        ),
     )
 
 
 def _claims_waiting(conn, check_id: str) -> bool:
     return bool(
-        conn.execute("select 1 from content_claim where check_id = %s and method is null limit 1", (check_id,)).fetchone()
+        conn.execute(
+            "select 1 from content_claim where check_id = %s and method is null limit 1", (check_id,)
+        ).fetchone()
     )
 
 
@@ -471,7 +516,8 @@ def _give_up(conn, check_id: str, why: str = _TOO_LONG) -> None:
 
 def _fail(conn, check_id: str, why: str) -> None:
     conn.execute(
-        "update content_check set status = 'failed', error = %s, finished_at = now() where check_id = %s", (why, check_id)
+        "update content_check set status = 'failed', error = %s, finished_at = now() where check_id = %s",
+        (why, check_id),
     )
 
 
@@ -502,7 +548,9 @@ def _recipient_permitted_labels(conn, check: dict) -> frozenset[int] | None:
     if not recipients:
         return None
     catalog = load_catalog(conn)
-    audience = Audience.participants([groups_of(conn, r) for r in recipients], effective_platform_label_mode(conn))
+    audience = Audience.participants(
+        [groups_of(conn, r) for r in recipients], effective_platform_label_mode(conn)
+    )
     return permitted_label_ids(catalog, audience)
 
 
@@ -533,7 +581,9 @@ def _release_target_permitted_labels(conn, check: dict) -> frozenset[int]:
     ).fetchone()
     if not row or not row.get("target_space_id"):
         return frozenset()
-    tgt = conn.execute("select space_id, current_epoch from space where space_id = %s", (row["target_space_id"],)).fetchone()
+    tgt = conn.execute(
+        "select space_id, current_epoch from space where space_id = %s", (row["target_space_id"],)
+    ).fetchone()
     if not tgt:
         return frozenset()
     tinfo = epoch_info(conn, tgt["space_id"], tgt["current_epoch"])
@@ -579,7 +629,6 @@ def _visible_calculator_identities(
         if rec_perm is not None:
             permitted &= set(rec_perm)
         else:
-            # Unknown/external approval audience: allow only unlabeled global calculators.
             permitted = set()
     elif rec_perm is not None:
         permitted &= set(rec_perm)
@@ -622,8 +671,6 @@ def _first_pass(conn, check: dict) -> None:
     sources = run_sources(conn, check["root_task_id"]) if check["root_task_id"] else []
     rec_perm = _recipient_permitted_labels(conn, check)
     usable_sources = [s for s in sources if rec_perm is None or s.label_id in rec_perm]
-    # Only primary sources count as citation IDs for statement-only claims; agent-written artifacts/diagrams
-    # (like a diagram v2 the agent just saved) must not manufacture bogus claims on trivial confirmations.
     primary_ids = {
         i
         for s in usable_sources
@@ -644,14 +691,18 @@ def _first_pass(conn, check: dict) -> None:
     timed_out = time.monotonic() >= deadline
     known = [] if timed_out else ready(usable_sources, deadline=deadline)
     has_figure_claims = any(c.figures for c in claims)
-    calc_identities = () if (timed_out or not has_figure_claims) else _visible_calculator_identities(conn, check, rec_perm)
+    calc_identities = (
+        () if (timed_out or not has_figure_claims) else _visible_calculator_identities(conn, check, rec_perm)
+    )
     if not timed_out and time.monotonic() >= deadline:
         timed_out = True
     found: dict[int, Finding] = {}
     used_calc_labels: set[int] = set()
     for c in claims:
         if c.kind == "file":
-            found[c.n] = Finding("unchecked", "rule", note="Attached files aren't checked. Open the file and look.")
+            found[c.n] = Finding(
+                "unchecked", "rule", note="Attached files aren't checked. Open the file and look."
+            )
             continue
         if c.kind == "rest":
             found[c.n] = Finding("unchecked", "rule", note="Too long to check in one go.")
@@ -663,7 +714,12 @@ def _first_pass(conn, check: dict) -> None:
         try:
             done = check_by_rule(c, known, identities=calc_identities, deadline=deadline)
         except Exception:
-            log.warning("rule check raised on claim %d for %s; deferring to checker", c.n, check["check_id"], exc_info=True)
+            log.warning(
+                "rule check raised on claim %d for %s; deferring to checker",
+                c.n,
+                check["check_id"],
+                exc_info=True,
+            )
             done = None
         if done:
             found[c.n] = done
@@ -671,11 +727,12 @@ def _first_pass(conn, check: dict) -> None:
                 used_calc_labels.update(done.extra_label_ids)
         elif time.monotonic() >= deadline:
             timed_out = True
-    # M1: Propagate any used calculator's `label_ids` onto `content_check.label_ids` so subsequent revocation hides it!
     existing_labels = set(check.get("label_ids") or [])
     if used_calc_labels - existing_labels:
         merged_labels = sorted(existing_labels | used_calc_labels)
-        conn.execute("update content_check set label_ids = %s where check_id = %s", (merged_labels, check["check_id"]))
+        conn.execute(
+            "update content_check set label_ids = %s where check_id = %s", (merged_labels, check["check_id"])
+        )
         check = {**check, "label_ids": merged_labels}
     if timed_out:
         log.info(
@@ -700,13 +757,20 @@ def _first_pass(conn, check: dict) -> None:
             """insert into content_claim (check_id, n, start_at, end_at, kind, text, context, verdict, method, evidence,
                                           calculations, note)
                values (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)""",
-            (check["check_id"], c.n, wide[0][i], wide[1][i], c.kind, _clean(c.text), _clean(c.context), *_columns(f)),
+            (
+                check["check_id"],
+                c.n,
+                wide[0][i],
+                wide[1][i],
+                c.kind,
+                _clean(c.text),
+                _clean(c.context),
+                *_columns(f),
+            ),
         )
     if not left:
         _finish(conn, check["check_id"])
         return
-    # Split unmatched exceptions into small parallel batches (<=8 claims each) with low reasoning & a hard budget
-    # so no single checker call can ever get trapped in a monolithic 30+ claim reasoning loop.
     batches = [left[i : i + AGENT_BATCH_SIZE] for i in range(0, len(left), AGENT_BATCH_SIZE)]
     total_batches = len(batches)
     for batch in batches:
@@ -758,11 +822,20 @@ def _agent_allowed(conn, check: dict) -> tuple[str | None, str | None]:
     if check["epoch"] < _room_file_min_epoch(conn, space) or not now:
         return "People have joined this room since, so its sources can't be searched again for this.", None
     if not label_set_readable(check["label_ids"], set(now["permitted_label_ids"])):
-        return "Access to this room's sources has changed since, so they can't be searched again for this.", None
+        return (
+            "Access to this room's sources has changed since, so they can't be searched again for this.",
+            None,
+        )
     here = set(members(conn, space["space_id"]))
-    asked = conn.execute("select requested_by from task where task_id = %s", (check["root_task_id"],)).fetchone()
+    asked = conn.execute(
+        "select requested_by from task where task_id = %s", (check["root_task_id"],)
+    ).fetchone()
     for pid in (check["requested_by"], asked and asked["requested_by"]):
-        person = conn.execute("select active from principal where principal_id = %s", (pid,)).fetchone() if pid else None
+        person = (
+            conn.execute("select active from principal where principal_id = %s", (pid,)).fetchone()
+            if pid
+            else None
+        )
         ours = pid in here or (space["kind"] == "division" and pid == service_principal_id(space["space_id"]))
         if person and person["active"] and ours:
             return None, pid
@@ -776,7 +849,12 @@ def _prompt(claims: list[Claim], sources: list[Source]) -> str:
         if is_primary(s) and s.server != "sandbox":
             listed.setdefault((s.server, s.object_ref), s.title)
     numbered = [
-        {"n": c.n, "claim": c.text, **({"table_cell": c.context} if c.context else {}), **({"cites": c.cited} if c.cited else {})}
+        {
+            "n": c.n,
+            "claim": c.text,
+            **({"table_cell": c.context} if c.context else {}),
+            **({"cites": c.cited} if c.cited else {}),
+        }
         for c in claims
     ]
     used = [{"server": k[0], "object_ref": k[1], "title": t[:140]} for k, t in list(listed.items())[:40]]
@@ -821,9 +899,8 @@ def _locator(sources: list[Source]) -> Callable[..., EvidenceRef | None]:
         if match_quote(quote, s.text) in ("exact", "close"):
             if re.search(r"[A-Za-z]{3}", quote):
                 return source_words(quote, s.text)
-            at = s.text.find(quote.strip())  # "344" alone says nothing, so show the line it is in
+            at = s.text.find(quote.strip())
             return snippet(s.text, at, at + len(quote.strip())) if at >= 0 else None
-        # An agent sees a record as JSON; the log has it as plain lines.
         if s.kind in _STRUCTURED and match_quote(_bare(quote), _bare(s.text)) in ("exact", "close"):
             return " ".join(_bare(quote).split())
         return None
@@ -832,7 +909,11 @@ def _locator(sources: list[Source]) -> Callable[..., EvidenceRef | None]:
         if not isinstance(quote, str) or len(quote.strip()) < 2:
             return None
         ref = str(object_ref or "")
-        named = [s for s in usable if s.server == server and (ref in (s.object_ref, s.artifact_id) or s.doc.endswith(f":{ref}"))]
+        named = [
+            s
+            for s in usable
+            if s.server == server and (ref in (s.object_ref, s.artifact_id) or s.doc.endswith(f":{ref}"))
+        ]
         if isinstance(page, int):
             named.sort(key=lambda s: s.page != page)
         others = [s for s in usable if s not in named] if len(quote.split()) >= 3 else []
@@ -843,24 +924,24 @@ def _locator(sources: list[Source]) -> Callable[..., EvidenceRef | None]:
                 base_s = _base_sheet_name(s.sheet)
                 top = top_by_sheet.get((s.doc, base_s), "") if base_s else ""
                 extra = top if top and top != s.text else ""
-                contexts[(out.server, out.object_ref, out.quote)] = table_context_for(s.text, shown, extra_header=extra)
+                contexts[(out.server, out.object_ref, out.quote)] = table_context_for(
+                    s.text, shown, extra_header=extra
+                )
                 return out
         return None
 
-    locate.context_for = lambda r: contexts.get((r.server, r.object_ref, r.quote))  # type: ignore[attr-defined]
+    locate.context_for = lambda r: contexts.get((r.server, r.object_ref, r.quote))
     return locate
 
 
 @on_result(PURPOSE)
 def _agent_done(conn, o: Outcome) -> None:
-    check = conn.execute("select * from content_check where check_id = %s for update", (o.purpose_ref,)).fetchone()
+    check = conn.execute(
+        "select * from content_check where check_id = %s for update", (o.purpose_ref,)
+    ).fetchone()
     if not check or not check["current"] or check["status"] != "checking":
-        return  # replaced or stopped in the meantime, or this outcome was already handled
+        return
 
-    # Look up this launch's owned claim numbers so:
-    # 1) a prompt-injected batch can never overwrite another batch's claims,
-    # 2) a single timed-out batch marks only its own claims unchecked instead of killing healthy sibling batches, and
-    # 3) completion is determined cleanly by whether any claim rows still have `method is null` (covering unhandled retries).
     launch_row = None
     if o.launch_id:
         launch_row = conn.execute(
@@ -874,7 +955,9 @@ def _agent_done(conn, o: Outcome) -> None:
     spec = launch_row["spec"] if launch_row and isinstance(launch_row["spec"], dict) else {}
     raw_owned = spec.get("claim_ns")
     owned_ns: set[int] | None = (
-        {int(x) for x in raw_owned if isinstance(x, int)} if isinstance(raw_owned, list) and raw_owned else None
+        {int(x) for x in raw_owned if isinstance(x, int)}
+        if isinstance(raw_owned, list) and raw_owned
+        else None
     )
     batch_count = int(spec.get("batch_count") or 1)
 
@@ -904,7 +987,6 @@ def _agent_done(conn, o: Outcome) -> None:
     rec_perm = _recipient_permitted_labels(conn, check)
     usable_earlier = [s for s in earlier if rec_perm is None or s.label_id in rec_perm]
     usable_mine = [s for s in mine if rec_perm is None or s.label_id in rec_perm]
-    # Re-split the same text rather than trust stored fragments: the figures and dates of each claim come from here.
     text, _, _ = content
     ids = {
         i
@@ -918,7 +1000,9 @@ def _agent_done(conn, o: Outcome) -> None:
         for c in split_claims(text, ids, include_fenced=_include_fenced(check))
     }
     locate = _locator([*usable_mine, *usable_earlier])
-    answers = {a["n"]: a for a in reversed(o.result.get("claims") or []) if owned_ns is None or a["n"] in owned_ns}
+    answers = {
+        a["n"]: a for a in reversed(o.result.get("claims") or []) if owned_ns is None or a["n"] in owned_ns
+    }
     waiting = conn.execute(
         "select n, start_at, end_at from content_claim where check_id = %s and method is null order by n",
         (check["check_id"],),
@@ -952,7 +1036,9 @@ def _agent_done(conn, o: Outcome) -> None:
     _finish(conn, check["check_id"], labels=merged_labels, agent_task_id=o.task_id)
 
 
-def _finish(conn, check_id: str, *, labels: Iterable[int] | None = None, agent_task_id: str | None = None) -> None:
+def _finish(
+    conn, check_id: str, *, labels: Iterable[int] | None = None, agent_task_id: str | None = None
+) -> None:
     conn.execute(
         """update content_check c set status = 'done', finished_at = now(), error = null,
                   label_ids = coalesce(%s, c.label_ids), agent_task_id = coalesce(%s, c.agent_task_id),
@@ -962,13 +1048,14 @@ def _finish(conn, check_id: str, *, labels: Iterable[int] | None = None, agent_t
                  from content_claim where check_id = %s) t
            where c.check_id = %s""",
         (
-            sorted(set(labels)) if labels is not None else None, agent_task_id, list(PASSING), list(PASSING), check_id,
+            sorted(set(labels)) if labels is not None else None,
+            agent_task_id,
+            list(PASSING),
+            list(PASSING),
+            check_id,
             check_id,
         ),
-    )  # fmt: skip
-
-
-# ---------------------------------------------------------------- reading a check
+    )
 
 
 def claims_of(conn, check_id: str, *, with_sources: bool = True) -> list[dict]:

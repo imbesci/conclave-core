@@ -229,8 +229,16 @@ _RAW_TEMPLATES: list[dict[str, Any]] = [
                 },
             ],
             "cases": [
-                {"name": "Rate cut (-100 bps)", "values": {"rate_shock": -100}, "note": "Easing cycle lowers floating interest."},
-                {"name": "Moderate shock (+200 bps)", "values": {"rate_shock": 200}, "note": "Standard +200 bps parallel rate stress."},
+                {
+                    "name": "Rate cut (-100 bps)",
+                    "values": {"rate_shock": -100},
+                    "note": "Easing cycle lowers floating interest.",
+                },
+                {
+                    "name": "Moderate shock (+200 bps)",
+                    "values": {"rate_shock": 200},
+                    "note": "Standard +200 bps parallel rate stress.",
+                },
                 {
                     "name": "Severe stagflation (+350 bps)",
                     "values": {"rate_shock": 350, "ebitda": 72.5},
@@ -737,7 +745,11 @@ _RAW_TEMPLATES: list[dict[str, Any]] = [
                 },
             ],
             "cases": [
-                {"name": "Revolver draw (+$50m)", "values": {"incremental_debt": 50}, "note": "Full revolver draw without EBITDA drop."},
+                {
+                    "name": "Revolver draw (+$50m)",
+                    "values": {"incremental_debt": 50},
+                    "note": "Full revolver draw without EBITDA drop.",
+                },
                 {
                     "name": "Downside (-15% EBITDA)",
                     "values": {"ebitda_change": -15, "incremental_debt": 25},
@@ -956,9 +968,21 @@ _RAW_TEMPLATES: list[dict[str, Any]] = [
                 },
             ],
             "cases": [
-                {"name": "Rally (-100 bps)", "values": {"yield_shock": -100}, "note": "100 bps yield compression."},
-                {"name": "Sell-off (+100 bps)", "values": {"yield_shock": 100}, "note": "100 bps yield widening."},
-                {"name": "Spread shock (+250 bps)", "values": {"yield_shock": 250}, "note": "Severe credit spread widening."},
+                {
+                    "name": "Rally (-100 bps)",
+                    "values": {"yield_shock": -100},
+                    "note": "100 bps yield compression.",
+                },
+                {
+                    "name": "Sell-off (+100 bps)",
+                    "values": {"yield_shock": 100},
+                    "note": "100 bps yield widening.",
+                },
+                {
+                    "name": "Spread shock (+250 bps)",
+                    "values": {"yield_shock": 250},
+                    "note": "Severe credit spread widening.",
+                },
             ],
         },
     },

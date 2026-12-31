@@ -61,7 +61,6 @@ _BOTOCORE_INSTRUMENTED = False
 _ATEXIT_REGISTERED = False
 _log = logging.getLogger("conclave.telemetry")
 
-# AWS ALB / X-Ray header format: Root=1-<8-hex-epoch>-<24-hex-rand>[;Parent=<16-hex>][;Sampled=<0|1>]
 _AMZN_TRACE_RE = re.compile(
     r"Root=1-([0-9a-fA-F]{8})-([0-9a-fA-F]{24})(?:;Parent=([0-9a-fA-F]{16}))?(?:;Sampled=([01]))?"
 )
@@ -71,10 +70,14 @@ _SQL_VERB_RE = re.compile(r"^\s*(?:/\*.*?\*/\s*)*([A-Za-z]+)", re.DOTALL)
 _URL_ATTR_KEYS = frozenset({"http.url", "url.full"})
 _PATH_ATTR_KEYS = frozenset({"url.path", "http.target"})
 _ALLOWED_GEN_AI_KEYS = frozenset({"gen_ai.tool.name"})
-_DROP_SPAN_ATTR_KEYS = frozenset({"url.query", "db.statement", "db.query.text", "http.request.body", "http.response.body"})
+_DROP_SPAN_ATTR_KEYS = frozenset(
+    {"url.query", "db.statement", "db.query.text", "http.request.body", "http.response.body"}
+)
 _DROP_EVENT_ATTR_KEYS = frozenset({"exception.message", "exception.stacktrace"})
 _SAFE_STATUS_DESC_RE = re.compile(r"^(?:HTTP \d{3}|[A-Za-z_][A-Za-z0-9_.]*)$")
-_EXC_TYPE_PREFIX_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_.]*Error|[A-Za-z_][A-Za-z0-9_.]*Exception|[A-Za-z_][A-Za-z0-9_.]*Violation|[A-Za-z_][A-Za-z0-9_.]*Failure)\s*:")
+_EXC_TYPE_PREFIX_RE = re.compile(
+    r"^([A-Za-z_][A-Za-z0-9_.]*Error|[A-Za-z_][A-Za-z0-9_.]*Exception|[A-Za-z_][A-Za-z0-9_.]*Violation|[A-Za-z_][A-Za-z0-9_.]*Failure)\s*:"
+)
 
 
 class XRayCompatibleIdGenerator(IdGenerator):
@@ -99,7 +102,22 @@ def _sql_operation_verb(stmt: str) -> str:
     if not m:
         return "SQL"
     verb = m.group(1).upper()
-    if verb in ("SELECT", "INSERT", "UPDATE", "DELETE", "WITH", "BEGIN", "COMMIT", "ROLLBACK", "SAVEPOINT", "RELEASE", "SET", "CREATE", "ALTER", "DROP"):
+    if verb in (
+        "SELECT",
+        "INSERT",
+        "UPDATE",
+        "DELETE",
+        "WITH",
+        "BEGIN",
+        "COMMIT",
+        "ROLLBACK",
+        "SAVEPOINT",
+        "RELEASE",
+        "SET",
+        "CREATE",
+        "ALTER",
+        "DROP",
+    ):
         return verb
     return "SQL"
 
@@ -139,7 +157,9 @@ def sanitize_readable_span(span: ReadableSpan) -> ReadableSpan:
         cleaned = scrub_value(v, k)
         if isinstance(cleaned, (bool, int, float, str)):
             clean_attrs[k] = cleaned
-        elif isinstance(cleaned, (list, tuple)) and all(isinstance(x, (bool, int, float, str)) for x in cleaned):
+        elif isinstance(cleaned, (list, tuple)) and all(
+            isinstance(x, (bool, int, float, str)) for x in cleaned
+        ):
             clean_attrs[k] = tuple(cleaned)
 
     if inferred_db_op and "db.operation" not in clean_attrs and "db.operation.name" not in clean_attrs:
@@ -225,7 +245,6 @@ def _normalize_carrier(carrier: Mapping[str, Any] | None) -> dict[str, str]:
                 out[lk] = val
     if "traceparent" in out and not is_valid_traceparent(out["traceparent"]):
         out.pop("traceparent", None)
-    # Convert AWS ALB X-Amzn-Trace-Id to W3C traceparent only if no valid W3C traceparent was supplied.
     if "traceparent" not in out and "x-amzn-trace-id" in out:
         m = _AMZN_TRACE_RE.search(out["x-amzn-trace-id"])
         if m:
@@ -415,8 +434,9 @@ def start_span(
     if not isinstance(span_kind, SpanKind):
         raise TypeError(f"span_kind must be an opentelemetry.trace.SpanKind, got {type(span_kind).__name__}")
     tracer = trace.get_tracer(tracer_name)
-    base_ctx = extract_trace_context(parent_carrier) if parent_carrier is not None else otel_context.get_current()
-    # Explicit traced work clears any enclosing idle-poll suppression.
+    base_ctx = (
+        extract_trace_context(parent_carrier) if parent_carrier is not None else otel_context.get_current()
+    )
     ctx = otel_context.set_value(_SUPPRESS_INSTRUMENTATION_KEY, False, base_ctx)
     safe_attrs: dict[str, Any] = {}
     if attributes:
@@ -446,7 +466,6 @@ def start_span(
 def _sanitize_httpx_span(span: Span, request: Any) -> None:
     try:
         raw_url = str(getattr(request, "url", "") or "")
-        # Suppress W3C traceparent injection on external third-party hosts (called right before inject()).
         _SUPPRESS_NEXT_INJECT.set(bool(raw_url) and not _is_internal_url(raw_url))
         if span is None or not span.is_recording():
             return
@@ -460,7 +479,7 @@ def _sanitize_httpx_span(span: Span, request: Any) -> None:
             span.set_attribute("url.full", clean)
             norm_path = normalize_path(urlsplit(raw_url).path or "/")
             span.update_name(f"{method} {norm_path}")
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:
         _log.debug("httpx span sanitization skipped: %s", type(exc).__name__)
 
 
@@ -499,7 +518,7 @@ def _instrument_libraries(
             _HTTPX_INSTRUMENTED = True
         except ModuleNotFoundError:
             _log.debug("httpx instrumentation unavailable (module not installed)")
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:
             _log.warning("httpx instrumentation failed: %s: %s", type(exc).__name__, exc)
 
     if instrument_psycopg and not _PSYCOPG_INSTRUMENTED:
@@ -512,7 +531,7 @@ def _instrument_libraries(
             _PSYCOPG_INSTRUMENTED = True
         except ModuleNotFoundError:
             _log.debug("psycopg instrumentation unavailable (module not installed)")
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:
             _log.warning("psycopg instrumentation failed: %s: %s", type(exc).__name__, exc)
 
     if instrument_botocore and not _BOTOCORE_INSTRUMENTED:
@@ -525,7 +544,7 @@ def _instrument_libraries(
             _BOTOCORE_INSTRUMENTED = True
         except ModuleNotFoundError:
             _log.debug("botocore instrumentation unavailable (module not installed)")
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:
             _log.warning("botocore instrumentation failed: %s: %s", type(exc).__name__, exc)
 
 
@@ -551,11 +570,11 @@ def shutdown_telemetry(timeout_millis: int = 1500) -> None:
     if provider is not None:
         try:
             provider.force_flush(timeout_millis=timeout_millis)
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:
             _log.debug("telemetry flush skipped: %s", type(exc).__name__)
         try:
             provider.shutdown()
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:
             _log.debug("telemetry shutdown skipped: %s", type(exc).__name__)
 
 
@@ -578,7 +597,6 @@ def setup_telemetry(
     service_name = os.environ.get("OTEL_SERVICE_NAME") or default_service_name
 
     with _INIT_LOCK:
-        # TraceContext only (no W3CBaggagePropagator) and internal-host-gated outbound httpx injection.
         propagate.set_global_textmap(_ConclaveTraceparentPropagator())
 
         existing = trace.get_tracer_provider()

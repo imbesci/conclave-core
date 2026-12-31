@@ -40,9 +40,6 @@ MAX_SENTENCE = 1_500
 _FIGURE_DROP = re.compile(r"[^\w %/&().,'+-]+")
 
 
-# ------------------------------------------------------------------------------------------ the names of the figures
-
-
 def clean_figures(raw: Iterable[Any] | None) -> list[str]:
     """Names of figures as they may be put in front of an agent. 422 when one can't be used."""
     out: list[str] = []
@@ -51,7 +48,10 @@ def clean_figures(raw: Iterable[Any] | None) -> list[str]:
         if not name:
             continue
         if not 3 <= len(name) <= 60 or len(name.split()) > 8 or not re.search(r"[^\W\d_]{2}", name):
-            raise HTTPException(422, f"'{name[:60]}' can't be used as a figure's name: write it as people do, such as 'Net IRR' (3 to 60 characters)")
+            raise HTTPException(
+                422,
+                f"'{name[:60]}' can't be used as a figure's name: write it as people do, such as 'Net IRR' (3 to 60 characters)",
+            )
         if key(name) not in {key(o) for o in out}:
             out.append(name)
     if len(out) > MAX_FIGURES:
@@ -79,7 +79,9 @@ def in_rank(rows: list[dict[str, Any]]) -> list[tuple[str, dict[str, Any]]]:
     return out
 
 
-def rules_for_task(conn, task: dict, space: dict, *, min_ep: int, permitted: set[int]) -> list[tuple[str, dict[str, Any]]]:
+def rules_for_task(
+    conn, task: dict, space: dict, *, min_ep: int, permitted: set[int]
+) -> list[tuple[str, dict[str, Any]]]:
     """The required figures that apply to this run, where its agent may use calculators at all."""
     if not is_feature_enabled(conn, "calculators", task["requested_by"], space_id=space["space_id"]):
         return []
@@ -91,9 +93,6 @@ def rules_for_task(conn, task: dict, space: dict, *, min_ep: int, permitted: set
     if not any_rule:
         return []
     return in_rank(lib.visible_library_for_task(conn, task, space, min_ep=min_ep, permitted=permitted))
-
-
-# ------------------------------------------------------------------------------------------------- the record of a run
 
 
 def record_run(
@@ -117,14 +116,25 @@ def record_run(
     """Keep what a calculator was run with and what came out. The same run again gets the same id."""
     used = {**model.starting(), **given}
     inputs = [
-        {"name": n, "label": inp["label"], "text": sm.format_input(inp, used[n])[:300], **({"example": True} if n not in given else {})}
+        {
+            "name": n,
+            "label": inp["label"],
+            "text": sm.format_input(inp, used[n])[:300],
+            **({"example": True} if n not in given else {}),
+        }
         for n, inp in model.inputs.items()
     ]
     results = [
-        {"name": r.name, "label": r.label, "value": r.value, "text": r.text, "format": model.outputs[r.name]["format"],
-         "unit": model.outputs[r.name].get("unit", "")}
+        {
+            "name": r.name,
+            "label": r.label,
+            "value": r.value,
+            "text": r.text,
+            "format": model.outputs[r.name]["format"],
+            "unit": model.outputs[r.name].get("unit", ""),
+        }
         for r in model.results(run)
-    ]  # fmt: skip
+    ]
     labels = sorted(set(label_ids))
     row = conn.execute(
         """
@@ -145,7 +155,11 @@ def record_run(
 
 def example_notice(model: sm.Model, given: dict[str, Any]) -> str | None:
     """Says which inputs nobody gave, so that an example never passes for the deal's own number."""
-    left = [f"{inp['label']} ({sm.format_input(inp, model.starting()[n])[:60]})" for n, inp in model.inputs.items() if n not in given]
+    left = [
+        f"{inp['label']} ({sm.format_input(inp, model.starting()[n])[:60]})"
+        for n, inp in model.inputs.items()
+        if n not in given
+    ]
     if not left:
         return None
     shown = ", ".join(left[:12]) + (f" and {len(left) - 12} more" if len(left) > 12 else "")
@@ -155,15 +169,12 @@ def example_notice(model: sm.Model, given: dict[str, Any]) -> str | None:
     )
 
 
-# ------------------------------------------------------------------------------------------------- reading an answer
-
-
 @dataclass(frozen=True)
 class Number:
     value: float
-    step: float  # the size of its last digit
-    unit: str  # pct, bps, x, money or ""
-    scale: float | None  # 1e6 for "m"; None when none was written
+    step: float
+    unit: str
+    scale: float | None
     text: str
     start: int
     end: int
@@ -172,9 +183,18 @@ class Number:
 
 
 _SCALES = {
-    "k": 1e3, "thousand": 1e3, "m": 1e6, "mm": 1e6, "mn": 1e6, "million": 1e6, "bn": 1e9, "b": 1e9, "billion": 1e9,
-    "tn": 1e12, "trillion": 1e12,
-}  # fmt: skip
+    "k": 1e3,
+    "thousand": 1e3,
+    "m": 1e6,
+    "mm": 1e6,
+    "mn": 1e6,
+    "million": 1e6,
+    "bn": 1e9,
+    "b": 1e9,
+    "billion": 1e9,
+    "tn": 1e12,
+    "trillion": 1e12,
+}
 _NUMBER = re.compile(
     r"""(?<![\w.,/\#\-–])(?P<neg>\(|[-−–](?=[\d$€£¥]))?\s?
         (?P<cur>US\$|[$€£¥]|(?:USD|EUR|GBP)\s?)?(?P<neg2>[-−])?
@@ -184,9 +204,17 @@ _NUMBER = re.compile(
     re.IGNORECASE | re.VERBOSE,
 )
 _MONTH = r"(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*"
-_NOT_A_FIGURE_AFTER = re.compile(rf"\s?-?\s?(?:years?|yrs?|months?|quarters?|weeks?|days?|hours?|{_MONTH}|(?:st|nd|rd|th))\b", re.IGNORECASE)
-_NOT_A_FIGURE_BEFORE = re.compile(rf"(?:\b{_MONTH}|\bfund|\bpage|\bv|\bversion|\bnote|\bsection|\btable|\byear|\bstep|\bcase)\.?\s*$", re.IGNORECASE)
-_ROUGH = re.compile(r"(?:\babout|\baround|\bapprox(?:\.|imately)?|\broughly|\bnearly|\balmost|~|≈|\bc\.)\s*$", re.IGNORECASE)
+_NOT_A_FIGURE_AFTER = re.compile(
+    rf"\s?-?\s?(?:years?|yrs?|months?|quarters?|weeks?|days?|hours?|{_MONTH}|(?:st|nd|rd|th))\b",
+    re.IGNORECASE,
+)
+_NOT_A_FIGURE_BEFORE = re.compile(
+    rf"(?:\b{_MONTH}|\bfund|\bpage|\bv|\bversion|\bnote|\bsection|\btable|\byear|\bstep|\bcase)\.?\s*$",
+    re.IGNORECASE,
+)
+_ROUGH = re.compile(
+    r"(?:\babout|\baround|\bapprox(?:\.|imately)?|\broughly|\bnearly|\balmost|~|≈|\bc\.)\s*$", re.IGNORECASE
+)
 
 
 def numbers(text: str) -> Iterator[Number]:
@@ -195,18 +223,22 @@ def numbers(text: str) -> Iterator[Number]:
         whole = "." not in raw
         plain = not (m["cur"] or suffix or "," in raw)
         if plain and whole and 1900 <= int(raw) <= 2199:
-            continue  # a year
+            continue
         if (plain or suffix == "m") and _NOT_A_FIGURE_AFTER.match(text[m.end() : m.end() + 14]):
             continue
         if plain and whole and _NOT_A_FIGURE_BEFORE.search(text[max(0, m.start() - 16) : m.start()]):
             continue
         unit = (
-            "bps" if suffix.startswith(("bp", "basis"))
-            else "pct" if suffix == "%" or suffix.startswith(("p",))
-            else "x" if suffix in ("x", "times", "turns")
-            else "money" if m["cur"] or suffix
+            "bps"
+            if suffix.startswith(("bp", "basis"))
+            else "pct"
+            if suffix == "%" or suffix.startswith(("p",))
+            else "x"
+            if suffix in ("x", "times", "turns")
+            else "money"
+            if m["cur"] or suffix
             else ""
-        )  # fmt: skip
+        )
         negative = bool(m["neg2"] or (m["neg"] and (m["neg"] != "(" or text[m.end() : m.end() + 1] == ")")))
         yield Number(
             value=float(raw.replace(",", "")) * (-1 if negative else 1),
@@ -222,7 +254,6 @@ def numbers(text: str) -> Iterator[Number]:
 
 
 def _near(stated: float, actual: float, step: float, rough: bool) -> bool:
-    # The sign is left out: "a loss of 3.2%" and "-3.2%" say the same.
     a, b = abs(stated), abs(actual)
     slack = step * 0.5000001 + 1e-9 * max(1.0, b)
     return abs(a - b) <= (max(slack, 0.015 * b) if rough else slack)
@@ -231,10 +262,14 @@ def _near(stated: float, actual: float, step: float, rough: bool) -> bool:
 def agrees(n: Number, result: dict[str, Any]) -> bool:
     """Whether a number as written is this result, at the precision it is written with."""
     value, fmt = result.get("value"), result.get("format")
-    if value is None or isinstance(value, bool) or not isinstance(value, int | float) or fmt in ("yes_no", "date"):
+    if (
+        value is None
+        or isinstance(value, bool)
+        or not isinstance(value, int | float)
+        or fmt in ("yes_no", "date")
+    ):
         return False
     shown = sm.shown_number(float(value), str(fmt))
-    # Rounding what the calculator already rounded can land one digit off, so the result as shown counts too.
     digits = re.search(r"\d(?:[\d,]*)(?:\.(\d+))?", str(result.get("text") or ""))
     actuals = [shown] + ([lang.round_half_away(shown, len(digits[1] or ""))] if digits else [])
 
@@ -248,7 +283,9 @@ def agrees(n: Number, result: dict[str, Any]) -> bool:
     if fmt == "multiple":
         return n.unit in ("x", "") and hit(1.0) or n.unit == "pct" and hit(100.0)
     unit = str(result.get("unit") or "")
-    word = re.search(r"(?:^|[^a-z])(k|thousand|mm|mn|m|million|bn|b|billion|tn|trillion)$", unit.strip().lower())
+    word = re.search(
+        r"(?:^|[^a-z])(k|thousand|mm|mn|m|million|bn|b|billion|tn|trillion)$", unit.strip().lower()
+    )
     own = _SCALES[word[1]] if word else None
     if n.unit == "pct":
         return "%" in unit and hit(1.0)
@@ -278,19 +315,40 @@ _FENCE = re.compile(r"^(```|~~~).*?(?:^\1\s*$|\Z)", re.MULTILINE | re.DOTALL)
 _CODE = re.compile(r"`([^`\n]*)`")
 _LINK = re.compile(r"!?\[([^\[\]\n]{0,300})\]\([^()\n]{0,2000}\)")
 _ID = re.compile(r"\[[a-z]{1,20}[-_][\w:.#-]{1,120}\]", re.IGNORECASE)
-_CLAUSE = re.compile(r"\b(?:because|since|if|unless|until|while|whereas|although|requires?|needs?|depends?|using|based|assum\w+|than|versus|vs|compared|against|after|before|with|excluding|including|cannot|can't|couldn't|not)\b", re.IGNORECASE)
-_SAYS = re.compile(r"(?:\b(?:is|was|are|were|be|equals?|reach(?:es|ed)?|(?:comes?|came|works?) (?:out )?(?:to|at)|stands? at|to|yields?|gives?|returns?)|=|:|→)\s*(?:\w+ly|now|only|just|about|around|~|≈|an?)?\s*$", re.IGNORECASE)
-_CHANGE = re.compile(r"\b(?:by|up|down|rose|rises?|fell|falls?|drops?|dropped|gains?|gained|adds?|added|loses?|lost|increased?|decreased?|improve[ds]?|declined?|change of|increase of|decrease of|drop of)\s*(?:\w+ly|about|around|~)?\s*$", re.IGNORECASE)
-# A clause that must not lend its number to the name before it, whatever its verb says.
-_HYPOTHETICAL = re.compile(r"\b(?:must|should|needs? to|has to|have to|won't|will not|wouldn't|doesn't|does not|didn't|did not|isn't|is not|never|fails? to|failed to)\b", re.IGNORECASE)
-_BOUND = re.compile(r"\b(?:above|below|under|over|at least|at most|exceed(?:s|ed|ing)?|more than|less than|no more than|up to|beyond|minimum of|maximum of)\s(?:an?\s)?$", re.IGNORECASE)
+_CLAUSE = re.compile(
+    r"\b(?:because|since|if|unless|until|while|whereas|although|requires?|needs?|depends?|using|based|assum\w+|than|versus|vs|compared|against|after|before|with|excluding|including|cannot|can't|couldn't|not)\b",
+    re.IGNORECASE,
+)
+_SAYS = re.compile(
+    r"(?:\b(?:is|was|are|were|be|equals?|reach(?:es|ed)?|(?:comes?|came|works?) (?:out )?(?:to|at)|stands? at|to|yields?|gives?|returns?)|=|:|→)\s*(?:\w+ly|now|only|just|about|around|~|≈|an?)?\s*$",
+    re.IGNORECASE,
+)
+_CHANGE = re.compile(
+    r"\b(?:by|up|down|rose|rises?|fell|falls?|drops?|dropped|gains?|gained|adds?|added|loses?|lost|increased?|decreased?|improve[ds]?|declined?|change of|increase of|decrease of|drop of)\s*(?:\w+ly|about|around|~)?\s*$",
+    re.IGNORECASE,
+)
+_HYPOTHETICAL = re.compile(
+    r"\b(?:must|should|needs? to|has to|have to|won't|will not|wouldn't|doesn't|does not|didn't|did not|isn't|is not|never|fails? to|failed to)\b",
+    re.IGNORECASE,
+)
+_BOUND = re.compile(
+    r"\b(?:above|below|under|over|at least|at most|exceed(?:s|ed|ing)?|more than|less than|no more than|up to|beyond|minimum of|maximum of)\s(?:an?\s)?$",
+    re.IGNORECASE,
+)
 _YARDSTICK = r"(?:targets?|targeted|hurdles?|thresholds?|minimum|min|maximum|max|limits?|floor|cap|require[sd]?|requirement|benchmark|goal|covenants?|test level|peers?|market|industry|change|variance|difference|delta)"
 _YARDSTICK_NEAR = re.compile(rf"\b{_YARDSTICK}\b", re.IGNORECASE)
-# "14.2% target", but not "14.2% (target 15%)" or "14.2% vs a market median of 11%": there it belongs to the next number.
-_YARDSTICK_NEXT = re.compile(rf"\s?(?:(?!(?:vs|versus|and|against|but|or|while|is|was|for|in|on|at|with)\b)[\w-]+\s)?{_YARDSTICK}\b(?!\s(?:of|is|was)?\s?[$€£]?\d)", re.IGNORECASE)
-_LEAD_IN = re.compile(r"\s?\(?(?:(?:the|an?|our|projected|expected|estimated|overall|total|deal|fund|base|case|annual|in|of)\s){0,3}", re.IGNORECASE)
-# "Net IRR, assuming an exit at 9.5x and fees of 2%, is 12.4%": what stands between the commas is an aside.
-_ASIDE = re.compile(r"\s?,[^;]{1,160}?,\s(?=(?:is|was|are|were|comes?|came|works?|stands?|equals?|reach(?:es|ed))\b)", re.IGNORECASE)
+_YARDSTICK_NEXT = re.compile(
+    rf"\s?(?:(?!(?:vs|versus|and|against|but|or|while|is|was|for|in|on|at|with)\b)[\w-]+\s)?{_YARDSTICK}\b(?!\s(?:of|is|was)?\s?[$€£]?\d)",
+    re.IGNORECASE,
+)
+_LEAD_IN = re.compile(
+    r"\s?\(?(?:(?:the|an?|our|projected|expected|estimated|overall|total|deal|fund|base|case|annual|in|of)\s){0,3}",
+    re.IGNORECASE,
+)
+_ASIDE = re.compile(
+    r"\s?,[^;]{1,160}?,\s(?=(?:is|was|are|were|comes?|came|works?|stands?|equals?|reach(?:es|ed))\b)",
+    re.IGNORECASE,
+)
 
 
 def _figure_re(name: str) -> re.Pattern[str]:
@@ -300,10 +358,14 @@ def _figure_re(name: str) -> re.Pattern[str]:
 
 def _plain(text: str) -> str:
     """An answer without its code, links, ids and marks: what is left is what it says."""
-    # One space for any run of them: nothing below may depend on how much padding an answer has.
     text = re.sub(r"[^\S\n]+", " ", text[:MAX_CHECKED_TEXT])
     text = _FENCE.sub("\n", text)
-    text = _CODE.sub(lambda m: " " if re.fullmatch(r"(?=.*\d)[a-z]+[-_][\w:.#@/-]+", m[1].strip(), re.IGNORECASE) else m[1], text)
+    text = _CODE.sub(
+        lambda m: (
+            " " if re.fullmatch(r"(?=.*\d)[a-z]+[-_][\w:.#@/-]+", m[1].strip(), re.IGNORECASE) else m[1]
+        ),
+        text,
+    )
     text = _ID.sub(" ", _LINK.sub(r"\1", text))
     return re.sub(r"\*+|(?<!\w)_+|_+(?!\w)|^\s*>\s?", "", text, flags=re.MULTILINE)
 
@@ -313,7 +375,7 @@ class Piece:
     """A sentence, or one row or column of a table: a name and the numbers that may belong to it."""
 
     text: str
-    cells: list[str] | None = None  # for a table: the cells that hold the numbers
+    cells: list[str] | None = None
 
 
 def _is_rule(line: str) -> bool:
@@ -341,13 +403,11 @@ def _tables_and_lines(text: str, patterns: Iterable[re.Pattern[str]]) -> Iterato
         line = re.sub(r"^(?:#+|[-+•]|\d+[.)])\s+", "", line)
         if carry:
             line, carry = f"{carry} {line}", ""
-        # "## Net IRR", "Net IRR:" and "Net IRR" alone on its line name what the next line says.
         alone = len(line) <= 80 and any(p.fullmatch(line) for p in patterns)
         if (heading or alone or line.endswith(":")) and not any(True for _ in numbers(line)):
             carry = line.rstrip(":") + ":"
             continue
         for sentence in re.split(r"(?<=[.!?;])\s+", line):
-            # A "sentence" past this is no prose, and searching it for each name would take too long.
             yield Piece(sentence[:MAX_SENTENCE])
 
 
@@ -373,18 +433,24 @@ def _stated_in_sentence(
     bare = list(text)
     for a, b in others:
         bare[a:b] = " " * (b - a)
-    # Without the other figures' names, or the "covenant" of "covenant headroom" would read as a yardstick.
     rest = "".join(bare)
     for m in pattern.finditer(text):
         if any(a <= m.start() and m.end() <= b and (b - a) > (m.end() - m.start()) for a, b in others):
-            continue  # part of a longer name: the "IRR" of "gross IRR", when that is a figure of its own
-        # "our target net IRR is 15%", "the LPA requires a net IRR of 8%": the name itself stands for a yardstick.
+            continue
         ahead = re.split(r"[,:;()]", rest[max(0, m.start() - 45) : m.start()])[-1]
         if _YARDSTICK_NEAR.search(ahead):
             continue
         before = next((n for n in reversed(found) if n.end <= m.start()), None)
-        if before and before.unit and fits(before) and m.start() - before.end <= 40 and _LEAD_IN.fullmatch(text[before.end : m.start()]):
-            if not _YARDSTICK_NEXT.match(rest[m.end() : m.end() + 60]) and not _BOUND.search(text[max(0, before.start - 16) : before.start]):
+        if (
+            before
+            and before.unit
+            and fits(before)
+            and m.start() - before.end <= 40
+            and _LEAD_IN.fullmatch(text[before.end : m.start()])
+        ):
+            if not _YARDSTICK_NEXT.match(rest[m.end() : m.end() + 60]) and not _BOUND.search(
+                text[max(0, before.start - 16) : before.start]
+            ):
                 yield before
             continue
         aside = _ASIDE.match(text[m.end() : m.end() + 200])
@@ -392,7 +458,11 @@ def _stated_in_sentence(
         for n in found:
             if n.start < since:
                 continue
-            if n.start - m.end() > 240 or n.start - since > 140 or any(a >= m.end() and b <= n.start for a, b in others):
+            if (
+                n.start - m.end() > 240
+                or n.start - since > 140
+                or any(a >= m.end() and b <= n.start for a, b in others)
+            ):
                 break
             lead = rest[since : n.start]
             since = n.end
@@ -425,18 +495,20 @@ def stated(
                 out[name] += [(n, True) for n in _stated_in_table(piece, pattern) if fits(name, n, True)]
             elif pattern.search(piece.text):
                 others = [m.span() for o, p in patterns.items() if o != name for m in p.finditer(piece.text)]
-                out[name] += [(n, False) for n in _stated_in_sentence(piece.text, pattern, others, lambda n, name=name: fits(name, n, False))]
+                out[name] += [
+                    (n, False)
+                    for n in _stated_in_sentence(
+                        piece.text, pattern, others, lambda n, name=name: fits(name, n, False)
+                    )
+                ]
     return out
-
-
-# ---------------------------------------------------------------------------------------- the check before it is posted
 
 
 @dataclass
 class Checked:
-    runs: list[dict[str, Any]] = field(default_factory=list)  # the calculations the answer rests on, to show under it
+    runs: list[dict[str, Any]] = field(default_factory=list)
     more_runs: int = 0
-    missing: list[dict[str, Any]] = field(default_factory=list)  # required figures the house calculator doesn't back
+    missing: list[dict[str, Any]] = field(default_factory=list)
 
     def note(self) -> str:
         """The same in words, for where an answer is only text."""
@@ -479,8 +551,12 @@ def _quoted(conn, root_task_id: str, name: str, found: list[Number]) -> set[int]
             near = list(numbers(text[max(0, m.start() - 60) : m.end() + 140]))
             for i, n in enumerate(found):
                 for q in near:
-                    same = _near(n.value, q.value, max(n.step, q.step) if n.rough else n.step, n.rough) and (n.unit == q.unit or "" in (n.unit, q.unit))
-                    if same or (n.unit == "pct" and not q.unit and _near(n.value, q.value * 100, n.step, n.rough)):
+                    same = _near(n.value, q.value, max(n.step, q.step) if n.rough else n.step, n.rough) and (
+                        n.unit == q.unit or "" in (n.unit, q.unit)
+                    )
+                    if same or (
+                        n.unit == "pct" and not q.unit and _near(n.value, q.value * 100, n.step, n.rough)
+                    ):
                         out.add(i)
     return out
 
@@ -491,7 +567,14 @@ def _given(run: dict[str, Any]) -> bool:
 
 
 def check_answer(
-    conn, task: dict, space: dict, text: str, rules: list[tuple[str, dict[str, Any]]], *, min_ep: int, permitted: set[int]
+    conn,
+    task: dict,
+    space: dict,
+    text: str,
+    rules: list[tuple[str, dict[str, Any]]],
+    *,
+    min_ep: int,
+    permitted: set[int],
 ) -> Checked:
     """What an answer's figures rest on: the calculations to show, and the required figures no house calculator backs."""
     out = Checked()
@@ -502,10 +585,11 @@ def check_answer(
     kinds: dict[str, set[str]] = {}
     for name, calc in rules:
         doc = calc["document"] if isinstance(calc["document"], dict) else json.loads(calc["document"])
-        kinds[name] = _kinds([o for o in doc["outputs"] if key(name) in (key(o["label"]), key(o["name"]))] or doc["outputs"])
+        kinds[name] = _kinds(
+            [o for o in doc["outputs"] if key(name) in (key(o["label"]), key(o["name"]))] or doc["outputs"]
+        )
     found = stated(text, names, lambda name, n, table: _fits(n, kinds[name], table=table)) if names else {}
     named = re.findall(r"\bcalc_[0-9a-f]{20}\b", text)[:MAX_CITED_RUNS]
-    # The ones the answer names and the newest: a table of sensitivities can hold hundreds.
     mine = conn.execute(
         """select * from calculation_run where root_task_id = %s
            order by (run_id = any(%s)) desc, created_at desc, run_id limit 3000""",
@@ -516,11 +600,9 @@ def check_answer(
         given = [n for n, _table in found.get(name, [])]
         if not given:
             continue
-        # A copy of it in the room counts while it is the same calculator, to the letter.
         runs = [r for r in mine if r["calc_id"] == calc["calc_id"] or r["sha256"] == calc["document_sha256"]]
         real = [r for r in runs if _given(r)]
         backing = [r for r in real if any(agrees(n, res) for res in _backs(name, r) for n in given)]
-        # Where it doesn't match, the last run shows what the calculator did give.
         needed |= {r["run_id"] for r in backing or real[:1]}
         if backing:
             continue
@@ -549,13 +631,14 @@ def check_answer(
                     "calc_id": calc["calc_id"],
                 }
             )
-    # Any other run is shown when the answer gives a number of its own that can hardly be there by chance.
     said = [n for n in islice(numbers(_plain(text)), 400) if len(re.sub(r"\D", "", n.text).strip("0")) >= 3]
     shown = [
-        r for r in mine[:500]
-        if r["run_id"] in needed or r["run_id"] in named or any(agrees(n, res) for res in r["results"] for n in said)
-    ]  # fmt: skip
-    # A run the answer names comes first, then the required ones.
+        r
+        for r in mine[:500]
+        if r["run_id"] in needed
+        or r["run_id"] in named
+        or any(agrees(n, res) for res in r["results"] for n in said)
+    ]
     shown.sort(key=lambda r: (r["run_id"] not in named, r["run_id"] not in needed))
     most = max(MAX_SHOWN_RUNS, sum(r["run_id"] in named for r in shown))
     out.runs = [_shown(r) for r in shown[:most]]
@@ -602,7 +685,9 @@ def check_for_delivery(db, task_id: str, text: str) -> Checked:
 def without_the_room(checked: Checked) -> Checked:
     """For an answer that goes to somebody who may have left the room: which calculator it was stays behind."""
     return Checked(
-        runs=[{k: v for k, v in r.items() if k not in ("calc_id", "slug", "scenario_id")} for r in checked.runs],
+        runs=[
+            {k: v for k, v in r.items() if k not in ("calc_id", "slug", "scenario_id")} for r in checked.runs
+        ],
         more_runs=checked.more_runs,
         missing=[{k: m[k] for k in ("figure", "status", "stated")} for m in checked.missing],
     )
@@ -611,4 +696,4 @@ def without_the_room(checked: Checked) -> Checked:
 def text_with_notes(body: dict[str, Any]) -> str:
     """An answer's text and what its readers must know about its figures, for where only text is shown."""
     text, note = str(body.get("text") or ""), str(body.get("figure_notes") or "")
-    return f"{note}\n\n{text}" if note else text  # first, because long texts are cut at the end
+    return f"{note}\n\n{text}" if note else text

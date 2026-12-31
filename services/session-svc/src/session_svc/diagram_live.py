@@ -29,14 +29,14 @@ MAX_LIVE_ROOMS = 2000
 MAX_POINTER_COORD = 1_000_000.0
 
 _COLLAB_COLORS: list[tuple[str, str]] = [
-    ("#2563eb", "#dbeafe"),  # blue
-    ("#059669", "#d1fae5"),  # emerald
-    ("#d97706", "#fef3c7"),  # amber
-    ("#dc2626", "#fee2e2"),  # red
-    ("#7c3aed", "#ede9fe"),  # violet
-    ("#0891b2", "#cffafe"),  # cyan
-    ("#db2777", "#fce7f3"),  # pink
-    ("#4f46e5", "#e0e7ff"),  # indigo
+    ("#2563eb", "#dbeafe"),
+    ("#059669", "#d1fae5"),
+    ("#d97706", "#fef3c7"),
+    ("#dc2626", "#fee2e2"),
+    ("#7c3aed", "#ede9fe"),
+    ("#0891b2", "#cffafe"),
+    ("#db2777", "#fce7f3"),
+    ("#4f46e5", "#e0e7ff"),
 ]
 
 
@@ -108,7 +108,9 @@ class DiagramLiveHub:
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._rooms: dict[str, _DiagramPresenceRoom] = {}
-        self._subs: dict[str, set[tuple[asyncio.AbstractEventLoop, asyncio.Queue[dict[str, Any]]]]] = defaultdict(set)
+        self._subs: dict[str, set[tuple[asyncio.AbstractEventLoop, asyncio.Queue[dict[str, Any]]]]] = (
+            defaultdict(set)
+        )
         self._last_sweep = time.monotonic()
 
     def _fanout(
@@ -122,7 +124,6 @@ class DiagramLiveHub:
 
             def _put(queue=q, item=event) -> None:
                 if queue.full():
-                    # N4 / H3: On queue overflow, drain stale frames and request an authoritative Postgres resync snapshot.
                     while not queue.empty():
                         try:
                             queue.get_nowait()
@@ -152,12 +153,7 @@ class DiagramLiveHub:
     def _evict_excess_rooms_locked(self) -> None:
         if len(self._rooms) < MAX_LIVE_ROOMS:
             return
-        # Evict oldest rooms with no active subscribers first; fall back to oldest overall.
-        idle = [
-            (room.updated_at, sid)
-            for sid, room in self._rooms.items()
-            if not self._subs.get(sid)
-        ]
+        idle = [(room.updated_at, sid) for sid, room in self._rooms.items() if not self._subs.get(sid)]
         candidates = idle if idle else [(room.updated_at, sid) for sid, room in self._rooms.items()]
         candidates.sort()
         excess = max(1, len(self._rooms) - MAX_LIVE_ROOMS + 1)
@@ -171,7 +167,9 @@ class DiagramLiveHub:
         if not force and now - self._last_sweep < SWEEP_INTERVAL_SECONDS:
             return []
         self._last_sweep = now
-        notes: list[tuple[list[tuple[asyncio.AbstractEventLoop, asyncio.Queue[dict[str, Any]]]], dict[str, Any]]] = []
+        notes: list[
+            tuple[list[tuple[asyncio.AbstractEventLoop, asyncio.Queue[dict[str, Any]]]], dict[str, Any]]
+        ] = []
         drop_rooms: list[str] = []
         for sid, room in self._rooms.items():
             expired_c = self._prune_cursors_locked(room, now)
@@ -283,7 +281,6 @@ class DiagramLiveHub:
             elif room is not None:
                 room.updated_at = now
                 if kind == "version_saved":
-                    # Reset room visibility metadata to the newly saved authoritative version.
                     room.vis_epoch = vis_ep
                     room.vis_labels = list(vis_lbls)
                 else:
@@ -300,7 +297,6 @@ class DiagramLiveHub:
                     self._prune_cursors_locked(room, now)
                     existing = room.collaborators.get(cid)
                     if existing is not None and existing.principal_id != pid:
-                        # Reject client_id hijack from another principal (M4).
                         emit = None
                     elif existing is not None or len(room.collaborators) < MAX_COLLABORATORS_PER_ROOM:
                         room.collaborators[cid] = _CollabCursor(
@@ -319,7 +315,11 @@ class DiagramLiveHub:
                         }
                 elif kind == "leave" and cid and pid:
                     existing = room.collaborators.get(cid)
-                    removed = room.collaborators.pop(cid, None) if (existing and existing.principal_id == pid) else None
+                    removed = (
+                        room.collaborators.pop(cid, None)
+                        if (existing and existing.principal_id == pid)
+                        else None
+                    )
                     expired = self._prune_cursors_locked(room, now)
                     if removed is not None or expired:
                         emit = {
@@ -333,7 +333,6 @@ class DiagramLiveHub:
                     self._prune_cursors_locked(room, now)
                     cur = room.collaborators.get(cid)
                     if cur is not None and cur.principal_id != pid:
-                        # Reject client_id hijack (M4).
                         emit = None
                     elif cur is not None or len(room.collaborators) < MAX_COLLABORATORS_PER_ROOM:
                         if cur is None:

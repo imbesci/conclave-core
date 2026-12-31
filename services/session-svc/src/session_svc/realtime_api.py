@@ -29,7 +29,9 @@ class PresenceIn(BaseModel):
     principal_id: str = Field(min_length=1, max_length=120)
     online: bool = True
     client_id: str = Field(default="default", min_length=1, max_length=64)
-    every_seconds: float | None = Field(default=None, ge=5, le=120, description="How often this page says so again")
+    every_seconds: float | None = Field(
+        default=None, ge=5, le=120, description="How often this page says so again"
+    )
 
 
 class TypingIn(BaseModel):
@@ -49,7 +51,9 @@ class StreamEventIn(BaseModel):
     step_id: str | None = Field(default=None, max_length=120)
     tool: str | None = Field(default=None, max_length=120)
     label: str | None = Field(default=None, max_length=240)
-    title: str | None = Field(default=None, max_length=120, description="On a delegate step: what the lead calls it")
+    title: str | None = Field(
+        default=None, max_length=120, description="On a delegate step: what the lead calls it"
+    )
     started_at: str | None = Field(default=None, max_length=64)
     ended_at: str | None = Field(default=None, max_length=64)
     status: str | None = Field(default=None, max_length=32)
@@ -87,7 +91,6 @@ def build_realtime_router(db: Database) -> APIRouter:
                 every_seconds=body.every_seconds,
                 conn=conn,
             )
-        # What it goes by: a page that is told nothing here, by an older version, has to report every 15 seconds.
         return {"ok": True, "viewers": hub.active_presence(space_id), "every_seconds": body.every_seconds}
 
     @router.post("/v1/spaces/{space_id}/typing")
@@ -131,8 +134,6 @@ def build_realtime_router(db: Database) -> APIRouter:
     def push_task_stream(task_id: str, body: StreamEventIn, _=AppCaller) -> dict:
         """Ephemeral live streaming update from an active agent task (never written to WORM audit)."""
         with db.tx(bind_trace=False) as conn:
-            # FOR SHARE serializes cleanly against deliver()/set_status() exclusive task UPDATEs (M9). The root first, as
-            # there: ending a run locks it and then its subagents.
             conn.execute(
                 "select 1 from task where task_id = (select root_task_id from task where task_id = %s) for share",
                 (task_id,),
@@ -161,7 +162,6 @@ def build_realtime_router(db: Database) -> APIRouter:
             ).fetchone()
             if not t:
                 raise HTTPException(404, "unknown task")
-            # The live answer is the lead's. Of a subagent only the steps are shown, under the lead's.
             is_child = t["parent_task_id"] is not None
             if is_child and body.kind != "activity":
                 return {"ignored": True, "reason": "child_stream_activity_only"}
@@ -171,7 +171,10 @@ def build_realtime_router(db: Database) -> APIRouter:
                     return {"ignored": True, "status": t["status"]}
                 if t["root_task_id"] != task_id:
                     if not t["root_status"] or t["root_status"] != "running":
-                        return {"ignored": True, "status": t["root_status"] if t["root_status"] else "missing"}
+                        return {
+                            "ignored": True,
+                            "status": t["root_status"] if t["root_status"] else "missing",
+                        }
                     run_started_at = t["root_created_at"]
             if body.kind != "clear" and t["epoch"] != t["space_current_epoch"]:
                 return {"ignored": True, "status": "stale_epoch"}
@@ -186,7 +189,6 @@ def build_realtime_router(db: Database) -> APIRouter:
                 root_parent_id=t["tr_parent_id"],
             )
             vis_epoch = int(t["epoch"]) if tr_epoch is None else min(int(t["epoch"]), tr_epoch)
-            # A draft shows what the agent has read, so it is for the people who may open the finished answer.
             vis_labels = sorted({*tr_labels, *(t["ctx_labels"] or ())})
             if is_child:
                 child_task_id_out = None
@@ -243,7 +245,6 @@ def build_realtime_router(db: Database) -> APIRouter:
     @router.get("/v1/spaces/{space_id}/live-stream")
     async def space_live_stream(space_id: str, viewer: str, _=EdgeOrCoreCaller):
         """Per-viewer SSE stream of active task token/activity drafts and space refresh events."""
-        # Listen first and look second: what happens in between then comes twice, not never.
         q, unsub = hub.subscribe(space_id)
         try:
             return await asyncio.to_thread(lambda: _live_stream(space_id, viewer, q, unsub))
@@ -282,9 +283,7 @@ def build_realtime_router(db: Database) -> APIRouter:
             with db.tx() as conn:
                 return thread_root_visible(conn, space, floor, permitted, tr_id)
 
-        def _entry_visible(
-            ev: dict[str, Any], floor: int, permitted: set[int]
-        ) -> bool | None:
+        def _entry_visible(ev: dict[str, Any], floor: int, permitted: set[int]) -> bool | None:
             """Fast in-memory check: True/False if decisive, None if a thread_root_id DB lookup is needed."""
             vis_ep = ev.get("_vis_epoch")
             ev_ep = vis_ep if isinstance(vis_ep, int) else ev.get("epoch")
@@ -301,15 +300,15 @@ def build_realtime_router(db: Database) -> APIRouter:
         async def _gen():
             cur_min_epoch = min_epoch
             cur_mine = mine
-            last_check = checked_at  # when the last check began: a change during it counts as after it
+            last_check = checked_at
             last_keepalive = time.monotonic()
-            check_interval = 2.0  # while nobody tells us about changes; see access_watch
+            check_interval = 2.0
             anyway_after = backstop()
             keepalive_interval = 10.0
             unwake = watch.wake(viewer, q)
 
             sees_other_things = False
-            unsure = False  # something was held back for a label that may be newer than the last check
+            unsure = False
 
             async def _look_again() -> bool:
                 nonlocal cur_min_epoch, cur_mine, last_check, sees_other_things, unsure
@@ -325,14 +324,13 @@ def build_realtime_router(db: Database) -> APIRouter:
                 if initial_presence:
                     yield f"data: {json.dumps({'type': 'presence', 'space_id': space_id, 'viewers': initial_presence}, separators=(',', ':'))}\n\n"
                 while True:
-                    # Membership, wall-crossings, active flag and entitlements, before anything is sent (M7/H1/C3).
                     if (
                         watch.due(viewer, last_check, alone_every=check_interval, backstop=anyway_after)
                         or (unsure and time.monotonic() - last_check >= check_interval)
                     ) and not await _look_again():
                         yield f"data: {json.dumps({'type': 'revoked', 'space_id': space_id})}\n\n"
                         return
-                    if sees_other_things:  # more or less of the same room, which the page has to load again
+                    if sees_other_things:
                         sees_other_things = False
                         yield f"data: {json.dumps({'type': 'space_event', 'kind': 'message', 'reason': 'access', 'space_id': space_id, 'epoch': cur_min_epoch})}\n\n"
                     if time.monotonic() - last_keepalive >= keepalive_interval:
@@ -341,18 +339,28 @@ def build_realtime_router(db: Database) -> APIRouter:
                     try:
                         ev = await asyncio.wait_for(q.get(), timeout=check_interval)
                     except TimeoutError:
-                        told.clear()  # what was queued while the snapshot was taken has been dealt with
+                        told.clear()
                         continue
                     if ev is WAKE:
                         continue
-                    if watch.due(viewer, last_check, alone_every=check_interval, backstop=anyway_after) and not await _look_again():
+                    if (
+                        watch.due(viewer, last_check, alone_every=check_interval, backstop=anyway_after)
+                        and not await _look_again()
+                    ):
                         yield f"data: {json.dumps({'type': 'revoked', 'space_id': space_id})}\n\n"
                         return
-                    if ev.get("kind") in ("token", "thinking", "writing", "clear") and ev.get("task_id") in told:
+                    if (
+                        ev.get("kind") in ("token", "thinking", "writing", "clear")
+                        and ev.get("task_id") in told
+                    ):
                         if 0 < (ev.get("seq") or 0) <= told[ev["task_id"]]:
-                            continue  # already in the snapshot this began with
+                            continue
                         del told[ev["task_id"]]
-                    if ev.get("type") == "space_event" and ev.get("kind") == "epoch" and not await _look_again():
+                    if (
+                        ev.get("type") == "space_event"
+                        and ev.get("kind") == "epoch"
+                        and not await _look_again()
+                    ):
                         yield f"data: {json.dumps({'type': 'revoked', 'space_id': space_id})}\n\n"
                         return
                     if ev.get("type") == "typing":
@@ -373,7 +381,6 @@ def build_realtime_router(db: Database) -> APIRouter:
                         continue
                     vis = _entry_visible(ev, cur_min_epoch, cur_mine)
                     if vis is False and ev.get("_vis_labels"):
-                        # Perhaps a label made since the last look. That changes nobody's access, so nobody tells us.
                         unsure = True
                     if unsure and not vis and time.monotonic() - last_check >= check_interval:
                         if not await _look_again():

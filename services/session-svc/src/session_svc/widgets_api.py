@@ -42,27 +42,36 @@ PREVIEW = "preview"
 MAX_WIDGETS = 40
 MAX_READS_PER_MINUTE = 30
 MAX_STORED_ROWS = 400
-MAX_SOURCE_ROWS = 200  # the most `store1.query` gives
+MAX_SOURCE_ROWS = 200
 MAX_STORED_BYTES = 200_000
-READING_SECONDS = 40  # after this a read that never came back no longer holds the others up
-RETRY_SECONDS = 60  # how long a failed read rests before it is tried again unasked
-FORCE_SECONDS = 5  # "Refresh" again within this does nothing
+READING_SECONDS = 40
+RETRY_SECONDS = 60
+FORCE_SECONDS = 5
 
 Name = Field(pattern=r"^[a-z][a-z0-9_]{0,39}$")
 RecordKind = Literal["exposure", "position", "deal", "memo", "note"]
 
-# What can be asked of the data source, in people's words. `store1.query` checks every query against its own list again.
 FIELDS: list[dict[str, Any]] = [
     {"field": "exposure", "label": "Exposure", "type": "number", "kinds": ["exposure"]},
     {"field": "limit", "label": "Limit", "type": "number", "kinds": ["exposure"]},
     {"field": "notional", "label": "Notional", "type": "number", "kinds": ["position"]},
     {"field": "pnl", "label": "P&L", "type": "number", "kinds": ["position"]},
-    {"field": "issuer", "label": "Issuer", "type": "text", "kinds": ["exposure", "position", "deal", "memo", "note"]},
+    {
+        "field": "issuer",
+        "label": "Issuer",
+        "type": "text",
+        "kinds": ["exposure", "position", "deal", "memo", "note"],
+    },
     {"field": "sector", "label": "Sector", "type": "text", "kinds": ["exposure", "position", "deal"]},
     {"field": "rating", "label": "Rating", "type": "text", "kinds": ["exposure", "position"]},
     {"field": "book", "label": "Book", "type": "text", "kinds": ["position"]},
     {"field": "desk", "label": "Desk", "type": "text", "kinds": ["position"]},
-    {"field": "title", "label": "Title", "type": "text", "kinds": ["exposure", "position", "deal", "memo", "note"]},
+    {
+        "field": "title",
+        "label": "Title",
+        "type": "text",
+        "kinds": ["exposure", "position", "deal", "memo", "note"],
+    },
 ]
 KINDS = [
     {"kind": "exposure", "label": "Exposures"},
@@ -73,7 +82,6 @@ KINDS = [
 ]
 
 
-# ------------------------------------------------------------------ the recipe
 class Strict(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -144,7 +152,6 @@ class WidgetQuery(Strict):
         out = self.model_dump(exclude={"last_days", "compare_days"}, exclude_defaults=True, exclude_none=True)
         out["kind"], out["limit"] = self.kind, self.limit
         if self.series_by:
-            # Newest first, so a long period loses its oldest points and not its latest.
             out.setdefault("sort_by", [{"field": "period", "direction": "desc"}])
             out["start_date"] = (today - timedelta(days=self.last_days or 365)).date().isoformat()
         if self.compare_days:
@@ -158,14 +165,17 @@ class WidgetSpec(Strict):
     type: Literal["data", "inbox", "recent"]
     block: Literal["number", "table", "bar", "line", "donut"] | None = None
     query: WidgetQuery | None = None
-    value: str | None = Field(default=None, max_length=48)  # the column a number, bar, line or donut shows
+    value: str | None = Field(default=None, max_length=48)
     labels: dict[str, str] = Field(default_factory=dict, max_length=20)
-    percent: list[str] = Field(default_factory=list, max_length=10)  # columns that hold a fraction of 1
+    percent: list[str] = Field(default_factory=list, max_length=10)
 
     @field_validator("labels")
     @classmethod
     def _names(cls, v: dict[str, str]) -> dict[str, str]:
-        if any(not re.fullmatch(r"[a-z][a-z0-9_]{0,59}", k) or not 0 < len(t.strip()) <= 60 or "\x00" in t for k, t in v.items()):
+        if any(
+            not re.fullmatch(r"[a-z][a-z0-9_]{0,59}", k) or not 0 < len(t.strip()) <= 60 or "\x00" in t
+            for k, t in v.items()
+        ):
             raise ValueError("each label names a column in up to 60 characters")
         return {k: t.strip() for k, t in v.items()}
 
@@ -197,7 +207,13 @@ class WidgetSpec(Strict):
 
     def columns(self) -> set[str]:
         q = self.query
-        return {m.name for m in q.measures} | {r.name for r in q.ratios} | {f"{s}_share" for s in q.share_of_total} if q else set()
+        return (
+            {m.name for m in q.measures}
+            | {r.name for r in q.ratios}
+            | {f"{s}_share" for s in q.share_of_total}
+            if q
+            else set()
+        )
 
 
 def _measure(name: str, op: str, field: str | None = None) -> dict[str, Any]:
@@ -209,56 +225,156 @@ LIMIT = _measure("total_limit", "sum", "limit")
 NOTIONAL = _measure("total_notional", "sum", "notional")
 PNL = _measure("total_pnl", "sum", "pnl")
 USED = {"name": "used", "numerator": "total_exposure", "denominator": "total_limit"}
-WORDS = {"total_exposure": "Exposure", "total_limit": "Limit", "total_notional": "Notional", "total_pnl": "P&L",
-         "used": "Limit used", "records": "Records"}  # fmt: skip
+WORDS = {
+    "total_exposure": "Exposure",
+    "total_limit": "Limit",
+    "total_notional": "Notional",
+    "total_pnl": "P&L",
+    "used": "Limit used",
+    "records": "Records",
+}
 
 
-def _data(block: str, kind: str, measures: list[dict], *, value: str | None = None, percent: list[str] | None = None, **query):
+def _data(
+    block: str,
+    kind: str,
+    measures: list[dict],
+    *,
+    value: str | None = None,
+    percent: list[str] | None = None,
+    **query,
+):
     names = [m["name"] for m in measures] + [r["name"] for r in query.get("ratios", [])]
     return {
-        "type": "data", "block": block, "query": {"kind": kind, "measures": measures, **query},
-        "value": value or names[0], "labels": {n: WORDS[n] for n in names if n in WORDS}, "percent": percent or [],
-    }  # fmt: skip
+        "type": "data",
+        "block": block,
+        "query": {"kind": kind, "measures": measures, **query},
+        "value": value or names[0],
+        "labels": {n: WORDS[n] for n in names if n in WORDS},
+        "percent": percent or [],
+    }
 
 
-# What the gallery offers. `default` ones are on a new board, in this order.
 PRESETS: list[dict[str, Any]] = [
-    {"key": "inbox", "title": "For you", "description": "What waits for you to decide or answer, then your unread notifications.",
-     "size": "m", "default": True, "spec": {"type": "inbox"}},
-    {"key": "recent", "title": "Recent chats", "description": "The chats you were in last.",
-     "size": "m", "default": True, "spec": {"type": "recent"}},
-    {"key": "exposure_total", "title": "Total exposure", "description": "All the exposure you can see, in one number.",
-     "size": "s", "default": True, "spec": _data("number", "exposure", [EXPOSURE])},
-    {"key": "limit_used", "title": "Limit used", "description": "Exposure as a share of the limits set for it.",
-     "size": "s", "default": True,
-     "spec": _data("number", "exposure", [EXPOSURE, LIMIT], ratios=[USED], value="used", percent=["used"])},
-    {"key": "pnl_total", "title": "P&L", "description": "Profit and loss across the positions you can see.",
-     "size": "s", "default": True, "spec": _data("number", "position", [PNL])},
-    {"key": "notional_total", "title": "Notional", "description": "The size of the positions you can see.",
-     "size": "s", "default": True, "spec": _data("number", "position", [NOTIONAL])},
-    {"key": "exposure_sector", "title": "Exposure by sector", "description": "Where the exposure sits.",
-     "size": "m", "default": True,
-     "spec": _data("bar", "exposure", [EXPOSURE], group_by=["sector"], sort_by=[{"field": "total_exposure"}])},
-    {"key": "limits_issuer", "title": "Closest to their limit", "description": "Issuers by how much of their limit is used.",
-     "size": "m", "default": True,
-     "spec": _data("table", "exposure", [EXPOSURE, LIMIT], ratios=[USED], group_by=["issuer"], value="used", percent=["used"],
-                   sort_by=[{"field": "used"}])},
-    {"key": "pnl_book", "title": "P&L by book", "description": "Which books make and lose money.",
-     "size": "m", "default": False,
-     "spec": _data("bar", "position", [PNL], group_by=["book"], sort_by=[{"field": "total_pnl"}])},
-    {"key": "rating_mix", "title": "Exposure by rating", "description": "How the exposure splits across ratings.",
-     "size": "m", "default": False,
-     "spec": _data("donut", "exposure", [EXPOSURE], group_by=["rating"], sort_by=[{"field": "total_exposure"}], limit=8)},
-    {"key": "positions_issuer", "title": "Largest positions", "description": "Notional and P&L for each issuer.",
-     "size": "m", "default": False,
-     "spec": _data("table", "position", [NOTIONAL, PNL], group_by=["issuer"], sort_by=[{"field": "total_notional"}])},
-    {"key": "exposure_time", "title": "Exposure over time", "description": "Total exposure for each month of the last year.",
-     "size": "l", "default": False,
-     "spec": _data("line", "exposure", [EXPOSURE], series_by="month", last_days=365, limit=100)},
-]  # fmt: skip
+    {
+        "key": "inbox",
+        "title": "For you",
+        "description": "What waits for you to decide or answer, then your unread notifications.",
+        "size": "m",
+        "default": True,
+        "spec": {"type": "inbox"},
+    },
+    {
+        "key": "recent",
+        "title": "Recent chats",
+        "description": "The chats you were in last.",
+        "size": "m",
+        "default": True,
+        "spec": {"type": "recent"},
+    },
+    {
+        "key": "exposure_total",
+        "title": "Total exposure",
+        "description": "All the exposure you can see, in one number.",
+        "size": "s",
+        "default": True,
+        "spec": _data("number", "exposure", [EXPOSURE]),
+    },
+    {
+        "key": "limit_used",
+        "title": "Limit used",
+        "description": "Exposure as a share of the limits set for it.",
+        "size": "s",
+        "default": True,
+        "spec": _data("number", "exposure", [EXPOSURE, LIMIT], ratios=[USED], value="used", percent=["used"]),
+    },
+    {
+        "key": "pnl_total",
+        "title": "P&L",
+        "description": "Profit and loss across the positions you can see.",
+        "size": "s",
+        "default": True,
+        "spec": _data("number", "position", [PNL]),
+    },
+    {
+        "key": "notional_total",
+        "title": "Notional",
+        "description": "The size of the positions you can see.",
+        "size": "s",
+        "default": True,
+        "spec": _data("number", "position", [NOTIONAL]),
+    },
+    {
+        "key": "exposure_sector",
+        "title": "Exposure by sector",
+        "description": "Where the exposure sits.",
+        "size": "m",
+        "default": True,
+        "spec": _data(
+            "bar", "exposure", [EXPOSURE], group_by=["sector"], sort_by=[{"field": "total_exposure"}]
+        ),
+    },
+    {
+        "key": "limits_issuer",
+        "title": "Closest to their limit",
+        "description": "Issuers by how much of their limit is used.",
+        "size": "m",
+        "default": True,
+        "spec": _data(
+            "table",
+            "exposure",
+            [EXPOSURE, LIMIT],
+            ratios=[USED],
+            group_by=["issuer"],
+            value="used",
+            percent=["used"],
+            sort_by=[{"field": "used"}],
+        ),
+    },
+    {
+        "key": "pnl_book",
+        "title": "P&L by book",
+        "description": "Which books make and lose money.",
+        "size": "m",
+        "default": False,
+        "spec": _data("bar", "position", [PNL], group_by=["book"], sort_by=[{"field": "total_pnl"}]),
+    },
+    {
+        "key": "rating_mix",
+        "title": "Exposure by rating",
+        "description": "How the exposure splits across ratings.",
+        "size": "m",
+        "default": False,
+        "spec": _data(
+            "donut",
+            "exposure",
+            [EXPOSURE],
+            group_by=["rating"],
+            sort_by=[{"field": "total_exposure"}],
+            limit=8,
+        ),
+    },
+    {
+        "key": "positions_issuer",
+        "title": "Largest positions",
+        "description": "Notional and P&L for each issuer.",
+        "size": "m",
+        "default": False,
+        "spec": _data(
+            "table", "position", [NOTIONAL, PNL], group_by=["issuer"], sort_by=[{"field": "total_notional"}]
+        ),
+    },
+    {
+        "key": "exposure_time",
+        "title": "Exposure over time",
+        "description": "Total exposure for each month of the last year.",
+        "size": "l",
+        "default": False,
+        "spec": _data("line", "exposure", [EXPOSURE], series_by="month", last_days=365, limit=100),
+    },
+]
 
 
-# ------------------------------------------------------------------ bodies
 RefreshMinutes = Literal[15, 60, 1440]
 
 
@@ -316,7 +432,6 @@ class ReadsDoneIn(BaseModel):
     results: list[ReadResult] = Field(max_length=MAX_WIDGETS)
 
 
-# ------------------------------------------------------------------ the board
 def _require(conn, principal_id: str) -> None:
     require_active_human(conn, principal_id)
     if not is_feature_enabled(conn, FEATURE, principal_id):
@@ -329,20 +444,45 @@ def _one_at_a_time(conn, principal_id: str) -> None:
 
 
 def _insert(
-    conn, owner: str, *, title: str, spec: dict, size: str, position: int, refresh_minutes: int = 15, label_ids: list[int] | None = None,
+    conn,
+    owner: str,
+    *,
+    title: str,
+    spec: dict,
+    size: str,
+    position: int,
+    refresh_minutes: int = 15,
+    label_ids: list[int] | None = None,
     share_id: str | None = None,
 ) -> str:
     widget_id = new_id("wg")
     conn.execute(
         """insert into widget (widget_id, owner_id, title, spec, size, position, refresh_minutes, label_ids, share_id)
            values (%s, %s, %s, %s, %s, %s, %s, %s, %s)""",
-        (widget_id, owner, title, json.dumps(spec), size, position, refresh_minutes, label_ids or [], share_id),
+        (
+            widget_id,
+            owner,
+            title,
+            json.dumps(spec),
+            size,
+            position,
+            refresh_minutes,
+            label_ids or [],
+            share_id,
+        ),
     )
     return widget_id
 
 
 def add_widget(
-    conn, owner: str, *, title: str, spec: WidgetSpec, size: str, refresh_minutes: int, label_ids: list[int] | None = None
+    conn,
+    owner: str,
+    *,
+    title: str,
+    spec: WidgetSpec,
+    size: str,
+    refresh_minutes: int,
+    label_ids: list[int] | None = None,
 ) -> str:
     """Put a widget last on somebody's board. ``label_ids`` are of what an agent had read when it wrote the title and the question."""
     act_as(conn, owner)
@@ -350,36 +490,65 @@ def add_widget(
     _one_at_a_time(conn, owner)
     _seed(conn, owner)
     have = conn.execute(
-        "select count(*)::int as n, coalesce(max(position), -1) + 1 as next from widget where owner_id = %s and share_id is null", (owner,)
+        "select count(*)::int as n, coalesce(max(position), -1) + 1 as next from widget where owner_id = %s and share_id is null",
+        (owner,),
     ).fetchone()
     if have["n"] >= MAX_WIDGETS:
         raise HTTPException(409, f"a board holds up to {MAX_WIDGETS} widgets; remove one first")
-    return _insert(conn, owner, title=title, spec=_dump(spec), size=size, position=have["next"],
-                   refresh_minutes=refresh_minutes, label_ids=label_ids)  # fmt: skip
+    return _insert(
+        conn,
+        owner,
+        title=title,
+        spec=_dump(spec),
+        size=size,
+        position=have["next"],
+        refresh_minutes=refresh_minutes,
+        label_ids=label_ids,
+    )
 
 
 def change_widget(
-    conn, was: dict[str, Any], *, title: str | None, spec: WidgetSpec | None, size: str | None, refresh_minutes: int | None,
+    conn,
+    was: dict[str, Any],
+    *,
+    title: str | None,
+    spec: WidgetSpec | None,
+    size: str | None,
+    refresh_minutes: int | None,
     label_ids: list[int] | None = None,
 ) -> None:
     new = _dump(spec) if spec else was["spec"]
     conn.execute(
         """update widget set title = %s, spec = %s, size = %s, refresh_minutes = %s, label_ids = %s, updated_at = now()
            where widget_id = %s""",
-        (title or was["title"], json.dumps(new), size or was["size"], refresh_minutes or was["refresh_minutes"],
-         sorted({*was["label_ids"], *(label_ids or [])}), was["widget_id"]),
-    )  # fmt: skip
+        (
+            title or was["title"],
+            json.dumps(new),
+            size or was["size"],
+            refresh_minutes or was["refresh_minutes"],
+            sorted({*was["label_ids"], *(label_ids or [])}),
+            was["widget_id"],
+        ),
+    )
     if new != was["spec"]:
-        # The old answer is to another question. One still being read has nowhere to go now, so it is dropped too.
         conn.execute("delete from widget_result where widget_id = %s", (was["widget_id"],))
 
 
 def _seed(conn, owner: str) -> None:
     """A new board starts with the defaults. Only once: one that was emptied stays empty."""
-    if not conn.execute("insert into board (principal_id) values (%s) on conflict do nothing returning 1", (owner,)).fetchone():
+    if not conn.execute(
+        "insert into board (principal_id) values (%s) on conflict do nothing returning 1", (owner,)
+    ).fetchone():
         return
     for i, p in enumerate(p for p in PRESETS if p["default"]):
-        _insert(conn, owner, title=p["title"], spec=_dump(WidgetSpec.model_validate(p["spec"])), size=p["size"], position=i)
+        _insert(
+            conn,
+            owner,
+            title=p["title"],
+            spec=_dump(WidgetSpec.model_validate(p["spec"])),
+            size=p["size"],
+            position=i,
+        )
 
 
 def _dump(spec: WidgetSpec) -> dict[str, Any]:
@@ -387,7 +556,9 @@ def _dump(spec: WidgetSpec) -> dict[str, Any]:
 
 
 def _current_epoch(conn, owner: str) -> int | None:
-    row = conn.execute("select current_epoch from space where space_id = %s", (f"personal_{owner}",)).fetchone()
+    row = conn.execute(
+        "select current_epoch from space where space_id = %s", (f"personal_{owner}",)
+    ).fetchone()
     return int(row["current_epoch"]) if row else None
 
 
@@ -400,8 +571,12 @@ def _due(w: dict, epoch: int | None, now: datetime, *, force: bool = False) -> b
         return not w["tried_at"] or w["tried_at"] < now - timedelta(seconds=FORCE_SECONDS)
     if w["error"] and w["tried_at"] and w["tried_at"] > now - timedelta(seconds=RETRY_SECONDS):
         return False
-    # A new epoch means what they may see has changed, so the answer may have too.
-    return not w["fetched_at"] or bool(w["error"]) or w["epoch"] != epoch or w["fetched_at"] < now - timedelta(minutes=w["refresh_minutes"])
+    return (
+        not w["fetched_at"]
+        or bool(w["error"])
+        or w["epoch"] != epoch
+        or w["fetched_at"] < now - timedelta(minutes=w["refresh_minutes"])
+    )
 
 
 _WIDGETS = """
@@ -413,7 +588,11 @@ where w.owner_id = %s and w.share_id is not distinct from %s order by w.position
 
 def widgets_of(conn, owner: str, mine: set[int], share_id: str | None = None) -> list[dict[str, Any]]:
     """The widgets on their own Home, or their copies of those on a team board, without those an agent wrote from something they may no longer read."""
-    return [w for w in conn.execute(_WIDGETS, (owner, share_id)).fetchall() if label_set_readable(w["label_ids"], mine)]
+    return [
+        w
+        for w in conn.execute(_WIDGETS, (owner, share_id)).fetchall()
+        if label_set_readable(w["label_ids"], mine)
+    ]
 
 
 def _board(conn, viewer: str, share_id: str | None = None) -> dict[str, Any]:
@@ -422,20 +601,34 @@ def _board(conn, viewer: str, share_id: str | None = None) -> dict[str, Any]:
     out = []
     for w in widgets_of(conn, viewer, mine, share_id):
         readable = label_set_readable(w["answer_labels"], mine)
-        out.append({
-            **{k: w[k] for k in ("widget_id", "title", "spec", "size", "refresh_minutes", "created_at", "updated_at")},
-            "rows": w["rows"] if readable else None,
-            "fetched_at": w["fetched_at"] if readable else None,
-            "error": w["error"],
-            "due": _due(w, epoch, now) or not readable,
-        })  # fmt: skip
+        out.append(
+            {
+                **{
+                    k: w[k]
+                    for k in (
+                        "widget_id",
+                        "title",
+                        "spec",
+                        "size",
+                        "refresh_minutes",
+                        "created_at",
+                        "updated_at",
+                    )
+                },
+                "rows": w["rows"] if readable else None,
+                "fetched_at": w["fetched_at"] if readable else None,
+                "error": w["error"],
+                "due": _due(w, epoch, now) or not readable,
+            }
+        )
     return {"widgets": out, "max_widgets": MAX_WIDGETS}
 
 
 def _own(conn, widget_id: str, actor: str) -> dict[str, Any]:
     """One on their own Home. A copy from a team board is for reading only."""
     row = conn.execute(
-        "select * from widget where widget_id = %s and owner_id = %s and share_id is null for update", (widget_id, actor)
+        "select * from widget where widget_id = %s and owner_id = %s and share_id is null for update",
+        (widget_id, actor),
     ).fetchone()
     if not row:
         raise HTTPException(404, "widget not found")
@@ -445,7 +638,11 @@ def _own(conn, widget_id: str, actor: str) -> dict[str, Any]:
 def _stored_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Flat values only, and no more than a card can show."""
     flat = [
-        {str(k)[:60]: (v[:500] if isinstance(v, str) else v) for k, v in r.items() if v is None or isinstance(v, bool | int | float | str)}
+        {
+            str(k)[:60]: (v[:500] if isinstance(v, str) else v)
+            for k, v in r.items()
+            if v is None or isinstance(v, bool | int | float | str)
+        }
         for r in rows[:MAX_STORED_ROWS]
     ]
     while flat and len(json.dumps(flat)) > MAX_STORED_BYTES:
@@ -475,7 +672,12 @@ def build_widgets_router(db: Database) -> APIRouter:
     def add(body: WidgetIn, _=EdgeOrCoreCaller) -> dict[str, Any]:
         with db.tx() as conn:
             widget_id = add_widget(
-                conn, body.actor, title=body.title, spec=body.spec, size=body.size, refresh_minutes=body.refresh_minutes
+                conn,
+                body.actor,
+                title=body.title,
+                spec=body.spec,
+                size=body.size,
+                refresh_minutes=body.refresh_minutes,
             )
             return {"widget_id": widget_id}
 
@@ -485,7 +687,14 @@ def build_widgets_router(db: Database) -> APIRouter:
             act_as(conn, body.actor)
             _require(conn, body.actor)
             was = _own(conn, widget_id, body.actor)
-            change_widget(conn, was, title=body.title, spec=body.spec, size=body.size, refresh_minutes=body.refresh_minutes)
+            change_widget(
+                conn,
+                was,
+                title=body.title,
+                spec=body.spec,
+                size=body.size,
+                refresh_minutes=body.refresh_minutes,
+            )
             return {"widget_id": widget_id}
 
     @router.delete("/v1/widgets/{widget_id}")
@@ -507,9 +716,13 @@ def build_widgets_router(db: Database) -> APIRouter:
             act_as(conn, body.actor)
             _require(conn, body.actor)
             _one_at_a_time(conn, body.actor)
-            have = [r["widget_id"] for r in conn.execute(
-                "select widget_id from widget where owner_id = %s and share_id is null order by position, created_at, widget_id", (body.actor,)
-            ).fetchall()]  # fmt: skip
+            have = [
+                r["widget_id"]
+                for r in conn.execute(
+                    "select widget_id from widget where owner_id = %s and share_id is null order by position, created_at, widget_id",
+                    (body.actor,),
+                ).fetchall()
+            ]
             named = [w for w in dict.fromkeys(body.widget_ids) if w in have]
             wanted = named + [w for w in have if w not in named]
             conn.execute(
@@ -519,7 +732,6 @@ def build_widgets_router(db: Database) -> APIRouter:
             )
             return {"ok": True}
 
-    # -------------------------------------------------------------- reading the data behind them
     @router.post("/v1/widget-reads")
     def begin(body: ReadsIn, _=AgentsOrCoreCaller) -> dict[str, Any]:
         with db.tx() as conn:
@@ -547,7 +759,9 @@ def build_widgets_router(db: Database) -> APIRouter:
                     for share_id in on
                     for w in widgets_of(conn, body.viewer, mine, share_id)
                     if (body.widget_ids is None or w["widget_id"] in body.widget_ids)
-                    and _due(w, epoch, now, force=body.force or not label_set_readable(w["answer_labels"], mine))
+                    and _due(
+                        w, epoch, now, force=body.force or not label_set_readable(w["answer_labels"], mine)
+                    )
                 ]
             if not reads:
                 return {"task_id": None, "reads": []}
@@ -572,28 +786,44 @@ def build_widgets_router(db: Database) -> APIRouter:
             server, _dot, tool = TOOL.partition(".")
             return {
                 "task_id": task_id,
-                "reads": [{"key": k, "server": server, "tool": tool, "args": s.args(now)} for k, s in reads if s.query],
+                "reads": [
+                    {"key": k, "server": server, "tool": tool, "args": s.args(now)}
+                    for k, s in reads
+                    if s.query
+                ],
             }
 
     @router.post("/v1/widget-reads/{task_id}/done")
     def done(task_id: str, body: ReadsDoneIn, _=AgentsOrCoreCaller) -> dict[str, Any]:
         with db.tx() as conn:
-            task = conn.execute("select * from task where task_id = %s and purpose = 'widget' for update", (task_id,)).fetchone()
+            task = conn.execute(
+                "select * from task where task_id = %s and purpose = 'widget' for update", (task_id,)
+            ).fetchone()
             if not task:
                 raise HTTPException(404, "unknown widget read")
             if task["status"] != "running":
                 raise HTTPException(409, f"this read is {task['status']}")
-            read = {r["label_id"] for r in conn.execute("select distinct label_id from read_log where root_task_id = %s", (task_id,)).fetchall()}
+            read = {
+                r["label_id"]
+                for r in conn.execute(
+                    "select distinct label_id from read_log where root_task_id = %s", (task_id,)
+                ).fetchall()
+            }
             for r in body.results:
                 if r.key == PREVIEW:
                     continue
                 if r.error is not None or r.rows is None:
-                    # The last good answer stays, marked as old, unless they were refused: then there is nothing to show.
                     conn.execute(
                         """update widget_result set error = %s, reading_at = null, tried_at = now(),
                                   rows = case when %s then null else rows end, fetched_at = case when %s then null else fetched_at end
                            where widget_id = %s and task_id = %s""",
-                        ((r.error or "the data source sent nothing back")[:300], r.denied, r.denied, r.key, task_id),
+                        (
+                            (r.error or "the data source sent nothing back")[:300],
+                            r.denied,
+                            r.denied,
+                            r.key,
+                            task_id,
+                        ),
                     )
                     continue
                 labels = set(r.label_ids)
@@ -603,12 +833,14 @@ def build_widgets_router(db: Database) -> APIRouter:
                     """update widget_result set rows = %s, label_ids = %s, epoch = %s, error = null, reading_at = null,
                               fetched_at = now(), tried_at = now()
                        where widget_id = %s and task_id = %s""",
-                    # An answer that doesn't say what it came from counts as made from everything the task read.
                     (json.dumps(_stored_rows(r.rows)), sorted(labels or read), task["epoch"], r.key, task_id),
                 )
             conn.execute("update widget_result set reading_at = null where task_id = %s", (task_id,))
             ok = any(r.error is None for r in body.results)
-            conn.execute("update task set status = %s, ended_at = now() where task_id = %s", ("done" if ok else "failed", task_id))
+            conn.execute(
+                "update task set status = %s, ended_at = now() where task_id = %s",
+                ("done" if ok else "failed", task_id),
+            )
             return {"ok": True}
 
     return router

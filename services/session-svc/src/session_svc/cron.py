@@ -48,7 +48,9 @@ def validate_cron(expr: str | None) -> None:
     if expr is None:
         return
     parts = expr.strip().split()
-    if len(parts) != 5 or any(not validate_cron_field(f, lo, hi) for f, (lo, hi) in zip(parts, CRON_BOUNDS, strict=True)):
+    if len(parts) != 5 or any(
+        not validate_cron_field(f, lo, hi) for f, (lo, hi) in zip(parts, CRON_BOUNDS, strict=True)
+    ):
         raise HTTPException(400, "schedule_cron must be a valid 5-field cron expression")
     if parts[0] == "*" and parts[1] == "*":
         raise HTTPException(400, "schedule_cron cannot run every minute; specify a minute or step (e.g. */5)")

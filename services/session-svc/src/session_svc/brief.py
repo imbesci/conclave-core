@@ -29,7 +29,7 @@ from .permissions import can, permission_scopes
 log = logging.getLogger("conclave.brief")
 
 MAX_LINES = 8
-LATE_HOURS = 4  # after an outage, a brief this late is skipped rather than sent in the afternoon
+LATE_HOURS = 4
 
 
 @dataclass(frozen=True)
@@ -97,7 +97,13 @@ def _waiting(conn, r: Reader) -> list[Line]:
         if not can_decide_approval_stage(conn, a, r.principal_id)[0]:
             continue
         where = f" in {a['space_name']}" if a["inside"] and a["space_kind"] != "personal" else ""
-        out.append(Line(f"Approve or decline: {action_words(a['tool'])}{where}", f"/inbox/{a['approval_id']}", at=a["created_at"]))
+        out.append(
+            Line(
+                f"Approve or decline: {action_words(a['tool'])}{where}",
+                f"/inbox/{a['approval_id']}",
+                at=a["created_at"],
+            )
+        )
     asked = conn.execute(
         """select q.space_id, q.message_id, q.label_ids, q.created_at, s.name as space_name, s.kind as space_kind
            from agent_question q join task t using (task_id) join space s on s.space_id = q.space_id
@@ -109,7 +115,13 @@ def _waiting(conn, r: Reader) -> list[Line]:
     for q in asked:
         if r.can_read(q["label_ids"]):
             where = f" in {q['space_name']}" if q["space_kind"] != "personal" else ""
-            out.append(Line(f"Answer the agent’s question{where}", f"/spaces/{q['space_id']}/messages/{q['message_id']}", at=q["created_at"]))
+            out.append(
+                Line(
+                    f"Answer the agent’s question{where}",
+                    f"/spaces/{q['space_id']}/messages/{q['message_id']}",
+                    at=q["created_at"],
+                )
+            )
     return out
 
 
@@ -127,9 +139,15 @@ def _alerts(conn, r: Reader) -> list[Line]:
         (r.principal_id, r.since),
     ).fetchall()
     out = [
-        Line(n["title"], n["link"] or "/notifications", safe=safe_outside_title(conn, n), at=n["created_at"],
-             labels=frozenset(n["label_ids"] or []))
-        for n in rows if r.can_read(n["label_ids"])
+        Line(
+            n["title"],
+            n["link"] or "/notifications",
+            safe=safe_outside_title(conn, n),
+            at=n["created_at"],
+            labels=frozenset(n["label_ids"] or []),
+        )
+        for n in rows
+        if r.can_read(n["label_ids"])
     ]
     runs = conn.execute(
         f"""select p.name, x.label_ids, x.space_id, x.message_id, s.name as space_name, s.kind as space_kind, pr.completed_at
@@ -196,10 +214,18 @@ def _finished(conn, r: Reader) -> list[Line]:
         where = "" if x["space_kind"] == "personal" else f" in {x['space_name']}"
         state = "An answer is ready" if x["status"] == "done" else "Work didn’t finish"
         asked = " ".join((x["prompt"] or "").split())
-        text = f"{state}{where}: “{asked[:90]}{'…' if len(asked) > 90 else ''}”" if asked else f"{state}{where}"
-        out.append(Line(text, f"/spaces/{x['space_id']}/messages/{x['message_id']}", safe=f"{state}{where}", at=x["created_at"],
-                        labels=frozenset(x["label_ids"] or [])))
-    # Finished work of other features (a review grid, a check) arrives as notifications.
+        text = (
+            f"{state}{where}: “{asked[:90]}{'…' if len(asked) > 90 else ''}”" if asked else f"{state}{where}"
+        )
+        out.append(
+            Line(
+                text,
+                f"/spaces/{x['space_id']}/messages/{x['message_id']}",
+                safe=f"{state}{where}",
+                at=x["created_at"],
+                labels=frozenset(x["label_ids"] or []),
+            )
+        )
     more = conn.execute(
         """select * from notification where principal_id = %s and kind not like 'task.%%' and severity = 'info'
              and kind ~ '\\.(finished|failed|done|ready)$' and created_at > %s and cleared_at is null
@@ -209,9 +235,15 @@ def _finished(conn, r: Reader) -> list[Line]:
     from .notify_delivery import safe_outside_title, visible
 
     return out + [
-        Line(n["title"], n["link"] or "/notifications", safe=safe_outside_title(conn, n), at=n["created_at"],
-             labels=frozenset(n["label_ids"] or []))
-        for n in more if visible(conn, n)
+        Line(
+            n["title"],
+            n["link"] or "/notifications",
+            safe=safe_outside_title(conn, n),
+            at=n["created_at"],
+            labels=frozenset(n["label_ids"] or []),
+        )
+        for n in more
+        if visible(conn, n)
     ]
 
 
@@ -229,8 +261,12 @@ def _monitors(conn, r: Reader, where: str, params: dict[str, Any]) -> list[dict]
 @brief_section("monitors", "Monitors that need attention", order=50)
 def _monitor_attention(conn, r: Reader) -> list[Line]:
     return [
-        Line(f"{x['name']}: {'waiting for you to confirm it' if x['state'] == 'confirm' else 'couldn’t check'}",
-             f"/monitors/{x['monitor_id']}", safe="A monitor needs attention", labels=frozenset(x["label_ids"] or []))
+        Line(
+            f"{x['name']}: {'waiting for you to confirm it' if x['state'] == 'confirm' else 'couldn’t check'}",
+            f"/monitors/{x['monitor_id']}",
+            safe="A monitor needs attention",
+            labels=frozenset(x["label_ids"] or []),
+        )
         for x in _monitors(conn, r, "x.state in ('attention', 'confirm')", {})
     ]
 
@@ -301,10 +337,16 @@ def _today(conn, r: Reader) -> list[Line]:
         (r.principal_id,),
     ).fetchall()
     for p in rows:
-        if not p["schedule_enabled"] or not (p["schedule_cron"] or "").strip() or not can_view_playbook(conn, p, r.principal_id):
+        if (
+            not p["schedule_enabled"]
+            or not (p["schedule_cron"] or "").strip()
+            or not can_view_playbook(conn, p, r.principal_id)
+        ):
             continue
         where = "" if p["space_kind"] == "personal" else f" in {p['space_name']}"
-        for at in cron_times(p["schedule_cron"], ZoneInfo(p["schedule_timezone"] or "America/New_York"), r.now, midnight, 1):
+        for at in cron_times(
+            p["schedule_cron"], ZoneInfo(p["schedule_timezone"] or "America/New_York"), r.now, midnight, 1
+        ):
             out.append(
                 Line(
                     f"{at.astimezone(r.tz):%H:%M} {p['name']}{where}",
@@ -313,24 +355,35 @@ def _today(conn, r: Reader) -> list[Line]:
                     at=at,
                 )
             )
-    for x in _monitors(conn, r, "x.state = 'watching' and x.next_check_at >= %(now)s and x.next_check_at < %(end)s", {"now": r.now, "end": midnight}):
-        out.append(Line(f"{x['next_check_at'].astimezone(r.tz):%H:%M} Monitor: {x['name']}", f"/monitors/{x['monitor_id']}",
-                        safe=f"{x['next_check_at'].astimezone(r.tz):%H:%M} A monitor checks", at=x["next_check_at"]))
+    for x in _monitors(
+        conn,
+        r,
+        "x.state = 'watching' and x.next_check_at >= %(now)s and x.next_check_at < %(end)s",
+        {"now": r.now, "end": midnight},
+    ):
+        out.append(
+            Line(
+                f"{x['next_check_at'].astimezone(r.tz):%H:%M} Monitor: {x['name']}",
+                f"/monitors/{x['monitor_id']}",
+                safe=f"{x['next_check_at'].astimezone(r.tz):%H:%M} A monitor checks",
+                at=x["next_check_at"],
+            )
+        )
     return sorted(out, key=lambda x: x.at or r.now)
 
 
-def _gather(conn, principal_id: str, now: datetime, only: tuple[str, ...] | None) -> tuple[Reader, list[tuple[str, str, list[Line]]], bool]:
+def _gather(
+    conn, principal_id: str, now: datetime, only: tuple[str, ...] | None
+) -> tuple[Reader, list[tuple[str, str, list[Line]]], bool]:
     """Who reads, (section, title, lines), and whether a section failed and is missing."""
     expire_wall_crossings(conn, principal_id=principal_id)
     expire_pending_approvals(conn)
     pref = preferences(conn, principal_id)
-    # The brief before this one. Today's was started moments ago, or minutes ago when this is read again to send it,
-    # so the one before that is what counts: `brief_prev_sent_at` keeps it.
     half_a_day_ago = now - timedelta(hours=12)
     last = next(
-        (at for at in (pref["brief_last_sent_at"], pref["brief_prev_sent_at"]) if at and at < half_a_day_ago), None
+        (at for at in (pref["brief_last_sent_at"], pref["brief_prev_sent_at"]) if at and at < half_a_day_ago),
+        None,
     )
-    # Since the last brief, so Monday's covers the weekend; a day when there was none lately.
     since = last if last and last > now - timedelta(days=4) else now - timedelta(days=1)
     reader = Reader(principal_id, viewer_permitted(conn, principal_id), now, since, zone(pref))
     sections, failed = [], False
@@ -349,7 +402,9 @@ def _gather(conn, principal_id: str, now: datetime, only: tuple[str, ...] | None
     return reader, sections, failed
 
 
-def brief_lines(conn, principal_id: str, *, only: tuple[str, ...]) -> tuple[datetime, list[tuple[str, str, list[Line]]], bool]:
+def brief_lines(
+    conn, principal_id: str, *, only: tuple[str, ...]
+) -> tuple[datetime, list[tuple[str, str, list[Line]]], bool]:
     """Since when, and (section, title, lines) of the sections in ``only``, and whether one is missing."""
     reader, sections, failed = _gather(conn, principal_id, datetime.now(UTC), only)
     return reader.since, sections, failed
@@ -360,21 +415,33 @@ def build_brief(conn, principal_id: str, *, now: datetime | None = None) -> dict
     reader, found, _ = _gather(conn, principal_id, now, None)
     sections = [
         {
-            "id": name, "title": title, "total": len(lines),
-            "lines": [{"text": x.text, "safe": x.safe or x.text, "link": x.link, "at": x.at} for x in lines[:MAX_LINES]],
+            "id": name,
+            "title": title,
+            "total": len(lines),
+            "lines": [
+                {"text": x.text, "safe": x.safe or x.text, "link": x.link, "at": x.at}
+                for x in lines[:MAX_LINES]
+            ],
         }
         for name, title, lines in found
     ]
     local = now.astimezone(reader.tz)
-    return {"date": local.date().isoformat(), "since": reader.since, "sections": sections, "headline": _headline(sections)}
+    return {
+        "date": local.date().isoformat(),
+        "since": reader.since,
+        "sections": sections,
+        "headline": _headline(sections),
+    }
 
 
 def _headline(sections: list[dict]) -> str:
     if not sections:
         return "Nothing needs you this morning."
     words = {
-        "waiting": ("approval waiting", "approvals waiting"), "alerts": ("alert", "alerts"),
-        "mentions": ("unread mention", "unread mentions"), "finished": ("piece of finished work", "pieces of finished work"),
+        "waiting": ("approval waiting", "approvals waiting"),
+        "alerts": ("alert", "alerts"),
+        "mentions": ("unread mention", "unread mentions"),
+        "finished": ("piece of finished work", "pieces of finished work"),
         "monitors": ("monitor that needs attention", "monitors that need attention"),
         "grids": ("data room with updates", "data rooms with updates"),
         "today": ("thing scheduled today", "things scheduled today"),
@@ -390,11 +457,22 @@ def outside_brief(conn, brief: dict, allow_body: bool) -> dict[str, Any]:
     """The brief as another app may show it: counts, and each line in its safe wording. ``allow_body`` changes nothing
     here, because a brief gathers from private rooms too."""
     return {
-        "title": f"Your morning brief: {brief['headline']}", "body": "", "label": "Morning brief", "path": "/notifications/brief",
-        "link": public_url("/notifications/brief"), "urgent": False, "kind": "brief", "source": {},
-        "items": [{"title": x["safe"], "link": public_url(x["link"])} for s in brief["sections"] for x in s["lines"]][:10],
+        "title": f"Your morning brief: {brief['headline']}",
+        "body": "",
+        "label": "Morning brief",
+        "path": "/notifications/brief",
+        "link": public_url("/notifications/brief"),
+        "urgent": False,
+        "kind": "brief",
+        "source": {},
+        "items": [
+            {"title": x["safe"], "link": public_url(x["link"])} for s in brief["sections"] for x in s["lines"]
+        ][:10],
         "sections": [
-            {"title": s["title"], "items": [{"title": x["safe"], "link": public_url(x["link"])} for x in s["lines"]]}
+            {
+                "title": s["title"],
+                "items": [{"title": x["safe"], "link": public_url(x["link"])} for x in s["lines"]],
+            }
             for s in brief["sections"]
         ],
     }
@@ -436,14 +514,15 @@ def _start_brief(conn, pref: dict, now: datetime) -> int:
 
     pid = pref["principal_id"]
     for_date = pref["next_brief_at"].astimezone(zone(pref)).date()
-    conn.execute("update user_preference set next_brief_at = %s where principal_id = %s", (next_brief(pref, now), pid))
+    conn.execute(
+        "update user_preference set next_brief_at = %s where principal_id = %s", (next_brief(pref, now), pid)
+    )
     if not is_feature_enabled(conn, "digest", pid):
         return 0
     if pref["next_brief_at"] < now - timedelta(hours=LATE_HOURS):
         return 0
     if pref["brief_last_for_date"] is not None and pref["brief_last_for_date"] >= for_date:
         return 0
-    # The one before moves up a place before this one takes its own, so this brief still covers everything since then.
     conn.execute(
         """update user_preference set brief_last_for_date = %s, brief_prev_sent_at = brief_last_sent_at,
                   brief_last_sent_at = %s where principal_id = %s""",
@@ -455,8 +534,13 @@ def _start_brief(conn, pref: dict, now: datetime) -> int:
             if not brief["sections"] and pref["brief_when_empty"] == "none":
                 return 0
             notification_id = notify_one(
-                conn, pid, kind="brief", title=f"Your morning brief: {brief['headline']}", link="/notifications/brief",
-                dedupe_key=f"brief:{for_date}", source={"for_date": for_date.isoformat()},
+                conn,
+                pid,
+                kind="brief",
+                title=f"Your morning brief: {brief['headline']}",
+                link="/notifications/brief",
+                dedupe_key=f"brief:{for_date}",
+                source={"for_date": for_date.isoformat()},
             )
             if notification_id:
                 queue_brief(conn, notification_id, pid, pref["brief_channels"])

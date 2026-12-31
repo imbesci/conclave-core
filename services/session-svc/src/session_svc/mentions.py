@@ -56,17 +56,23 @@ def decide_audience(conn, space: dict, text: str, to: Literal["people", "agent"]
         to = "agent"
     if to == "people":
         return {"to": "people", "role": None, "mentions": mentions}
-    # The role picked in the box counts, unless it's just the default and the text names another one.
-    return {"to": "agent", "role": called if called and role in (None, "lead") else role or "lead", "mentions": mentions}
+    return {
+        "to": "agent",
+        "role": called if called and role in (None, "lead") else role or "lead",
+        "mentions": mentions,
+    }
 
 
-def who_can_see(conn, space: dict, people: Iterable[str], *, epoch: int, label_ids: Iterable[int]) -> list[str]:
+def who_can_see(
+    conn, space: dict, people: Iterable[str], *, epoch: int, label_ids: Iterable[int]
+) -> list[str]:
     """Those of ``people`` who are members, were there at ``epoch``, and can read ``label_ids``."""
     labels = list(label_ids)
     out = []
     for pid in people:
         member = conn.execute(
-            "select joined_epoch from space_member where space_id = %s and principal_id = %s", (space["space_id"], pid)
+            "select joined_epoch from space_member where space_id = %s and principal_id = %s",
+            (space["space_id"], pid),
         ).fetchone()
         if not member or (space["kind"] == "private" and epoch < member["joined_epoch"]):
             continue

@@ -44,7 +44,6 @@ def _run_concurrent_statement(conn: psycopg.Connection, stmt: str) -> None:
         conn.execute(stmt)
         return
     idx_name = m.group(1)
-    # If an earlier interrupted run left an invalid index, drop it first so IF NOT EXISTS recreates it validly.
     existing = conn.execute(
         """select i.indisvalid
            from pg_index i
@@ -80,20 +79,28 @@ def apply_migrations(url: str) -> list[str]:
 
     applied: list[str] = []
     files = sorted(
-        (f for f in resources.files("conclave_db").joinpath("migrations").iterdir() if f.name.endswith(".sql")),
+        (
+            f
+            for f in resources.files("conclave_db").joinpath("migrations").iterdir()
+            if f.name.endswith(".sql")
+        ),
         key=lambda f: f.name,
     )
-    use_iam = os.environ.get("CONCLAVE_APP_DB_IAM") == "1" and "@" in url and ":" not in url.split("://", 1)[1].split("@", 1)[0]
+    use_iam = (
+        os.environ.get("CONCLAVE_APP_DB_IAM") == "1"
+        and "@" in url
+        and ":" not in url.split("://", 1)[1].split("@", 1)[0]
+    )
     conn_cls = IamConnection if use_iam else psycopg.Connection
     with conn_cls.connect(url, autocommit=True) as conn:
-        # Poll pg_try_advisory_lock instead of blocking pg_advisory_lock so waiting migrators do NOT
-        # hold an open statement/snapshot that deadlocks with another migrator's CREATE INDEX CONCURRENTLY.
         from conclave_telemetry import suppress_tracing
 
         deadline = time.monotonic() + 60.0
         with suppress_tracing():
             while True:
-                got = conn.execute("select pg_try_advisory_lock(hashtext('conclave_app_schema_migrate'))").fetchone()
+                got = conn.execute(
+                    "select pg_try_advisory_lock(hashtext('conclave_app_schema_migrate'))"
+                ).fetchone()
                 if got and got[0]:
                     break
                 if time.monotonic() >= deadline:

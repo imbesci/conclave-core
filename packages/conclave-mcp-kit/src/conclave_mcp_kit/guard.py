@@ -17,9 +17,12 @@ from .core_client import CoreClient
 
 
 def _mcp_args_digest(obj: dict[str, Any]) -> str:
-    return "sha256:" + hashlib.sha256(
-        json.dumps(obj, sort_keys=True, default=str, separators=(",", ":")).encode("utf-8")
-    ).hexdigest()
+    return (
+        "sha256:"
+        + hashlib.sha256(
+            json.dumps(obj, sort_keys=True, default=str, separators=(",", ":")).encode("utf-8")
+        ).hexdigest()
+    )
 
 
 @dataclass(frozen=True)
@@ -71,7 +74,6 @@ class Guard:
         if not claims.allows(full):
             raise PermissionError(f"this token does not allow {full}")
 
-        # Pass 3 #5/#6: Enforce exact args_digest binding and single-use jti on tokens minted for promoted MCP tools.
         if claims.args_digest:
             from .server import CURRENT_MCP_TOOL_ARGS
 
@@ -88,7 +90,9 @@ class Guard:
             now_ts = time.time()
             with self._jti_lock:
                 if len(self._used_promoted_jtis) > 4096:
-                    self._used_promoted_jtis = {k: exp for k, exp in self._used_promoted_jtis.items() if exp > now_ts}
+                    self._used_promoted_jtis = {
+                        k: exp for k, exp in self._used_promoted_jtis.items() if exp > now_ts
+                    }
                 if claims.jti in self._used_promoted_jtis:
                     raise PermissionError(f"{full} promoted approval token has already been used")
                 self._used_promoted_jtis[claims.jti] = float(claims.exp) + 60.0
@@ -125,7 +129,6 @@ class Guard:
         if task.get("space_id") != claims.space or task.get("epoch") != claims.epoch:
             raise PermissionError("token does not match task epoch")
 
-        # A subagent stops with its run, even in the moment before core has closed the subagent's own task.
         root_id = task.get("root_task_id") or claims.root_task
         if root_id != claims.task_id:
             if prefetch_root and root_id == claims.root_task:
@@ -137,7 +140,6 @@ class Guard:
             if not root_ok:
                 raise PermissionError("access changed or task stopped; the task must stop")
 
-        # Enforce live platform kill-switches and connector rollout scopes even for already-minted tokens (fail-closed).
         if has_cfg:
             if isinstance(cfg_res, BaseException):
                 raise cfg_res

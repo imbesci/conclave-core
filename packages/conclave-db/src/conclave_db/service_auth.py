@@ -65,7 +65,7 @@ def _unverified_jwt_exp(token: str) -> float | None:
         payload = json.loads(base64.urlsafe_b64decode(padded))
         exp = payload.get("exp") if isinstance(payload, dict) else None
         return float(exp) if isinstance(exp, (int, float)) else None
-    except Exception:  # noqa: BLE001 - malformed/opaque tokens just fall back to default TTL
+    except Exception:
         return None
 
 
@@ -124,7 +124,6 @@ class ServiceAuth:
                 self._ca_checked_at = now
                 return self._http_client
             if self._http_client is not None:
-                # Let in-flight threads finish on the rotated client instead of closing it out from under them.
                 self._retired_clients.append(self._http_client)
                 if len(self._retired_clients) > 4:
                     self._retired_clients = self._retired_clients[-4:]
@@ -197,7 +196,7 @@ class ServiceAuth:
         status = resp.json().get("status", {})
         if not status.get("authenticated"):
             raise ServiceAuthError("token review rejected the caller")
-        username = status["user"]["username"]  # system:serviceaccount:<ns>:<name>
+        username = status["user"]["username"]
         _, _, namespace, name = username.split(":", 3)
         if self.allowed and f"{namespace}:{name}" not in self.allowed:
             raise ServiceAuthError(f"caller {namespace}:{name} is not allowed")
@@ -208,7 +207,9 @@ def outbound_headers(service_name: str) -> dict[str, str]:
     """Headers for calling another Conclave service, in either mode, including active W3C traceparent."""
     mode = os.environ.get("CONCLAVE_SERVICE_AUTH", "static")
     if mode == "k8s":
-        token = _read_token_file(Path(os.environ.get("CONCLAVE_PROJECTED_TOKEN", "/var/run/secrets/conclave/token")))
+        token = _read_token_file(
+            Path(os.environ.get("CONCLAVE_PROJECTED_TOKEN", "/var/run/secrets/conclave/token"))
+        )
     else:
         token = os.environ.get("CONCLAVE_SERVICE_TOKEN", "dev-service-token")
     return inject_trace_headers({"Authorization": f"Bearer {token}", "X-Conclave-Service": service_name})
