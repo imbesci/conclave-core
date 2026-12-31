@@ -4,6 +4,8 @@ The `core` namespace of Conclave, the multiplayer-agents platform: the label mod
 
 **The one rule:** data may flow to a destination only if every reader of that destination can read the data. A room, a division space, an agent's context, a sandbox and an email are all destinations.
 
+Writing code here? Follow [AGENTS.md](AGENTS.md).
+
 ## Layout
 
 | Path | What it is |
