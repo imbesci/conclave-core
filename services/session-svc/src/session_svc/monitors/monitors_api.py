@@ -27,7 +27,6 @@ from session_svc.access.viewer_access import require_active_principal
 from session_svc.config.common import check_tool_policy_allowed
 from session_svc.files.room_files import active_task, log_reads
 from session_svc.governance.compliance import expire_wall_crossings
-from session_svc.monitors import event_triggers as monitor_events
 from session_svc.monitors.checks import checking, checks_today, link_to, start_check, stop_check
 from session_svc.monitors.definition import (
     MonitorIn,

@@ -22,6 +22,8 @@ from session_svc.access.permissions import (
     require_permission,
 )
 from session_svc.agents.tool_catalog import unknown_tools
+from session_svc.automation.cron import validate_cron as _validate_cron
+from session_svc.automation.cron import validate_timezone as _validate_timezone
 from session_svc.config.common import (
     _DIVISION_ID_RE,
     _SLUG_RE,
@@ -30,8 +32,6 @@ from session_svc.config.common import (
     _is_internal_system_caller,
     _pattern_covered,
     _require_active,
-    _validate_cron,
-    _validate_timezone,
     barrier_conflicts,
     can_view_playbook,
     is_valid_barrier,

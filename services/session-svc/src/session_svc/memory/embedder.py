@@ -283,7 +283,6 @@ def _resolve_openrouter_api_key(conn) -> str:
 
 def _fastembed_available() -> bool:
     try:
-        import fastembed
 
         return True
     except Exception:

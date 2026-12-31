@@ -567,8 +567,6 @@ def _validate_arg_rules(arg_rules: dict[str, Any]) -> None:
         _validate_regex(v, "arg_rules.subject_regex", max_len=200)
 
 
-from session_svc.automation.cron import validate_cron as _validate_cron
-from session_svc.automation.cron import validate_timezone as _validate_timezone
 
 
 def can_view_playbook(conn, pb: dict, viewer: str) -> bool:

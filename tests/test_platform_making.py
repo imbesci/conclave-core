@@ -1013,8 +1013,8 @@ def test_making_one_by_hand_scans_it_before_looking_at_access(m, monkeypatch, pa
     from session_svc.calculators import scenarios_api
     from session_svc.diagrams import diagrams_api
 
-    api = scenarios_api if path == "scenarios" else diagrams_api
-    monkeypatch.setattr(api, "_division_upload_labels", lambda _conn, _space: [m.label])
+    monkeypatch.setattr(scenarios_api, "_division_upload_labels", lambda _conn, _space: [m.label])
+    monkeypatch.setattr(diagrams_api, "_division_upload_labels", lambda _conn, _space: [m.label])
     body = {"created_by": m.id("joe"), "document": doc}
     assert m.s.post(f"/v1/spaces/{m.shared}/{path}", json=body).status_code == 400
     body["document"] = {**doc, "title": "Fine"}
