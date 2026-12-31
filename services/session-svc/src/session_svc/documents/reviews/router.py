@@ -11,7 +11,6 @@ from __future__ import annotations
 from conclave_db import Database
 from fastapi import APIRouter
 
-from session_svc.documents.reviews.applying import _reap_dead_reviews, _shown
 from session_svc.documents.reviews.routes.applying import add_applying_routes
 from session_svc.documents.reviews.routes.direct_edits import add_direct_edits_routes
 from session_svc.documents.reviews.routes.reading import add_reading_routes
@@ -20,8 +19,8 @@ from session_svc.documents.reviews.routes.worker import add_worker_routes
 
 def build_reviews_router(db: Database) -> APIRouter:
     router = APIRouter()
-    add_applying_routes(router, db, _reap_dead_reviews, _shown)
-    add_reading_routes(router, db, _reap_dead_reviews, _shown)
+    add_applying_routes(router, db)
+    add_reading_routes(router, db)
     add_worker_routes(router, db)
     add_direct_edits_routes(router, db)
     return router

@@ -11,6 +11,7 @@ from session_svc.agents.model_pool import require_enabled_model
 from session_svc.config.platform_settings import latest_platform_config
 from session_svc.documents.artifacts.versions import viewer_artifact
 from session_svc.documents.comments_api import comment_labels, load_comments
+from session_svc.documents.reviews.applying import _reap_dead_reviews, _shown
 from session_svc.documents.reviews.prompting import _prompt, result_schema
 from session_svc.documents.reviews.review_state import _mode, _signal
 from session_svc.documents.reviews.schemas import (
@@ -48,7 +49,7 @@ def _load_blocks(body: ApplyIn, art, mode):
     return blocks
 
 
-def add_applying_routes(router: APIRouter, db: Database, _reap_dead_reviews, _shown) -> None:
+def add_applying_routes(router: APIRouter, db: Database) -> None:
     from session_svc.documents.comments_api import build_comments_router
     from session_svc.messages.threads import build_threads_router
 

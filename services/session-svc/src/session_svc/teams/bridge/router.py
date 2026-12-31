@@ -29,12 +29,11 @@ from fastapi import APIRouter
 from session_svc.teams.bridge.routes.binding_admin import add_binding_admin_routes
 from session_svc.teams.bridge.routes.bindings import add_bindings_routes
 from session_svc.teams.bridge.routes.callbacks import add_callbacks_routes
-from session_svc.teams.bridge.schemas import _sync_self_confirmed_links, _validate_user_map
 
 
 def build_bridge_router(db: Database, decide_approval_in_tx) -> APIRouter:
     router = APIRouter()
-    add_bindings_routes(router, db, _sync_self_confirmed_links, _validate_user_map)
-    add_binding_admin_routes(router, db, _sync_self_confirmed_links, _validate_user_map)
+    add_bindings_routes(router, db)
+    add_binding_admin_routes(router, db)
     add_callbacks_routes(router, db, decide_approval_in_tx)
     return router

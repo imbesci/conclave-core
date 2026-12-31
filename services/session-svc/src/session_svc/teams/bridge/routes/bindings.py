@@ -16,13 +16,13 @@ from session_svc.teams.bridge.schemas import (
     RotateSecretIn,
     _can_manage_space_bridge,
     _sanitize_binding,
+    _sync_self_confirmed_links,
+    _validate_user_map,
 )
 from session_svc.teams.bridge.webhook_hosts import _validate_webhook_url
 
 
-def add_bindings_routes(
-    router: APIRouter, db: Database, _sync_self_confirmed_links, _validate_user_map
-) -> None:
+def add_bindings_routes(router: APIRouter, db: Database) -> None:
     @router.post("/v1/channel-bindings", status_code=201)
     def create_channel_binding(body: ChannelBindingIn, _=EdgeOrCoreCaller) -> dict:
         webhook_url = _validate_webhook_url(body.webhook_url)

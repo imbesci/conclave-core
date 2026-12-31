@@ -14,13 +14,13 @@ from session_svc.teams.bridge.schemas import (
     ChannelBindingPatchIn,
     _can_manage_space_bridge,
     _sanitize_binding,
+    _sync_self_confirmed_links,
+    _validate_user_map,
 )
 from session_svc.teams.bridge.webhook_hosts import _validate_webhook_url
 
 
-def add_binding_admin_routes(
-    router: APIRouter, db: Database, _sync_self_confirmed_links, _validate_user_map
-) -> None:
+def add_binding_admin_routes(router: APIRouter, db: Database) -> None:
     @router.get("/v1/admin/division-spaces")
     def list_admin_division_spaces(viewer: str, _=EdgeOrCoreCaller) -> list[dict]:
         """Return division space metadata manageable by `viewer` (never private rooms or personal spaces)."""
