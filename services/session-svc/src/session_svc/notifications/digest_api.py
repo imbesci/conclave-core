@@ -14,7 +14,7 @@ from pydantic import BaseModel, Field
 
 from session_svc.access.viewer_access.rooms import require_active_principal, room_scope
 from session_svc.config.playbook_access import workflow_for_task
-from session_svc.files.uploads import _room_file_min_epoch
+from session_svc.files.uploads.room_files import _room_file_min_epoch
 from session_svc.governance.compliance.wall_crossings import expire_wall_crossings
 from session_svc.spaces.epochs import epoch_info
 from session_svc.spaces.membership.task_context import _context_label_set, _task

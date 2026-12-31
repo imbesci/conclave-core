@@ -12,7 +12,7 @@ from session_svc.claims.evidence.quotes import match_quote, source_words
 from session_svc.claims.evidence.sources import _flatten
 from session_svc.claims.evidence.tables import normalize, table_context_for
 from session_svc.claims.excerpts import snippet
-from session_svc.claims.subjects import names_in
+from session_svc.claims.subjects.names import names_in
 from session_svc.monitors.readings.subjects import READABLE, Earlier, Found, _in_quote, names_subject
 from session_svc.monitors.readings.table_rows import (
     _match_aggregate,

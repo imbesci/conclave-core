@@ -6,7 +6,7 @@ from fastapi import APIRouter, HTTPException
 
 from session_svc.files.text.schemas import ReadAgainIn
 from session_svc.files.text.storage import readable_file, text_status
-from session_svc.live.hub import hub
+from session_svc.live.hub.live_hub import hub
 from session_svc.spaces.membership.lookups import _space
 
 

@@ -747,12 +747,12 @@ def test_the_service_puts_a_misread_fraction_right_and_can_change_nothing_else_o
 
 
 def test_the_service_names_a_stored_event_and_can_rewrite_nothing_of_it(w):
-    from session_svc.automation import events
     from session_svc.automation.event_bus import launching
+    from session_svc.automation.events import emitting
 
     with undone() as conn:
         conn.execute("set local role conclave_core")
-        event_id = events.emit(
+        event_id = emitting.emit(
             conn, "data.changed", ref_id=f"kept_{w.tag}", label_ids=[1], payload={"table": "exposures"}
         )
         row = conn.execute("select * from domain_event where event_id = %s", (event_id,)).fetchone()
@@ -851,8 +851,9 @@ def test_an_email_already_reported_for_one_approval_changes_nothing_for_another(
 
 
 def test_an_event_the_dispatcher_gave_up_on_is_not_shown_as_dispatched(w):
-    from session_svc.automation import events
     from session_svc.automation.event_bus import bus_events, dispatching
+    from session_svc.automation.events import draining
+    from session_svc.automation.events import settings as events_settings
 
     room = w.f.space(w.ann, name=f"Feed {w.tag}")
     epoch = w.one(
@@ -875,15 +876,15 @@ def test_an_event_the_dispatcher_gave_up_on_is_not_shown_as_dispatched(w):
     try:
         with w.f.tx() as conn:
             dispatching._pass_over_events(conn)
-            assert events.record_failure(conn, dispatching.DISPATCHER, again, RuntimeError("busy")) == (
+            assert draining.record_failure(conn, dispatching.DISPATCHER, again, RuntimeError("busy")) == (
                 1,
                 "retry",
             )
-            for _ in range(events.MAX_EVENT_ATTEMPTS):
-                given_up = events.record_failure(
+            for _ in range(events_settings.MAX_EVENT_ATTEMPTS):
+                given_up = draining.record_failure(
                     conn, dispatching.DISPATCHER, dead, RuntimeError("cannot be read")
                 )
-            assert given_up == (events.MAX_EVENT_ATTEMPTS, "failed")
+            assert given_up == (events_settings.MAX_EVENT_ATTEMPTS, "failed")
         listed = {
             e["bus_event_id"]: e["dispatched"]
             for e in ok(

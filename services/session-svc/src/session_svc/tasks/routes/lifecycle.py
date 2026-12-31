@@ -4,7 +4,7 @@ from conclave_db import Database
 from conclave_service import AppCaller
 from fastapi import APIRouter, HTTPException
 
-from session_svc.live.hub import hub
+from session_svc.live.hub.live_hub import hub
 from session_svc.spaces.membership.lookups import _space
 from session_svc.spaces.membership.task_context import _task
 from session_svc.tasks.auto_title import _sanitize_auto_title

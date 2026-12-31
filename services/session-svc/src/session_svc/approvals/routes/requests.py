@@ -16,7 +16,7 @@ from session_svc.approvals.stages import ensure_approval_satisfies_stages, rewri
 from session_svc.approvals.tool_approvals.modes import requires_default_approval
 from session_svc.approvals.who_decides import nobody_for
 from session_svc.config.playbook_access import workflow_for_task
-from session_svc.live.hub import hub
+from session_svc.live.hub.live_hub import hub
 from session_svc.spaces.membership.lookups import _space
 from session_svc.spaces.membership.task_context import _context_label_set, _task
 from session_svc.verification.send_gate.provenance import may_send

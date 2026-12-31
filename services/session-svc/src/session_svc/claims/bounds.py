@@ -7,7 +7,7 @@ from collections.abc import Sequence
 from session_svc.claims.evidence.figures import Figure
 from session_svc.claims.evidence.number_patterns import _RANGE_GAP_RE
 from session_svc.claims.hits.positions import _ClaimSubject
-from session_svc.claims.ready_source import ReadySource
+from session_svc.claims.ready_source.source import ReadySource
 from session_svc.claims.vocabulary import _DOWN, _TARGET_ROLES, _UP
 
 _MOVE_BEFORE_RE = re.compile(

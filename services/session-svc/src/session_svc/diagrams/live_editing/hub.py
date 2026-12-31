@@ -376,7 +376,7 @@ class DiagramLiveHub:
         vis_labels: list[int],
         conn=None,
     ) -> None:
-        from session_svc.live.hub import hub
+        from session_svc.live.hub.live_hub import hub
 
         hub.ensure_pg_listener()
         event: dict[str, Any] = {

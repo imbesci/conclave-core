@@ -22,7 +22,7 @@ from session_svc.documents.reviews.schemas import (
     ApplyIn,
 )
 from session_svc.documents.text_edits import chart_blocks, text_blocks
-from session_svc.files.uploads import _room_file_min_epoch
+from session_svc.files.uploads.room_files import _room_file_min_epoch
 from session_svc.messages.mentions import CHAT_ROLES
 from session_svc.spaces.epochs import epoch_info
 from session_svc.tasks.launches.queueing import enqueue_run

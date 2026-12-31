@@ -3,7 +3,7 @@ from __future__ import annotations
 import json
 import logging
 
-from session_svc.automation import events
+from session_svc.automation.events import draining, emitting, pruning
 from session_svc.automation.jobs import periodic
 from session_svc.spaces.membership.task_context import _context_label_set
 from session_svc.tasks.launches.outcomes import MAX_HANDLE_ATTEMPTS, Outcome, _handle
@@ -30,7 +30,7 @@ def _fail_launch(conn, row: dict, error: str) -> None:
         with conn.transaction():
             _handle(conn, outcome)
     except Exception as exc:
-        event_id = events.emit(
+        event_id = emitting.emit(
             conn,
             "launch.failed",
             ref_id=row["launch_id"],
@@ -43,7 +43,7 @@ def _fail_launch(conn, row: dict, error: str) -> None:
                 "error": error[:500],
             },
         )
-        attempts, status = events.record_failure(
+        attempts, status = draining.record_failure(
             conn, "launch-outcomes", event_id, exc, max_attempts=MAX_HANDLE_ATTEMPTS
         )
         log.exception(
@@ -167,7 +167,7 @@ def _report_unfinished(conn) -> int:
         _handle(c, outcome)
         n += 1
 
-    events.consume(
+    draining.consume(
         conn,
         "launch-outcomes",
         _one,
@@ -180,4 +180,4 @@ def _report_unfinished(conn) -> int:
 
 @periodic("prune-events", seconds=3600)
 def _prune_events(conn) -> int:
-    return events.prune(conn)
+    return pruning.prune(conn)

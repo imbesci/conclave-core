@@ -12,7 +12,7 @@ from fastapi import APIRouter, HTTPException
 
 from session_svc.config.roles import _require_active
 from session_svc.governance.compliance.wall_crossings import expire_wall_crossings
-from session_svc.live.hub import hub
+from session_svc.live.hub.live_hub import hub
 from session_svc.notifications.preferences import public_url
 from session_svc.spaces.membership.task_context import first_time
 from session_svc.teams.bridge.cards import _sanitize_approval_for_bridge, approval_names, build_approval_card

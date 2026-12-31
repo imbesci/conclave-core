@@ -31,9 +31,9 @@ from pydantic import AwareDatetime, BaseModel, Field, field_validator
 
 from session_svc.access.viewer_access.rooms import room_scope
 from session_svc.access.viewer_access.threads import visible_thread
-from session_svc.automation.events import emit
+from session_svc.automation.events.emitting import emit
 from session_svc.governance.compliance.wall_crossings import expire_wall_crossings
-from session_svc.live.hub import hub
+from session_svc.live.hub.live_hub import hub
 from session_svc.spaces.epochs import epoch_info
 from session_svc.spaces.membership.lookups import _principal, _space
 from session_svc.spaces.membership.task_context import _task

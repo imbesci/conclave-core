@@ -22,7 +22,7 @@ from session_svc.config.platform_settings import (
     latest_platform_config,
     lock_platform_config,
 )
-from session_svc.live.hub import hub
+from session_svc.live.hub.live_hub import hub
 from session_svc.spaces.membership.lookups import _principal, _space
 from session_svc.spaces.membership.task_context import _event
 

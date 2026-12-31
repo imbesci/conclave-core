@@ -14,7 +14,7 @@ from session_svc.calculators.scenarios.storage import (
     _insert_scenario_version,
     _scan_doc_dlp,
 )
-from session_svc.files.uploads import _division_upload_labels
+from session_svc.files.uploads.known_files import _division_upload_labels
 from session_svc.governance.content_guard.checking import classify_and_check_room_content
 from session_svc.spaces.membership.lookups import _principal
 

@@ -174,7 +174,7 @@ def add_inbox_routes(router: APIRouter, db: Database) -> None:
                             }
                         )
             from session_svc.calculators.library.promotion_stages import can_decide_promotion_stage
-            from session_svc.calculators.library.serializing import _scope_label
+            from session_svc.calculators.library.serializing.scope_labels import _scope_label
 
             calculator_promotions = []
             if eff_features.get("calculators", True):

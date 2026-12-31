@@ -263,7 +263,7 @@ def test_an_approval_tells_who_can_decide_it_and_settles_for_everyone_else(w):
 
 
 def test_chat_completions_use_room_unread_dots_and_only_unwatched_failures_notify(w):
-    from session_svc.live.hub import hub
+    from session_svc.live.hub.live_hub import hub
 
     def finish(answer: str = "Done", thread_root_id: str | None = None, **kw) -> str:
         t = w.task(w.ada, thread_root_id=thread_root_id)

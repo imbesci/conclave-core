@@ -4,7 +4,7 @@ import json
 from typing import Any
 
 from session_svc.documents.artifacts.render_modes import effective_render_mode
-from session_svc.live.hub import hub
+from session_svc.live.hub.live_hub import hub
 from session_svc.notifications.notify import notify
 
 

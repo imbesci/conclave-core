@@ -7,7 +7,7 @@ from conclave_policy import viewer_permitted
 from conclave_service import EdgeOrCoreCaller
 from fastapi import APIRouter
 
-from session_svc.live.hub import hub
+from session_svc.live.hub.live_hub import hub
 from session_svc.notifications.access import _me
 from session_svc.notifications.delivery.sending import use_database
 from session_svc.notifications.delivery.visibility import approval_notification_visible

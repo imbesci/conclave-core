@@ -10,10 +10,10 @@ from session_svc.access.permissions import can
 from session_svc.access.viewer_access.rooms import room_scope
 from session_svc.access.viewer_access.threads import message_visible_in_scope, thread_root_visible
 from session_svc.calculators.house.delivery import text_with_notes
-from session_svc.files.uploads import _room_file_min_epoch
+from session_svc.files.uploads.room_files import _room_file_min_epoch
 from session_svc.governance.compliance.wall_crossings import expire_wall_crossings
 from session_svc.governance.content_guard.checking import classify_and_check_room_content
-from session_svc.live.hub import hub
+from session_svc.live.hub.live_hub import hub
 from session_svc.messages.history.taint import MemoryIn, _clean_memory_title, _MemoryWriteCaller
 from session_svc.spaces.epochs import epoch_info
 from session_svc.spaces.membership.lookups import _principal, _space

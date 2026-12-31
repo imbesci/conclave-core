@@ -168,7 +168,7 @@ def test_reactivated_people_do_not_get_their_old_scope_back(apps, w):
 
 
 def test_a_draft_is_hidden_from_those_who_cannot_read_its_sources(apps, w):
-    from session_svc.live.hub import hub
+    from session_svc.live.hub.live_hub import hub
 
     s, deal = apps["session"], w.group("deal")
     ann, label = w.person("ann", deal), w.label(deal)
@@ -704,7 +704,7 @@ def test_a_second_different_decision_is_not_reported_as_recorded(apps, w):
 
 def test_open_rooms_hear_of_approvals_and_notices_at_once(apps, w, monkeypatch):
     """The web app reloads a room when told to, so whatever appears in one has to be announced."""
-    from session_svc.live.hub import hub
+    from session_svc.live.hub.live_hub import hub
 
     heard, real = [], hub.publish_space_event
     monkeypatch.setattr(

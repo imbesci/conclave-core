@@ -16,7 +16,7 @@ from conclave_service import EdgeOrCoreCaller, new_id
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field, StringConstraints
 
-from session_svc.files.uploads import _division_upload_labels
+from session_svc.files.uploads.known_files import _division_upload_labels
 from session_svc.grids.questions.rules import Question
 from session_svc.grids.questions.starter_sets import STARTER_SETS
 from session_svc.grids.reading import MAX_COLUMNS, Reader

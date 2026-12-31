@@ -11,7 +11,7 @@ from fastapi import APIRouter, HTTPException
 from session_svc.calculators.library import text_cleaning
 from session_svc.calculators.model import formats, normalising
 from session_svc.calculators.templates.catalog import list_templates as list_scenario_templates
-from session_svc.calculators.workbook import layout
+from session_svc.calculators.workbook.layout import workbook
 from session_svc.documents.artifacts.content_scan import _scan_inline_dlp
 from session_svc.files.room_files import AgentsOrCoreCaller, log_reads
 from session_svc.governance.content_guard.checking import classify_text_to_label_ids
@@ -56,7 +56,7 @@ def add_calculators_routes(router: APIRouter, db: Database) -> None:
                 raise HTTPException(404, "no such calculator in this room")
             doc = json.loads(art["inline_content"])
             model = normalising.load(doc)
-            plan = layout.workbook(model)
+            plan = workbook.workbook(model)
             labels = sorted(set(art["label_ids"] or []))
             log_reads(
                 conn,
@@ -136,7 +136,7 @@ def add_calculators_routes(router: APIRouter, db: Database) -> None:
                 )
             desired_slug = (body.slug or "").strip() or text_cleaning.slugify_title(clean_title)
             from session_svc.calculators import plain_words as words
-            from session_svc.calculators.library.serializing import _unique_personal_slug
+            from session_svc.calculators.library.serializing.slugs import _unique_personal_slug
 
             slug = _unique_personal_slug(conn, actor, desired_slug)
             _raw, sha = text_cleaning.document_digest(doc)

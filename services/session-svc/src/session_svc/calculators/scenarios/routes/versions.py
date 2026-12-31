@@ -24,9 +24,9 @@ from session_svc.calculators.scenarios.storage import (
     _scan_doc_dlp,
 )
 from session_svc.files.stored_files import version_epoch
-from session_svc.files.uploads import _division_upload_labels
+from session_svc.files.uploads.known_files import _division_upload_labels
 from session_svc.governance.content_guard.checking import classify_and_check_room_content
-from session_svc.live.hub import hub
+from session_svc.live.hub.live_hub import hub
 from session_svc.spaces.membership.lookups import _principal
 
 

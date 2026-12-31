@@ -6,7 +6,7 @@ from conclave_db import Database
 from fastapi import APIRouter, HTTPException
 
 from session_svc.features.evaluation import is_feature_enabled
-from session_svc.files.uploads import _room_file_min_epoch
+from session_svc.files.uploads.room_files import _room_file_min_epoch
 from session_svc.memory.eligibility import eligible_memories_for_context
 from session_svc.memory.lanes import _mem_recency_key
 from session_svc.memory.memory_rules import MAX_STANDING_CORRECTIONS

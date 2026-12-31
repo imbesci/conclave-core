@@ -15,7 +15,7 @@ from session_svc.calculators.house.answer_check import Checked
 from session_svc.calculators.house.delivery import check_for_delivery, without_the_room
 from session_svc.config.playbook_access import workflow_for_task
 from session_svc.files.room_files import log_reads
-from session_svc.live.hub import hub
+from session_svc.live.hub.live_hub import hub
 from session_svc.messages.feed import latest_versions
 from session_svc.notifications.notify import notify
 from session_svc.pages.versions import published_in_run

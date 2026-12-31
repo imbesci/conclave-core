@@ -36,7 +36,7 @@ def room(apps, world):
 
 def test_a_transaction_left_open_in_another_database_holds_nothing_up(apps, world, room, tx):
     from session_svc.app import db
-    from session_svc.automation import events
+    from session_svc.automation.events import draining, emitting, pruning
 
     name = f"other_{uuid.uuid4().hex[:8]}"
     server = os.environ["CONCLAVE_APP_DB_URL"].rsplit("/", 1)[0]
@@ -48,27 +48,27 @@ def test_a_transaction_left_open_in_another_database_holds_nothing_up(apps, worl
                 other.execute("insert into t values (1)")
                 who = f"probe-{uuid.uuid4().hex[:6]}"
                 with tx() as conn:
-                    events.drain(conn, who)
+                    draining.drain(conn, who)
                 with tx() as conn:
-                    events.emit(conn, "test.other", ref_id=who)
+                    emitting.emit(conn, "test.other", ref_id=who)
                 with tx() as conn:
-                    assert [e["ref_id"] for e in events.drain(conn, who, kinds={"test.other"})] == [who]
+                    assert [e["ref_id"] for e in draining.drain(conn, who, kinds={"test.other"})] == [who]
 
                 with db.pool.connection() as slow:
-                    events.emit(slow, "test.other", ref_id=f"{who}-slow")
+                    emitting.emit(slow, "test.other", ref_id=f"{who}-slow")
                     with tx() as conn:
-                        events.emit(conn, "test.other", ref_id=f"{who}-fast")
+                        emitting.emit(conn, "test.other", ref_id=f"{who}-fast")
                     with tx() as conn:
-                        assert events.drain(conn, who, kinds={"test.other"}) == []
+                        assert draining.drain(conn, who, kinds={"test.other"}) == []
                         conn.execute(
                             "update domain_event set created_at = now() - interval '5 minutes' where ref_id = %s",
                             (f"{who}-fast",),
                         )
                     with tx() as conn:
-                        assert events.warn_when_late(conn) >= 1
+                        assert pruning.warn_when_late(conn) >= 1
                     slow.commit()
                 with tx() as conn:
-                    got = [e["ref_id"] for e in events.drain(conn, who, kinds={"test.other"})]
+                    got = [e["ref_id"] for e in draining.drain(conn, who, kinds={"test.other"})]
                 assert got == [f"{who}-slow", f"{who}-fast"]
         finally:
             admin.execute(f"drop database {name} with (force)")

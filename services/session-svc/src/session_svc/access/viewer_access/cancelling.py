@@ -15,7 +15,7 @@ def cancel_member_work_in_space(conn, space_id: str, principal_id: str) -> list[
     Used uniformly across voluntary leaves, member removal, expired/revoked wall-crossings, entitlement/barrier
     rescoping, and admission-policy narrowing so every access loss has the exact same effect.
     """
-    from session_svc.live.hub import hub
+    from session_svc.live.hub.live_hub import hub
 
     cancelled_launches = conn.execute(
         """update agent_launch set status = 'cancelled'

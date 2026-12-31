@@ -31,7 +31,7 @@ from session_svc.approvals.tool_approvals.request_context import (
 )
 from session_svc.approvals.tool_approvals.router import build_tool_approvals_router
 from session_svc.automation.event_bus.router import build_event_bus_router
-from session_svc.automation.events import build_events_router
+from session_svc.automation.events.router import build_events_router
 from session_svc.automation.jobs import JobLoop
 from session_svc.automation.scheduler.router import build_scheduler_router
 from session_svc.automation.workflows.router import build_workflows_router
@@ -47,14 +47,14 @@ from session_svc.features.router import build_features_router
 from session_svc.files.file_sources_api import build_file_sources_router
 from session_svc.files.room_files import build_room_files_router
 from session_svc.files.text.router import build_file_text_router
-from session_svc.files.uploads import build_uploads_router
+from session_svc.files.uploads.router import build_uploads_router
 from session_svc.governance.audit.router import build_audit_router
 from session_svc.governance.compliance.router import build_compliance_router
 from session_svc.grids.router import build_grids_router
 from session_svc.identity.preferences_api import build_preferences_router
 from session_svc.identity.router import build_principals_router
 from session_svc.identity.scim.router import build_scim_router
-from session_svc.live.hub import hub
+from session_svc.live.hub.live_hub import hub
 from session_svc.live.realtime_api import build_realtime_router
 from session_svc.memory.router import build_memory_router
 from session_svc.messages.history.router import build_memory_history_router

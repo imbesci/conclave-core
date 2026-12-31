@@ -25,7 +25,7 @@ from session_svc.documents.artifacts.versions import _default_filename, refuse_i
 from session_svc.documents.comments_api import comment_labels, for_agent, load_comments
 from session_svc.files.room_files import active_task
 from session_svc.files.stored_files import clean_name
-from session_svc.live.hub import hub
+from session_svc.live.hub.live_hub import hub
 from session_svc.spaces.epochs import epoch_info
 
 

@@ -41,9 +41,9 @@ from session_svc.claims.periods.comparing import (
     _source_date_matches_claim,
 )
 from session_svc.claims.periods.patterns import _INLINE_PP_RE
-from session_svc.claims.ready_source import _HitRef
+from session_svc.claims.ready_source.hit_ref import _HitRef
 from session_svc.claims.rounding import _equals, _show
-from session_svc.claims.subjects import names_in, owners_in
+from session_svc.claims.subjects.names import names_in, owners_in
 from session_svc.claims.vocabulary import Claim
 
 

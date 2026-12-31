@@ -6,7 +6,7 @@ from typing import Any
 from conclave_labels import label_set_readable
 from conclave_policy import viewer_permitted
 
-from session_svc.files.uploads import _room_file_min_epoch
+from session_svc.files.uploads.room_files import _room_file_min_epoch
 from session_svc.memory.reading_rights import _personal_min_non_revoked_epoch
 from session_svc.memory.sharing_barriers import (
     _is_bridged_space,

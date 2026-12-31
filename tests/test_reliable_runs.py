@@ -220,8 +220,8 @@ def test_schedules_pass_while_workflows_are_switched_off(env, monkeypatch):
 
 def test_events_pass_while_workflows_are_switched_off(env, monkeypatch):
     from session_svc.app import db
-    from session_svc.automation import events
     from session_svc.automation.event_bus import dispatching
+    from session_svc.automation.events import draining, emitting
     from session_svc.automation.jobs import run_job
     from session_svc.features import evaluation
 
@@ -230,9 +230,9 @@ def test_events_pass_while_workflows_are_switched_off(env, monkeypatch):
     run_job(db, "event-bus-dispatch")
     emit(cf, room, f"off_{wf_id}")
     with cf.tx() as conn:
-        ours = events.emit(conn, "data.changed", space_id=room, ref_id=f"off_{wf_id}")
-        tried = events.emit(conn, "data.changed", space_id=room, ref_id=f"tried_{wf_id}")
-        events.record_failure(conn, dispatching.DISPATCHER, tried, RuntimeError("busy"))
+        ours = emitting.emit(conn, "data.changed", space_id=room, ref_id=f"off_{wf_id}")
+        tried = emitting.emit(conn, "data.changed", space_id=room, ref_id=f"tried_{wf_id}")
+        draining.record_failure(conn, dispatching.DISPATCHER, tried, RuntimeError("busy"))
         conn.execute("update domain_event_failure set next_try_at = now() where event_id = %s", (tried,))
     trigger = cf.sql("select trigger_id from workflow_trigger where workflow_id = %s", wf_id)[0]["trigger_id"]
     cf.sql(
@@ -258,7 +258,7 @@ def test_events_pass_while_workflows_are_switched_off(env, monkeypatch):
         "it is behind the dispatcher, so it will not fire later either"
     )
     with cf.tx() as conn:
-        back_on = events.emit(conn, "data.changed", space_id=room, ref_id=f"on_{wf_id}")
+        back_on = emitting.emit(conn, "data.changed", space_id=room, ref_id=f"on_{wf_id}")
     run_job(db, "event-bus-dispatch")
     (run,) = runs(s, wf_id)
     assert cf.sql("select event_id from domain_event where bus_event_id = any(%s)", run["event_ids"]) == [
@@ -301,14 +301,14 @@ def test_an_event_that_failed_is_tried_again_and_holds_up_no_other(env, monkeypa
 
 
 def test_events_a_run_names_are_kept_and_the_rest_go_after_thirty_days(env):
-    from session_svc.automation import events
+    from session_svc.automation.events import emitting, pruning
 
     s, cf, room = env
     wf_id = workflow(s, room, {"kind": "event", "event_pattern": "document.added"})
     with cf.tx() as conn:
-        matched = events.emit(conn, "document.added", space_id=room, ref_id=f"kept_{wf_id}")
-        routine = events.emit(conn, "document.changed", space_id=room, ref_id=f"gone_{wf_id}")
-        other = events.emit(conn, "task.finished", space_id=room, ref_id=f"gone_too_{wf_id}")
+        matched = emitting.emit(conn, "document.added", space_id=room, ref_id=f"kept_{wf_id}")
+        routine = emitting.emit(conn, "document.changed", space_id=room, ref_id=f"gone_{wf_id}")
+        other = emitting.emit(conn, "task.finished", space_id=room, ref_id=f"gone_too_{wf_id}")
     emit(cf, room, f"kept_{wf_id}")
     assert dispatch(cf) == 1
     (run,) = runs(s, wf_id)
@@ -322,7 +322,7 @@ def test_events_a_run_names_are_kept_and_the_rest_go_after_thirty_days(env):
         f"bev_kept_{wf_id}",
     )
     with cf.tx() as conn:
-        events.prune(conn)
+        pruning.prune(conn)
     left = cf.sql("select event_id from domain_event where event_id = any(%s)", [matched, routine, other])
     assert [r["event_id"] for r in left] == [matched]
     assert cf.sql("select 1 from domain_event where bus_event_id = %s", f"bev_kept_{wf_id}"), (
@@ -348,7 +348,7 @@ def test_runs_whose_workflow_is_gone_are_found_and_ended(env):
 
 
 def test_the_live_relay_survives_a_failed_sign_in():
-    from session_svc.live.hub import LiveHub
+    from session_svc.live.hub.live_hub import LiveHub
 
     hub, calls, again = LiveHub(), [], threading.Event()
 

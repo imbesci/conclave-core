@@ -6,7 +6,7 @@ from session_svc.claims.evidence.dates import dates_in
 from session_svc.claims.evidence.figures import figures_in
 from session_svc.claims.excerpts import _stem
 from session_svc.claims.inline_math.vocabulary import _INLINE_GRAMMAR_WORDS
-from session_svc.claims.subjects import names_in, owners_in
+from session_svc.claims.subjects.names import names_in, owners_in
 
 _GENERIC_DOC_TITLE_WORDS = frozenset(
     {

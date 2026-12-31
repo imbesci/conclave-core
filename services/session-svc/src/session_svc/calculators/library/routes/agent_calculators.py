@@ -18,7 +18,7 @@ from session_svc.calculators.library.agent_listing import (
     _visible_room_scenarios_for_task,
 )
 from session_svc.calculators.library.schemas import AgentScenarioListIn, AgentsOrCoreCaller, AnswerCheckIn
-from session_svc.calculators.library.serializing import _batch_scope_label_maps, _scope_label
+from session_svc.calculators.library.serializing.scope_labels import _batch_scope_label_maps, _scope_label
 from session_svc.calculators.scenarios.agent_sources import _require_active_task
 from session_svc.config.tool_policy import check_tool_policy_allowed
 from session_svc.features.evaluation import is_feature_enabled

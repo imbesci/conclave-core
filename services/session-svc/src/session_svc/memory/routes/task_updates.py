@@ -9,9 +9,9 @@ from conclave_service import new_id
 from fastapi import APIRouter, HTTPException
 
 from session_svc.features.evaluation import is_feature_enabled
-from session_svc.files.uploads import _room_file_min_epoch
+from session_svc.files.uploads.room_files import _room_file_min_epoch
 from session_svc.governance.content_guard.checking import classify_and_check_room_content
-from session_svc.memory.change_requests import create_agent_removal_request
+from session_svc.memory.change_requests.removal import create_agent_removal_request
 from session_svc.memory.eligibility import eligible_memories_for_context
 from session_svc.memory.quote_verification import (
     _task_has_shared_or_teammate_exposure,

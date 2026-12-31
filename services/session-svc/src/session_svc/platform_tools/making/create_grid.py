@@ -7,7 +7,7 @@ from fastapi import HTTPException
 from pydantic import ValidationError
 
 from session_svc.features.evaluation import is_feature_enabled
-from session_svc.files.uploads import _room_file_min_epoch
+from session_svc.files.uploads.room_files import _room_file_min_epoch
 from session_svc.grids.contents import grid_room, make_grid
 from session_svc.grids.questions.rules import Question
 from session_svc.grids.reading import MAX_ROWS

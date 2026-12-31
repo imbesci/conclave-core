@@ -25,7 +25,7 @@ from session_svc.documents.versioned_artifacts import (
     visible_series_rows,
 )
 from session_svc.files.room_files import active_task
-from session_svc.live.hub import hub
+from session_svc.live.hub.live_hub import hub
 
 
 def _visible_versions(

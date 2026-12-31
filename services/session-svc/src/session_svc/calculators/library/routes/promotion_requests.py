@@ -26,7 +26,7 @@ from session_svc.calculators.library import (
 )
 from session_svc.calculators.library.access import require_active_human
 from session_svc.calculators.library.schemas import PromotionCreateIn
-from session_svc.calculators.library.serializing import _enrich_promotion
+from session_svc.calculators.library.serializing.promotions import _enrich_promotion
 from session_svc.calculators.model import formats, normalising
 from session_svc.calculators.scenarios.storage import _scan_doc_dlp
 

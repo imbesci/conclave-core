@@ -7,7 +7,7 @@ from typing import Any
 from conclave_service import new_id
 
 from session_svc.features.catalog import GLOBAL_FEATURES_CHANNEL
-from session_svc.live.hub import hub
+from session_svc.live.hub.live_hub import hub
 
 
 def publish_features_changed(conn) -> None:

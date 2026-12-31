@@ -4,7 +4,8 @@ import logging
 import time
 
 from session_svc.claims.evidence.sources import run_sources
-from session_svc.claims.ready_source import is_primary, ready
+from session_svc.claims.ready_source.candidates import is_primary
+from session_svc.claims.ready_source.preparing import ready
 from session_svc.claims.rule_check import check_by_rule
 from session_svc.claims.splitting import split_claims
 from session_svc.claims.vocabulary import Claim, Finding

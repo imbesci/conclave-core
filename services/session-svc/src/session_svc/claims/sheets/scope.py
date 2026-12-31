@@ -14,8 +14,11 @@ from session_svc.claims.evidence.figures import Figure
 from session_svc.claims.hits.positions import _base_sheet_name, _ClaimSubject
 from session_svc.claims.periods.comparing import _text_has_non_annual_period
 from session_svc.claims.periods.patterns import _INLINE_SUBANNUAL_WORD_RE
-from session_svc.claims.ready_source import ReadySource, _cell_place, _sheet_words
-from session_svc.claims.subjects import _METRICS, words_of
+from session_svc.claims.ready_source.candidates import _cell_place
+from session_svc.claims.ready_source.source import ReadySource
+from session_svc.claims.ready_source.tables import _sheet_words
+from session_svc.claims.subjects.names import words_of
+from session_svc.claims.subjects.words import _METRICS
 from session_svc.claims.vocabulary import _FINANCIAL_NOUNS
 
 _VERSUS_RE = re.compile(r"\b(?:versus|vs\.?|v\.?)\s+(?:(?:a|an|the|only|just)\s+)?$", re.IGNORECASE)

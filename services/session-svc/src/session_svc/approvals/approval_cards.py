@@ -6,7 +6,7 @@ from typing import Any
 from conclave_service import new_id
 
 from session_svc.approvals.confirmations import about_elsewhere
-from session_svc.live.hub import hub
+from session_svc.live.hub.live_hub import hub
 
 _STEP_BY = {
     "requester": "the person who asked",

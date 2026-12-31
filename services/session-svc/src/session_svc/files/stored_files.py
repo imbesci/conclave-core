@@ -26,7 +26,7 @@ from session_svc.files.text.storage import (
     MAX_SECTION_CHARS,
     store_text,
 )
-from session_svc.live.hub import hub
+from session_svc.live.hub.live_hub import hub
 
 MAX_CHUNK_CHARS = MAX_SECTION_CHARS
 MAX_NAME_CHARS, MAX_NAME_BYTES = 160, 200
@@ -86,7 +86,8 @@ def room_save_reason(
     label_ids: Iterable[int] = (),
 ) -> str:
     """One plain sentence explaining why an export can't be saved in ``space``, or ``""`` when saving is allowed."""
-    from session_svc.files.uploads import _division_upload_labels, _room_file_min_epoch
+    from session_svc.files.uploads.known_files import _division_upload_labels
+    from session_svc.files.uploads.room_files import _room_file_min_epoch
 
     if space.get("archived_at") is not None:
         return "This room is archived, so the Excel file can't be saved in the room."
@@ -116,7 +117,7 @@ def can_save_to_room(
 
 def require_room_save(conn, space: dict, *source_epochs: int, detail: str = "") -> None:
     """Raise 409 if saving material from ``source_epochs`` into ``space`` would expose pre-join private content."""
-    from session_svc.files.uploads import _room_file_min_epoch
+    from session_svc.files.uploads.room_files import _room_file_min_epoch
 
     if space.get("archived_at") is not None:
         raise HTTPException(409, "This room is archived, so the Excel file can't be saved in the room.")
@@ -151,7 +152,7 @@ def save_artifact(
     caller has already checked it. ``message`` posts the file to the room with that text; ``{version}`` in it becomes the version number.
     """
     from session_svc.documents.artifacts.render_modes import infer_mime_type, infer_render_mode
-    from session_svc.files.uploads import _division_upload_labels
+    from session_svc.files.uploads.known_files import _division_upload_labels
     from session_svc.governance.content_guard.checking import classify_and_check_room_content
     from session_svc.governance.content_guard.normalizing import chunk_texts_for_hash, normalized_text_sha256
     from session_svc.spaces.epochs import epoch_info

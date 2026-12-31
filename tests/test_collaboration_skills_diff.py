@@ -430,7 +430,7 @@ def test_leverage_regex_and_pin_diff_exclusions():
 
 def test_livehub_multitab_presence_expiry_and_no_memory_leak():
     """M9, M10, M11 regression checks for LiveHub."""
-    from session_svc.live.hub import LiveHub
+    from session_svc.live.hub.live_hub import LiveHub
 
     h = LiveHub()
 

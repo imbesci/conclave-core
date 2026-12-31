@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from session_svc.grids.runs.prompting import _open_columns
-from session_svc.live.hub import hub
+from session_svc.live.hub.live_hub import hub
 from session_svc.tasks.launches.outcomes import Outcome
 
 FILE_LOCKED_OUT = "Someone joined this room after this file was added, so agents can't read it. Upload it again to include it."

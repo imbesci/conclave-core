@@ -6,7 +6,7 @@ from typing import Any
 from conclave_service import new_id
 from fastapi import HTTPException
 
-from session_svc.live.hub import hub
+from session_svc.live.hub.live_hub import hub
 
 
 def _event(conn, space_id: str, epoch: int, text: str, **extra: Any) -> None:

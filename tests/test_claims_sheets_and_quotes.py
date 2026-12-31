@@ -8,7 +8,7 @@ import time
 import pytest
 from session_svc.claims.evidence.quotes import match_quote
 from session_svc.claims.evidence.sources import Source
-from session_svc.claims.ready_source import ready
+from session_svc.claims.ready_source.preparing import ready
 from session_svc.claims.rule_check import check_by_rule
 from session_svc.claims.splitting import split_claims
 

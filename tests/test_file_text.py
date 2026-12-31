@@ -98,7 +98,7 @@ def task_in(s, room, who):
 
 def test_a_file_is_stored_first_then_read_in_batches(apps, world):
     from session_svc.app import db
-    from session_svc.automation.events import drain
+    from session_svc.automation.events.draining import drain
 
     s, room, ann = apps["session"], world["room"], world["ann"]
     consumer = f"t_{uuid.uuid4().hex[:6]}"

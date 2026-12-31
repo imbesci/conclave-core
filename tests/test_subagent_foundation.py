@@ -114,7 +114,7 @@ def step(cf, task, step_id, status="running", **extra):
 
 
 def draft(room, task):
-    from session_svc.live.hub import hub
+    from session_svc.live.hub.live_hub import hub
 
     return hub._drafts.get(room, {}).get(task)
 
@@ -125,7 +125,7 @@ def mint(cf, task, tool):
 
 @pytest.mark.parametrize("ended", ["done", "failed", "cancelled"])
 def test_a_subagent_that_ends_leaves_the_leads_live_answer_running(cf, world, monkeypatch, ended):
-    from session_svc.live.hub import hub
+    from session_svc.live.hub.live_hub import hub
 
     room, root = world["room"], lead(cf, world)
     one, other = child(cf, world, root), child(cf, world, root)
@@ -160,7 +160,7 @@ def test_a_subagent_that_ends_leaves_the_leads_live_answer_running(cf, world, mo
 
 
 def test_the_words_of_a_subagent_start_no_live_answer():
-    from session_svc.live.hub import LiveHub
+    from session_svc.live.hub.live_hub import LiveHub
 
     hub = LiveHub()
     said = {
@@ -182,7 +182,7 @@ def test_the_words_of_a_subagent_start_no_live_answer():
 def test_a_snapshot_says_what_time_it_is_for_the_server():
     from datetime import UTC, datetime
 
-    from session_svc.live.hub import LiveHub
+    from session_svc.live.hub.live_hub import LiveHub
 
     hub = LiveHub()
     hub._apply_to_draft_locked(
@@ -197,7 +197,7 @@ def test_a_snapshot_says_what_time_it_is_for_the_server():
 @pytest.fixture()
 def published(monkeypatch):
     """Every frame sent to the open pages."""
-    from session_svc.live.hub import hub
+    from session_svc.live.hub.live_hub import hub
 
     sent, real = [], hub.publish_stream
     monkeypatch.setattr(hub, "publish_stream", lambda **k: (sent.append(k), real(**k))[1])
@@ -397,7 +397,7 @@ def test_who_may_not_see_a_subagents_steps_does_not_hear_that_it_ended(cf, world
 
 def test_other_replicas_hear_of_a_subagents_steps_and_its_end(cf, world):
     """Another pod's hub gets the frames over Postgres, one too large for a notification among them."""
-    from session_svc.live.hub import LiveHub
+    from session_svc.live.hub.live_hub import LiveHub
 
     room, root = world["room"], lead(cf, world)
     kid, name, long = child(cf, world, root), cf.uid("replica"), "é" * 1200

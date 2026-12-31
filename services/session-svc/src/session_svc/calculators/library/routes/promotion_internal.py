@@ -7,7 +7,7 @@ from fastapi import APIRouter, HTTPException
 
 from session_svc.calculators.library import promotion_apply, promotion_stages
 from session_svc.calculators.library.schemas import AgentsOrCoreCaller, PromotionNotifyIn
-from session_svc.calculators.library.serializing import _expire
+from session_svc.calculators.library.serializing.promotions import _expire
 from session_svc.notifications.notify import notify
 
 

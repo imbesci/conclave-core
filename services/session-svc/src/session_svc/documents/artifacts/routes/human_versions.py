@@ -17,7 +17,7 @@ from session_svc.documents.artifacts.schemas import ArtifactReviseCheckIn, Human
 from session_svc.documents.artifacts.versions import newer_version, viewer_artifact
 from session_svc.documents.comments_api import comment_labels, for_agent, load_comments, public
 from session_svc.files.stored_files import StoredFile, clean_name, save_artifact
-from session_svc.files.uploads import _room_file_min_epoch
+from session_svc.files.uploads.room_files import _room_file_min_epoch
 from session_svc.spaces.epochs import epoch_info
 
 

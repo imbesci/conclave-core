@@ -1062,7 +1062,7 @@ def test_threads_follow_the_message_they_hang_from(apps, world):
 
 
 def test_typing_in_a_thread_names_the_thread(apps, world):
-    from session_svc.live.hub import hub
+    from session_svc.live.hub.live_hub import hub
 
     s, f = apps["session"], world["f"]
     room = _room(s, world, "ada", "bo")

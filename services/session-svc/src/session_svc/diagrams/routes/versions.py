@@ -25,7 +25,7 @@ from session_svc.diagrams.versions import (
     _visible_versions,
 )
 from session_svc.files.stored_files import version_epoch
-from session_svc.files.uploads import _division_upload_labels
+from session_svc.files.uploads.known_files import _division_upload_labels
 from session_svc.governance.content_guard.checking import classify_and_check_room_content
 from session_svc.spaces.membership.lookups import _principal
 

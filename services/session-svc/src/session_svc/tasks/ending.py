@@ -9,7 +9,7 @@ from session_svc.automation.scheduler.run_diff import finalize_playbook_run
 from session_svc.automation.workflows.runs import finalize_workflow_run
 from session_svc.config.platform_settings import latest_platform_config
 from session_svc.live.drafts import utc_iso
-from session_svc.live.hub import hub
+from session_svc.live.hub.live_hub import hub
 from session_svc.spaces.membership.barriers import log
 from session_svc.spaces.membership.child_tasks import _close_children
 from session_svc.spaces.membership.task_context import _context_label_set

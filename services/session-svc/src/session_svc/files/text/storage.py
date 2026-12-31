@@ -5,7 +5,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
-from session_svc.automation.events import emit
+from session_svc.automation.events.emitting import emit
 
 MAX_FILE_BYTES = 128 * 1024 * 1024
 

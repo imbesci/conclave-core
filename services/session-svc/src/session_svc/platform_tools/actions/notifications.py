@@ -7,7 +7,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from fastapi import HTTPException
 from pydantic import Field
 
-from session_svc.live.hub import hub
+from session_svc.live.hub.live_hub import hub
 from session_svc.notifications.notify import user_channel
 from session_svc.notifications.preferences import next_brief, preferences
 from session_svc.platform_tools.actions.common import OptShort, ShortStr

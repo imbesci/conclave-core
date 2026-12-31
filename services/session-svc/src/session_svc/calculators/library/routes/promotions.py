@@ -12,13 +12,13 @@ from session_svc.approvals.stage_approval import WINDOW_OVER, advance_stage_deci
 from session_svc.calculators.library import feature_checks, promotion_apply, promotion_stages, text_cleaning
 from session_svc.calculators.library.access import require_active_human
 from session_svc.calculators.library.schemas import PromotionCancelIn, PromotionDecisionIn
-from session_svc.calculators.library.serializing import (
+from session_svc.calculators.library.serializing.promotions import (
     _PROMO_META_COLUMNS,
-    _batch_scope_label_maps,
     _enrich_promotion,
     _expire,
     _promotion_viewer_access,
 )
+from session_svc.calculators.library.serializing.scope_labels import _batch_scope_label_maps
 from session_svc.features.evaluation import is_feature_enabled
 from session_svc.notifications.event_notices.common import principal_name
 from session_svc.notifications.event_notices.settling import settle_calculator_promotion

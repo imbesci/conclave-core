@@ -10,7 +10,7 @@ from session_svc.access.permissions import permission_scopes
 from session_svc.access.viewer_access.rooms import require_active_principal
 from session_svc.approvals.stage_approval import CancelRequestIn
 from session_svc.memory.change_decisions import decide_memory_change_in_tx
-from session_svc.memory.change_requests import create_publish_or_upgrade_request
+from session_svc.memory.change_requests.publishing import create_publish_or_upgrade_request
 from session_svc.memory.change_stages import can_decide_memory_change_stage
 from session_svc.memory.closing_changes import cancel_memory_change_in_tx
 from session_svc.memory.route_helpers import (

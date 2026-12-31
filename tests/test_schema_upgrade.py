@@ -805,9 +805,9 @@ def test_every_bus_event_is_an_event_of_the_one_stream_and_reads_as_before(upgra
 
 
 def test_no_reader_of_events_is_given_anything_twice(upgraded):
-    from session_svc.automation import events
     from session_svc.automation.event_bus.dispatching import DISPATCHER
     from session_svc.automation.event_bus.matching import _BUS_VISIBLE_KINDS
+    from session_svc.automation.events import draining, pruning
 
     conn, _ = upgraded
     cursors = {
@@ -816,13 +816,13 @@ def test_no_reader_of_events_is_given_anything_twice(upgraded):
     }
     assert cursors == {reader: BUS["read_at"] for reader in (*READERS, DISPATCHER)}
     for reader in READERS:
-        assert [e["event_id"] for e in events.drain(conn, reader, include_external=True)] == [BUS["late"]], (
-            reader
-        )
-        assert events.drain(conn, reader, include_external=True) == []
+        assert [e["event_id"] for e in draining.drain(conn, reader, include_external=True)] == [
+            BUS["late"]
+        ], reader
+        assert draining.drain(conn, reader, include_external=True) == []
     got: list[dict] = []
     assert (
-        events.consume(
+        draining.consume(
             conn, DISPATCHER, lambda c, e: got.append(e), kinds=_BUS_VISIBLE_KINDS, include_external=True
         )
         == 3
@@ -833,14 +833,14 @@ def test_no_reader_of_events_is_given_anything_twice(upgraded):
         ("bev_up_table", False),
     ]
     assert (
-        events.consume(
+        draining.consume(
             conn, DISPATCHER, lambda c, e: got.append(e), kinds=_BUS_VISIBLE_KINDS, include_external=True
         )
         == 0
     )
     assert not conn.execute("select 1 from domain_event_failure").fetchone()
     conn.execute("update domain_event set created_at = now() - interval '40 days'")
-    events.prune(conn)
+    pruning.prune(conn)
     left = {
         r["ref_id"] or r["bus_event_id"]
         for r in conn.execute("select ref_id, bus_event_id from domain_event").fetchall()

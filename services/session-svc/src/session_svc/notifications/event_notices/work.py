@@ -2,9 +2,9 @@ from __future__ import annotations
 
 from typing import Any
 
-from session_svc.automation import events
+from session_svc.automation.events import draining
 from session_svc.automation.jobs import periodic
-from session_svc.live.hub import hub
+from session_svc.live.hub.live_hub import hub
 from session_svc.notifications.event_notices.common import KINDS, _name, action_words
 from session_svc.notifications.event_notices.content import _on_comment, _on_message
 from session_svc.notifications.event_notices.settling import (
@@ -208,4 +208,4 @@ def drain_notifications(conn) -> int:
         if fn:
             fn(c, e)
 
-    return events.consume(conn, "notifications", _one, kinds=KINDS)
+    return draining.consume(conn, "notifications", _one, kinds=KINDS)

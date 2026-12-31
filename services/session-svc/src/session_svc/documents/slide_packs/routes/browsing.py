@@ -26,7 +26,7 @@ from session_svc.documents.slide_packs.serializing import (
 )
 from session_svc.documents.slide_packs.task_packs import _effective_default_pack_id
 from session_svc.features.evaluation import is_feature_enabled
-from session_svc.files.uploads import _room_file_min_epoch
+from session_svc.files.uploads.room_files import _room_file_min_epoch
 
 
 def add_browsing_routes(router: APIRouter, db: Database) -> None:

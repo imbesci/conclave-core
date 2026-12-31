@@ -10,7 +10,7 @@ from session_svc.calculators.scenarios.storage import SCENARIO_KIND
 from session_svc.diagrams.access import DIAGRAM_KIND
 from session_svc.files.text.storage import _announce as announce_file_text
 from session_svc.files.text.storage import copy_text
-from session_svc.files.uploads import _division_upload_labels
+from session_svc.files.uploads.known_files import _division_upload_labels
 from session_svc.governance.content_guard.checking import classify_and_check_room_content
 from session_svc.platform_tools.making.sharing_checks import (
     _CLONE_META_ALLOWLIST,

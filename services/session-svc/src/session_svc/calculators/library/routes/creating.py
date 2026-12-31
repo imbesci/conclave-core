@@ -14,7 +14,8 @@ from session_svc.calculators import plain_words as words
 from session_svc.calculators.library import access, builtin_sync, feature_checks, test_cases, text_cleaning
 from session_svc.calculators.library.access import require_active_human
 from session_svc.calculators.library.schemas import LibraryCalculatorCreateIn
-from session_svc.calculators.library.serializing import _serialize_library_detail, _unique_personal_slug
+from session_svc.calculators.library.serializing.library import _serialize_library_detail
+from session_svc.calculators.library.serializing.slugs import _unique_personal_slug
 from session_svc.calculators.model import formats, normalising
 from session_svc.calculators.scenarios.access import _require_viewer_scenario
 from session_svc.calculators.scenarios.storage import _scan_doc_dlp

@@ -12,7 +12,7 @@ import json
 import psycopg
 from conclave_policy import compute_scope
 
-from session_svc.live.hub import hub
+from session_svc.live.hub.live_hub import hub
 
 
 def members(conn: psycopg.Connection, space_id: str) -> list[str]:

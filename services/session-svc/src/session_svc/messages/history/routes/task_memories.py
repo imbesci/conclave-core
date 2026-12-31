@@ -5,7 +5,7 @@ from conclave_labels import label_set_readable
 from fastapi import APIRouter, HTTPException
 
 from session_svc.config.tool_policy import check_tool_policy_allowed
-from session_svc.files.uploads import _room_file_min_epoch
+from session_svc.files.uploads.room_files import _room_file_min_epoch
 from session_svc.messages.history.taint import _active_task_for_context, _record_memory_taint
 from session_svc.spaces.membership.barriers import _AgentsOrCoreCaller
 

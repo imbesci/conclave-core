@@ -135,7 +135,8 @@ def _run_threads(n, fn, timeout=10):
 
 
 def test_events_come_from_triggers_and_drain_once_in_commit_order(apps, world, tx):
-    from session_svc.automation.events import drain, emit
+    from session_svc.automation.events.draining import drain
+    from session_svc.automation.events.emitting import emit
 
     f = world["f"]
     consumer = f"t_{uuid.uuid4().hex[:6]}"
@@ -650,7 +651,8 @@ def test_raising_result_handler_does_not_block_claims_or_other_outcomes(apps, wo
 
 def test_drain_consumers_isolate_bad_events_and_retry(apps, world, tx, monkeypatch, caplog):
     from session_svc.app import db
-    from session_svc.automation import events
+    from session_svc.automation.events import draining, emitting
+    from session_svc.automation.events import settings as events_settings
     from session_svc.automation.jobs import run_job
     from session_svc.monitors import event_triggers as monitor_events
     from session_svc.notifications.event_notices import work
@@ -661,10 +663,10 @@ def test_drain_consumers_isolate_bad_events_and_retry(apps, world, tx, monkeypat
 
     consumer = f"c_{tag}"
     with tx() as conn:
-        events.drain(conn, consumer)
+        draining.drain(conn, consumer)
     with tx() as conn:
-        bad_id = events.emit(conn, "data.changed", ref_id=f"bad_{tag}")
-        events.emit(conn, "data.changed", ref_id=f"good_{tag}")
+        bad_id = emitting.emit(conn, "data.changed", ref_id=f"bad_{tag}")
+        emitting.emit(conn, "data.changed", ref_id=f"good_{tag}")
     seen: list[str] = []
     bad_tries = [0]
 
@@ -676,13 +678,13 @@ def test_drain_consumers_isolate_bad_events_and_retry(apps, world, tx, monkeypat
 
     with caplog.at_level(logging.ERROR, logger="conclave.events"):
         with tx() as conn:
-            events.consume(conn, consumer, _handle, kinds={"data.changed"})
+            draining.consume(conn, consumer, _handle, kinds={"data.changed"})
         assert seen == [f"good_{tag}"] and bad_tries[0] == 1
         with tx() as conn:
-            assert events.consume(conn, consumer, _handle, kinds={"data.changed"}) == 0
+            assert draining.consume(conn, consumer, _handle, kinds={"data.changed"}) == 0
         assert bad_tries[0] == 1
         observed_delays: list[float] = []
-        for attempt in range(2, events.MAX_EVENT_ATTEMPTS + 1):
+        for attempt in range(2, events_settings.MAX_EVENT_ATTEMPTS + 1):
             with tx() as conn:
                 r = conn.execute(
                     """select status, attempts, extract(epoch from (next_try_at - updated_at)) as delay
@@ -696,11 +698,11 @@ def test_drain_consumers_isolate_bad_events_and_retry(apps, world, tx, monkeypat
                     (consumer, bad_id),
                 )
             with tx() as conn:
-                events.consume(conn, consumer, _handle, kinds={"data.changed"})
+                draining.consume(conn, consumer, _handle, kinds={"data.changed"})
             assert bad_tries[0] == attempt
         with tx() as conn:
-            assert events.consume(conn, consumer, _handle, kinds={"data.changed"}) == 0
-    assert events.MAX_EVENT_ATTEMPTS == 4 and observed_delays == [10, 60, 300] and bad_tries[0] == 4
+            assert draining.consume(conn, consumer, _handle, kinds={"data.changed"}) == 0
+    assert events_settings.MAX_EVENT_ATTEMPTS == 4 and observed_delays == [10, 60, 300] and bad_tries[0] == 4
     assert any(str(bad_id) in rec.getMessage() for rec in caplog.records)
     assert f.sql(
         "select status, attempts from domain_event_failure where consumer = %s and event_id = %s",
@@ -721,8 +723,8 @@ def test_drain_consumers_isolate_bad_events_and_retry(apps, world, tx, monkeypat
 
     monkeypatch.setattr(monitor_events, "_data_event", _flaky_data)
     with tx() as conn:
-        events.emit(conn, "data.changed", ref_id=f"mbad_{tag}", payload={"store": "store1"})
-        events.emit(conn, "data.changed", ref_id=f"mgood_{tag}", payload={"store": "store1"})
+        emitting.emit(conn, "data.changed", ref_id=f"mbad_{tag}", payload={"store": "store1"})
+        emitting.emit(conn, "data.changed", ref_id=f"mgood_{tag}", payload={"store": "store1"})
     run_job(db, "monitor-events")
     assert f"mgood_{tag}" in m_seen
 
@@ -745,8 +747,8 @@ def test_drain_consumers_isolate_bad_events_and_retry(apps, world, tx, monkeypat
         lambda conn, msg: {"task_id": f"vbad_{tag}" if msg["message_id"] == m1 else f"vgood_{tag}"},
     )
     with tx() as conn:
-        events.emit(conn, "message.posted", ref_id=m1, space_id=world["room"], payload={"kind": "agent"})
-        events.emit(conn, "message.posted", ref_id=m2, space_id=world["room"], payload={"kind": "agent"})
+        emitting.emit(conn, "message.posted", ref_id=m1, space_id=world["room"], payload={"kind": "agent"})
+        emitting.emit(conn, "message.posted", ref_id=m2, space_id=world["room"], payload={"kind": "agent"})
     run_job(db, "verify-new-answers")
     assert v_seen == [f"vgood_{tag}"]
 
@@ -764,7 +766,7 @@ def test_drain_consumers_isolate_bad_events_and_retry(apps, world, tx, monkeypat
 
     monkeypatch.setitem(work._HANDLERS, "message.posted", _flaky_notify)
     with tx() as conn:
-        ev_n = events.emit(
+        ev_n = emitting.emit(
             conn, "message.posted", ref_id=m1, space_id=world["room"], payload={"kind": "user"}
         )
     run_job(db, "notification-events")

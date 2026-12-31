@@ -18,7 +18,7 @@ from session_svc.files.text.storage import (
 )
 from session_svc.governance.content_guard.normalizing import chunk_texts_for_hash
 from session_svc.governance.content_guard.reclassifying import reclassify_artifact_content
-from session_svc.live.hub import hub
+from session_svc.live.hub.live_hub import hub
 
 
 def add_reading_jobs_routes(router: APIRouter, db: Database) -> None:

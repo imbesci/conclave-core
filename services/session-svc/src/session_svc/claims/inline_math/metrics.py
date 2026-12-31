@@ -20,7 +20,7 @@ from session_svc.claims.periods.patterns import (
     _INLINE_YOY_RE,
     _NON_SERIES_FOLLOWERS,
 )
-from session_svc.claims.subjects import names_in, owners_in
+from session_svc.claims.subjects.names import names_in, owners_in
 
 
 def _strip_clause_literals(

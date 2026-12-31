@@ -10,11 +10,11 @@ from fastapi import HTTPException
 
 from session_svc.access.viewer_access.messages import visible_artifact, visible_message
 from session_svc.access.viewer_access.rooms import room_scope
-from session_svc.files.uploads import _room_file_min_epoch
+from session_svc.files.uploads.room_files import _room_file_min_epoch
 from session_svc.governance.content_guard.normalizing import extract_text_values
 from session_svc.grids.reading import open_grid
 from session_svc.grids.runs.ending import stop as stop_grid_runs
-from session_svc.live.hub import hub
+from session_svc.live.hub.live_hub import hub
 from session_svc.spaces.epochs import epoch_info
 from session_svc.spaces.membership.lookups import _principal
 from session_svc.spaces.promotion.collecting import (

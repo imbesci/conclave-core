@@ -10,7 +10,7 @@ from conclave_contracts import EvidenceRef
 from session_svc.claims.arithmetic import BadFormula, evaluate
 from session_svc.claims.calculator_identities import identities_from_calculator
 from session_svc.claims.evidence.sources import Source
-from session_svc.claims.ready_source import ready
+from session_svc.claims.ready_source.preparing import ready
 from session_svc.claims.rechecking import recheck
 from session_svc.claims.rule_check import check_by_rule
 from session_svc.claims.splitting import split_claims
@@ -1905,7 +1905,7 @@ def test_v8_scope_paths_subannual_sandbox_whitespace_recheck_and_lows():
     from session_svc.claims.calculator_identities import identities_from_calculator
     from session_svc.claims.code_check.provenance import _sandbox_code_provenance_ok as sb_ok
     from session_svc.claims.evidence.figures import figures_in
-    from session_svc.claims.ready_source import ready
+    from session_svc.claims.ready_source.preparing import ready
     from session_svc.claims.rechecking import recheck
     from session_svc.claims.rule_check import check_by_rule
     from session_svc.claims.splitting import split_claims
@@ -2885,8 +2885,8 @@ def test_v12_audit_whole_passage_periods_multidoc_wrap_sandbox_and_continued_she
 
 def test_v13_audit_sheet_spans_underscores_subannual_deadline_crossdoc_wraps_and_sandbox(monkeypatch) -> None:
     """Opus 5.6 v13 regressions (H-1..H-3, M-1..M-5, L-1..L-2), including real uploader `Sheet: P&L · rows N-M` chunks."""
-    from session_svc.claims import ready_source
     from session_svc.claims.evidence.sources import run_sources
+    from session_svc.claims.ready_source import tables
 
     net_debt_calc = identities_from_calculator(
         {
@@ -3029,7 +3029,7 @@ def test_v13_audit_sheet_spans_underscores_subannual_deadline_crossdoc_wraps_and
             _ticks["n"] += 1
             return 100.0 if _ticks["n"] < _fail_at else 200.0
 
-        monkeypatch.setattr(ready_source.time, "monotonic", _fake_mono)
+        monkeypatch.setattr(tables.time, "monotonic", _fake_mono)
         res = check_by_rule(split_claims(growth_claim)[0], big_rs, deadline=150.0)
         assert res is None or res.verdict == "calculated"
         big_rs[0]._table_blk_idx = None

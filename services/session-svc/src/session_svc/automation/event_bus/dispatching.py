@@ -3,7 +3,6 @@ from __future__ import annotations
 import logging
 from datetime import UTC, datetime
 
-from session_svc.automation import events
 from session_svc.automation.cron import next_cron_time
 from session_svc.automation.event_bus.bus_events import as_bus_event
 from session_svc.automation.event_bus.launching import (
@@ -15,6 +14,7 @@ from session_svc.automation.event_bus.launching import (
     _record_skipped_run,
 )
 from session_svc.automation.event_bus.matching import _BUS_VISIBLE_KINDS, MAX_CHAIN_DEPTH
+from session_svc.automation.events import draining
 from session_svc.automation.jobs import periodic
 
 log = logging.getLogger("conclave.event_bus")
@@ -90,7 +90,7 @@ def _dispatch_events(conn) -> int:
                 untrusted=is_untrusted,
             )
 
-    events.consume(conn, DISPATCHER, _one, kinds=_BUS_VISIBLE_KINDS, include_external=True, limit=50)
+    draining.consume(conn, DISPATCHER, _one, kinds=_BUS_VISIBLE_KINDS, include_external=True, limit=50)
     return launched
 
 
@@ -204,7 +204,7 @@ def _pass_over_events(conn) -> None:
     a batch, so that none of it fires once they are switched on again."""
     for _ in range(20):
         if (
-            len(events.drain(conn, DISPATCHER, kinds=_BUS_VISIBLE_KINDS, include_external=True, limit=500))
+            len(draining.drain(conn, DISPATCHER, kinds=_BUS_VISIBLE_KINDS, include_external=True, limit=500))
             < 500
         ):
             break

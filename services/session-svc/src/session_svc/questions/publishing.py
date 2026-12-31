@@ -8,7 +8,7 @@ from fastapi import HTTPException
 
 from session_svc.access.viewer_access.threads import live_thread_visibility
 from session_svc.features.evaluation import is_feature_enabled
-from session_svc.live.hub import hub
+from session_svc.live.hub.live_hub import hub
 from session_svc.notifications.notify import user_channel
 from session_svc.questions.answers import recommended_answer
 from session_svc.questions.schemas import FEATURE, OFF

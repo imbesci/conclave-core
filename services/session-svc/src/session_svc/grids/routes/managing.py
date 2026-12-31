@@ -24,7 +24,7 @@ from session_svc.grids.reading import (
 from session_svc.grids.runs.ending import stop
 from session_svc.grids.runs.planning import AGENTS_LOCKED_OUT, agents_can_work
 from session_svc.grids.schemas import MAX_GRIDS_LISTED, GridIn, GridPatch
-from session_svc.live.hub import hub
+from session_svc.live.hub.live_hub import hub
 from session_svc.spaces.membership.acting_for import made_for_whom
 
 

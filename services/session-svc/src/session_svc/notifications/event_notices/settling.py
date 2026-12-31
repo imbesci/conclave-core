@@ -4,7 +4,7 @@ from collections.abc import Iterable
 
 from session_svc.approvals.stages import can_decide_approval_stage
 from session_svc.approvals.who_decides import people_for
-from session_svc.live.hub import hub
+from session_svc.live.hub.live_hub import hub
 from session_svc.notifications.event_notices.common import MAX_DECIDERS
 from session_svc.notifications.notify import user_channel
 

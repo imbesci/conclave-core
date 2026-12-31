@@ -7,7 +7,7 @@ from conclave_service import new_id
 from fastapi import HTTPException
 
 from session_svc.governance.content_guard.checking import classify_and_check_room_content
-from session_svc.live.hub import hub
+from session_svc.live.hub.live_hub import hub
 from session_svc.memory.evidence_copies import _copy_source_evidence, _redact_snapshot
 from session_svc.memory.versions import _record_version, add_memory_evidence
 from session_svc.spaces.epochs import epoch_info

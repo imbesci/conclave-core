@@ -18,7 +18,7 @@ from session_svc.documents.versioned_artifacts import (
     safe_artifact_filename,
 )
 from session_svc.files.stored_files import clean_name
-from session_svc.live.hub import hub
+from session_svc.live.hub.live_hub import hub
 
 AgentsOrCoreCaller = require_caller_roles(
     "agents:conclave-agents-worker", "agents:conclave-agents-api", "core:conclave-core"

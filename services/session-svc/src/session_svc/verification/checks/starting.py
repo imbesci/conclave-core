@@ -5,7 +5,7 @@ from collections.abc import Callable, Iterable
 
 from conclave_service import new_id
 
-from session_svc.automation import events
+from session_svc.automation.events import draining
 from session_svc.automation.jobs import periodic
 from session_svc.features.evaluation import is_feature_enabled
 from session_svc.tasks.launches.queueing import cancel_runs
@@ -157,7 +157,7 @@ def _check_new_answers(conn) -> int:
                 _fail(c, chk["check_id"], "Something went wrong while checking. Try again.")
         n += 1
 
-    events.consume(conn, "verification", _one, kinds={"message.posted"}, payload_eq={"kind": "agent"})
+    draining.consume(conn, "verification", _one, kinds={"message.posted"}, payload_eq={"kind": "agent"})
     return n
 
 

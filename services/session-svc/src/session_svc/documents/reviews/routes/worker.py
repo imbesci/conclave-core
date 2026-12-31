@@ -18,7 +18,7 @@ from session_svc.documents.reviews.schemas import (
     ReviewClaimIn,
     TextIn,
 )
-from session_svc.files.uploads import _room_file_min_epoch
+from session_svc.files.uploads.room_files import _room_file_min_epoch
 
 
 def add_worker_routes(router: APIRouter, db: Database) -> None:

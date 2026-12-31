@@ -18,7 +18,7 @@ from session_svc.documents.artifacts.render_modes import (
     MAX_INLINE_ARTIFACT_BYTES,
     VALID_CHART_TYPES,
 )
-from session_svc.files.uploads import _division_upload_labels
+from session_svc.files.uploads.known_files import _division_upload_labels
 
 _INVISIBLE_FILLER_CHARS = frozenset(
     {"\u2800", "\u3164", "\u115f", "\u1160", "\uffa0", "\u034f", "\ufe0e", "\ufe0f"}

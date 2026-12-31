@@ -9,7 +9,7 @@ from fastapi import HTTPException
 from session_svc.documents.artifacts.content_scan import _scan_inline_dlp
 from session_svc.governance.content_guard.checking import classify_and_check_room_content
 from session_svc.grids.runs.ending import readable_by_space
-from session_svc.live.hub import hub
+from session_svc.live.hub.live_hub import hub
 from session_svc.messages.sharing import share_answer, shareable_answer
 from session_svc.platform_tools.making.audience import _in_room, _other, _planned
 from session_svc.platform_tools.making.inputs import NO_ROOM, NOT_FOR_ALL

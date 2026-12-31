@@ -18,7 +18,9 @@ from session_svc.claims.excerpts import ref_for, snippet
 from session_svc.claims.hits.positions import _base_sheet_name, _ClaimSubject
 from session_svc.claims.matching import _same_thing
 from session_svc.claims.periods.comparing import _date_granularity, _date_interval
-from session_svc.claims.ready_source import ReadySource, _HitRef, _sheet_words
+from session_svc.claims.ready_source.hit_ref import _HitRef
+from session_svc.claims.ready_source.source import ReadySource
+from session_svc.claims.ready_source.tables import _sheet_words
 from session_svc.claims.sheets.scope import _named_for, _sheet_scope, _stands_for_itself
 
 

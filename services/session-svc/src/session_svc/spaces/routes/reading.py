@@ -84,7 +84,7 @@ def add_reading_routes(router: APIRouter, db: Database) -> None:
                 )
             updated = conn.execute("select * from space where space_id = %s", (space_id,)).fetchone()
             if updated["name"] != space["name"]:
-                from session_svc.live.hub import hub
+                from session_svc.live.hub.live_hub import hub
 
                 hub.publish_space_event(space_id, "renamed", epoch=int(updated["current_epoch"]), conn=conn)
         return {

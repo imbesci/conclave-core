@@ -9,7 +9,7 @@ from fastapi import APIRouter, HTTPException
 from session_svc.access.permissions import can
 from session_svc.access.viewer_access.rooms import require_active_principal, room_scope
 from session_svc.governance.content_guard.checking import classify_and_check_room_content
-from session_svc.live.hub import hub
+from session_svc.live.hub.live_hub import hub
 from session_svc.memory.route_helpers import _enrich_memory_row, _require_memory_enabled
 from session_svc.memory.schemas import UserMemoryCreateIn
 from session_svc.memory.text_safety import (

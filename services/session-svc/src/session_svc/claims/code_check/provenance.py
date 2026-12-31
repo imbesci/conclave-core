@@ -3,12 +3,9 @@ from __future__ import annotations
 import ast
 from collections.abc import Sequence
 
-from session_svc.claims.code_check.flow import _SandboxFlow
-from session_svc.claims.code_check.python_rules import (
-    _SANDBOX_FORBIDDEN,
-    _SANDBOX_FORBIDDEN_ATTRS,
-    _SANDBOX_LOADERS,
-)
+from session_svc.claims.code_check.flow.sandbox_flow import _SandboxFlow
+from session_svc.claims.code_check.python_rules.forbidden import _SANDBOX_FORBIDDEN, _SANDBOX_FORBIDDEN_ATTRS
+from session_svc.claims.code_check.python_rules.loaders import _SANDBOX_LOADERS
 from session_svc.claims.code_check.syntax import _is_open_write
 from session_svc.claims.evidence.figures import Figure, figures_in, matching_figures
 

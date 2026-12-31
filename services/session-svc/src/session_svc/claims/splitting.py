@@ -10,7 +10,7 @@ from session_svc.claims.evidence.headers import HeaderContext, header_context
 from session_svc.claims.evidence.number_patterns import is_unscaled
 from session_svc.claims.excerpts import _words
 from session_svc.claims.model import MAX_CLAIM_CHARS, MAX_CLAIMS
-from session_svc.claims.subjects import names_in
+from session_svc.claims.subjects.names import names_in
 from session_svc.claims.vocabulary import (
     _ABBREV_RE,
     _AFTER_REF_RE,

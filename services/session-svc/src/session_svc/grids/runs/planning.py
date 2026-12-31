@@ -15,7 +15,7 @@ import logging
 from conclave_service import new_id
 from fastapi import HTTPException
 
-from session_svc.files.uploads import _room_file_min_epoch
+from session_svc.files.uploads.room_files import _room_file_min_epoch
 from session_svc.grids.runs.lifecycle import FILE_LOCKED_OUT, _end_run
 from session_svc.grids.runs.prompting import _open_columns, _prompt, _schema
 from session_svc.tasks.launches.queueing import enqueue_run

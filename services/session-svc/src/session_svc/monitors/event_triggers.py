@@ -12,9 +12,9 @@ from typing import Any
 
 from conclave_labels import label_set_readable
 
-from session_svc.automation import events
+from session_svc.automation.events import draining
 from session_svc.automation.jobs import periodic
-from session_svc.files.uploads import _escape_ilike
+from session_svc.files.uploads.router import _escape_ilike
 from session_svc.monitors.checks.alerts import raise_alerts
 from session_svc.monitors.checks.mentions import mentions, quote_naming
 from session_svc.monitors.checks.watcher_run import BURST
@@ -74,7 +74,7 @@ def _on_events(conn) -> int:
                 again |= dict.fromkeys(told_by[mid], exc)
         return again
 
-    events.consume(conn, "monitors", _one, kinds=_MONITOR_EVENT_KINDS, finish=_tell)
+    draining.consume(conn, "monitors", _one, kinds=_MONITOR_EVENT_KINDS, finish=_tell)
     return len(noticed)
 
 

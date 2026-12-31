@@ -14,99 +14,25 @@ How a file's text is read and stored is in ``file_text``; how agents search and 
 from __future__ import annotations
 
 import json
-from typing import Any, Literal
+from typing import Literal
 
 from conclave_labels import label_set_readable
-from conclave_policy import viewer_permitted
 from conclave_service import EdgeOrCoreCaller, new_id
 from fastapi import APIRouter, HTTPException
-from pydantic import BaseModel, Field
 
 from session_svc.files.stored_files import clean_name
-from session_svc.files.text.storage import (
-    MAX_FILE_BYTES,
-    MAX_INLINE_SECTIONS,
-    MAX_PAGES,
-    SectionIn,
-    readable_file,
-    store_text,
-    text_status,
-)
-from session_svc.governance.content_guard.admission import space_admission_labels
+from session_svc.files.text.storage import readable_file, store_text, text_status
+from session_svc.files.uploads.known_files import known_files
+from session_svc.files.uploads.limits import MAX_FILES_LISTED
+from session_svc.files.uploads.room_files import _room_file_min_epoch
+from session_svc.files.uploads.schemas import KnownFilesIn, SpaceUploadIn
 from session_svc.governance.content_guard.checking import classify_and_check_room_content
 from session_svc.governance.content_guard.normalizing import chunk_texts_for_hash, normalized_text_sha256
-from session_svc.live.hub import hub
-
-MAX_FILES_LISTED = 200
-MAX_KNOWN_HASHES = 1_000
-
-
-def _division_upload_labels(conn, space: dict) -> list[int]:
-    """Attach declared admission label(s) to uploads in division spaces and deal-bound private rooms."""
-    return space_admission_labels(conn, space)
+from session_svc.live.hub.live_hub import hub
 
 
 def _escape_ilike(val: str) -> str:
     return val.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
-
-
-def _room_file_min_epoch(conn, space: dict) -> int:
-    """In private rooms, agents may only read uploads from the epoch of the newest current member onward."""
-    if space["kind"] != "private":
-        return 0
-    row = conn.execute(
-        "select coalesce(max(joined_epoch), 0) as m from space_member where space_id = %s",
-        (space["space_id"],),
-    ).fetchone()
-    return int(row["m"]) if row else 0
-
-
-class SpaceUploadIn(BaseModel):
-    uploaded_by: str = Field(min_length=1, max_length=120)
-    uri: str = Field(min_length=1, max_length=1024)
-    name: str = Field(min_length=1, max_length=240)
-    kind: str = Field(min_length=1, max_length=40)
-    size_bytes: int = Field(ge=0, le=MAX_FILE_BYTES)
-    page_count: int | None = Field(default=None, ge=0, le=MAX_PAGES)
-    meta: dict[str, Any] = Field(default_factory=dict)
-    chunks: list[SectionIn] = Field(default_factory=list, max_length=MAX_INLINE_SECTIONS)
-    text_pending: bool = False
-    notice: str = Field(default="", max_length=600)
-    skip_known: bool = False
-    post_message: bool = True
-    caption: str | None = Field(default=None, max_length=2000)
-    label_groups: list[str] = Field(default_factory=list, max_length=50)
-    source_any_of_groups: list[str] = Field(default_factory=list, max_length=100)
-    sensitivity_labels: list[str] = Field(default_factory=list, max_length=50)
-    idempotency_key: str = Field(default="", max_length=240)
-
-
-class KnownFilesIn(BaseModel):
-    viewer: str = Field(min_length=1, max_length=120)
-    sha256s: list[str] = Field(min_length=1, max_length=MAX_KNOWN_HASHES)
-
-
-def known_files(conn, space: dict, viewer: str, sha256s: list[str]) -> dict[str, dict]:
-    """Files with these contents that ``viewer`` and the room's agents can use now, by hash.
-
-    A copy from before the newest member joined doesn't count: uploading it again is how a private room shares it with
-    them. One whose text couldn't be read doesn't count either, so it can be tried again.
-    """
-    rows = conn.execute(
-        """select a.artifact_id, a.name, a.label_ids, a.content_sha256 from artifact a left join file_text f using (artifact_id)
-           where a.space_id = %s and a.content_sha256 = any(%s) and a.content_sha256 <> '' and a.epoch >= %s
-             and a.uploaded_by is not null and a.deleted_at is null
-             and (a.classification_state = 'ready' or a.uploaded_by = %s)
-             and coalesce(f.state, 'ready') <> 'failed'
-           order by a.created_at""",
-        (space["space_id"], sha256s, _room_file_min_epoch(conn, space), viewer),
-    ).fetchall()
-    mine = viewer_permitted(conn, viewer) if rows else set()
-    out: dict[str, dict] = {}
-    for r in rows:
-        if label_set_readable(r["label_ids"], mine):
-            out.setdefault(r["content_sha256"], {"artifact_id": r["artifact_id"], "name": r["name"]})
-    return out
 
 
 def build_uploads_router(db, _space_fn) -> APIRouter:

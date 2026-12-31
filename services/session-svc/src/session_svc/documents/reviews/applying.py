@@ -13,7 +13,7 @@ from session_svc.documents.reviews.review_state import _fail, _mode, _set, _tell
 from session_svc.documents.reviews.schemas import ACTIVE, LEASE_SECONDS, MAX_ATTEMPTS, PURPOSE
 from session_svc.documents.text_edits import apply_chart_edits, apply_text_edits
 from session_svc.files.stored_files import StoredFile, save_artifact
-from session_svc.live.hub import hub
+from session_svc.live.hub.live_hub import hub
 from session_svc.tasks.launches.outcomes import Outcome, on_result
 from session_svc.tasks.launches.queueing import cancel_runs
 

@@ -17,7 +17,7 @@ from fastapi import HTTPException
 
 from session_svc.access.viewer_access.rooms import own_rooms_scope
 from session_svc.files.stored_files import MAX_CHUNK_CHARS, clean_name
-from session_svc.live.hub import hub
+from session_svc.live.hub.live_hub import hub
 from session_svc.spaces.membership.acting_for import act_as
 
 

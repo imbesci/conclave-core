@@ -10,7 +10,7 @@ from session_svc.access.permissions import can
 from session_svc.access.viewer_access.rooms import require_active_principal
 from session_svc.governance.compliance.wall_crossings import expire_wall_crossings
 from session_svc.governance.content_guard.checking import classify_and_check_room_content
-from session_svc.live.hub import hub
+from session_svc.live.hub.live_hub import hub
 from session_svc.memory.reading_rights import can_viewer_read_memory
 from session_svc.memory.route_helpers import (
     _can_edit_memory,

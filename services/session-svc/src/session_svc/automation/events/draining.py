@@ -1,15 +1,3 @@
-"""The one stream of "something happened" that features react to.
-
-Database triggers write ``domain_event`` for files, artifacts, messages, comments, approvals and finished tasks (see
-migration 0018), so no code path can forget to. Events carry ids and labels, never content: a consumer re-reads what it
-needs under its own permission checks. Data services report warehouse and document changes through ``POST /v1/events``.
-
-What workflows react to is in the same stream (migration 0061): a finished workflow is one more kind, and what comes
-from outside (a webhook, an event a running agent emits) is kind ``bus.external`` with a ``source_id`` other than
-``internal`` and the sender's own type in ``bus_event_type``. Those rows do carry a payload, so ``drain`` leaves them
-out unless it is asked for them, and only ``session_svc.event_bus`` asks.
-"""
-
 from __future__ import annotations
 
 import json
@@ -17,75 +5,9 @@ import logging
 from collections.abc import Callable, Iterable
 from typing import Any
 
-from conclave_db import Database
-from conclave_service import ServiceCaller
-from fastapi import APIRouter
-from pydantic import BaseModel, Field
-
-from session_svc.automation.jobs import periodic
+from session_svc.automation.events.settings import _COLUMNS, MAX_EVENT_ATTEMPTS, RETRY_AFTER_SECONDS
 
 log = logging.getLogger("conclave.events")
-
-RETENTION_DAYS = 30
-MAX_EVENT_ATTEMPTS = 4
-RETRY_AFTER_SECONDS = (10, 60, 300)
-EXTERNAL_KINDS = {"data.changed", "document.added", "document.changed"}
-
-_COLUMNS = """e.event_id, e.txid::text as txid, e.kind, e.space_id, e.epoch, e.actor, e.ref_id, e.label_ids, e.payload,
-              e.created_at, e.bus_event_id, e.source_id, e.bus_event_type, e.subject_ref, e.principal_id,
-              e.trust_level, e.idempotency_key, e.causation_id, e.chain_depth, e.occurred_at"""
-
-
-def emit(
-    conn,
-    kind: str,
-    *,
-    ref_id: str = "",
-    space_id: str | None = None,
-    epoch: int | None = None,
-    actor: str | None = None,
-    label_ids: Iterable[int] = (),
-    payload: dict[str, Any] | None = None,
-    idempotency_key: str = "",
-) -> int:
-    """Record an event the triggers don't cover. Ids and labels only: never put content in ``payload``.
-
-    It is the platform's own event (``source_id`` stays ``internal``), and says so: the column's default is the
-    cautious ``external_untrusted``. When ``idempotency_key`` is provided, duplicates on the same
-    ``(source_id, space_id, idempotency_key)`` are ignored and ``0`` is returned.
-    """
-    if idempotency_key:
-        row = conn.execute(
-            """insert into domain_event (kind, space_id, epoch, actor, ref_id, label_ids, payload, trust_level, idempotency_key)
-               values (%s, %s, %s, %s, %s, %s, %s, 'internal_verified', %s)
-               on conflict (source_id, coalesce(space_id, ''), idempotency_key) where idempotency_key <> '' do nothing
-               returning event_id""",
-            (
-                kind,
-                space_id,
-                epoch,
-                actor,
-                ref_id,
-                sorted(set(label_ids)),
-                json.dumps(payload or {}, default=str),
-                idempotency_key[:200],
-            ),
-        ).fetchone()
-        return int(row["event_id"]) if row else 0
-    row = conn.execute(
-        """insert into domain_event (kind, space_id, epoch, actor, ref_id, label_ids, payload, trust_level)
-           values (%s, %s, %s, %s, %s, %s, %s, 'internal_verified') returning event_id""",
-        (
-            kind,
-            space_id,
-            epoch,
-            actor,
-            ref_id,
-            sorted(set(label_ids)),
-            json.dumps(payload or {}, default=str),
-        ),
-    ).fetchone()
-    return int(row["event_id"])
 
 
 def _horizon(conn) -> str:
@@ -335,74 +257,3 @@ def consume(
                 (consumer, int(e["event_id"])),
             )
     return len(work)
-
-
-def prune(conn) -> int:
-    """Remove events older than the retention period. One that a workflow run names (``bus_event_id``) stays: what
-    came from outside, a finished workflow, and an event of the room that a trigger matched."""
-    return conn.execute(
-        "delete from domain_event where created_at < now() - make_interval(days => %s) and bus_event_id is null",
-        (RETENTION_DAYS,),
-    ).rowcount
-
-
-LATE_AFTER_SECONDS = 60
-
-
-@periodic("events-late", seconds=60)
-def warn_when_late(conn) -> int:
-    """Notifications, checks and monitors all wait behind the oldest open transaction here, so say when one holds them up."""
-    late = conn.execute(
-        """select count(*)::int as n, coalesce(extract(epoch from now() - min(created_at)), 0)::int as seconds
-           from domain_event where txid >= %s::xid8 and created_at < now() - make_interval(secs => %s)""",
-        (_horizon(conn), LATE_AFTER_SECONDS),
-    ).fetchone()
-    if late["n"]:
-        pids = conn.execute(
-            """select array_agg(pid order by xact_start) as pids from pg_stat_activity
-               where datname = current_database() and pid <> pg_backend_pid()
-                 and xact_start < now() - make_interval(secs => %s)""",
-            (LATE_AFTER_SECONDS,),
-        ).fetchone()["pids"]
-        log.warning(
-            "%d events have waited up to %d s behind an open transaction (Postgres sessions %s)",
-            late["n"],
-            late["seconds"],
-            pids,
-        )
-    return late["n"]
-
-
-class ExternalEvent(BaseModel):
-    kind: str
-    ref_id: str = Field(max_length=300)
-    label_ids: list[int] = Field(default_factory=list, max_length=200)
-    payload: dict[str, Any] = Field(default_factory=dict)
-    idempotency_key: str = Field(default="", max_length=200)
-
-
-class ExternalEvents(BaseModel):
-    events: list[ExternalEvent] = Field(max_length=500)
-
-
-def build_events_router(db: Database) -> APIRouter:
-    router = APIRouter()
-
-    @router.post("/v1/events", status_code=202)
-    def record_external_events(body: ExternalEvents, _=ServiceCaller) -> dict:
-        """Data services say which records or documents changed, so monitors can react. Unknown kinds are ignored."""
-        taken = 0
-        with db.tx() as conn:
-            for e in body.events:
-                if e.kind in EXTERNAL_KINDS and emit(
-                    conn,
-                    e.kind,
-                    ref_id=e.ref_id,
-                    label_ids=e.label_ids,
-                    payload=e.payload,
-                    idempotency_key=e.idempotency_key,
-                ):
-                    taken += 1
-        return {"recorded": taken}
-
-    return router

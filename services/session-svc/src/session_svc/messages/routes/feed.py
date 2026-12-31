@@ -14,7 +14,7 @@ from session_svc.access.viewer_access.threads import effective_thread_visibility
 from session_svc.governance.content_guard.admission import space_admission_labels
 from session_svc.governance.content_guard.checking import classify_and_check_room_content
 from session_svc.governance.content_guard.normalizing import extract_text_values
-from session_svc.live.hub import hub
+from session_svc.live.hub.live_hub import hub
 from session_svc.messages.feed import _feed, _place, _read_place, _readable_message, _viewer_message_scope
 from session_svc.messages.mentions import parse_mentions, room_people
 from session_svc.messages.schemas import MessageIn

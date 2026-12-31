@@ -22,7 +22,8 @@ from session_svc.claims.hits.finding import _find_date, _find_figure, _find_quot
 from session_svc.claims.hits.names import _names
 from session_svc.claims.hits.positions import _ClaimSubject
 from session_svc.claims.inline_math.inline import _try_inline_arithmetic
-from session_svc.claims.ready_source import ReadySource, _HitRef
+from session_svc.claims.ready_source.hit_ref import _HitRef
+from session_svc.claims.ready_source.source import ReadySource
 from session_svc.claims.vocabulary import Claim, Finding
 
 

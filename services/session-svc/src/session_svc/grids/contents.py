@@ -6,7 +6,8 @@ from typing import Any
 from conclave_service import new_id
 from fastapi import HTTPException
 
-from session_svc.files.uploads import _division_upload_labels, _room_file_min_epoch
+from session_svc.files.uploads.known_files import _division_upload_labels
+from session_svc.files.uploads.room_files import _room_file_min_epoch
 from session_svc.grids.question_sets_api import set_labels
 from session_svc.grids.questions.rules import Question
 from session_svc.grids.reading import (
@@ -21,7 +22,7 @@ from session_svc.grids.reading import (
 from session_svc.grids.runs.ending import readable_by_space
 from session_svc.grids.runs.planning import feed, plan
 from session_svc.grids.runs.results import flag_of
-from session_svc.live.hub import hub
+from session_svc.live.hub.live_hub import hub
 from session_svc.spaces.membership.acting_for import act_as
 from session_svc.spaces.membership.lookups import _space
 

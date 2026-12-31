@@ -13,7 +13,7 @@ from session_svc.access.viewer_access.threads import effective_thread_visibility
 from session_svc.governance.content_guard.admission import space_admission_labels
 from session_svc.governance.content_guard.checking import classify_and_check_room_content
 from session_svc.governance.content_guard.normalizing import extract_text_values
-from session_svc.live.hub import hub
+from session_svc.live.hub.live_hub import hub
 from session_svc.spaces.epochs import epoch_info
 from session_svc.spaces.membership.lookups import _principal, _space
 from session_svc.verification.send_gate.provenance import require_verified_message

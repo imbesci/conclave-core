@@ -46,7 +46,7 @@ def publish_space_answer_to_bridges(
             },
         )
     )
-    from session_svc.files.uploads import _room_file_min_epoch
+    from session_svc.files.uploads.room_files import _room_file_min_epoch
 
     private_thread_floor = _room_file_min_epoch(conn, space) if space["kind"] == "private" else 0
     out: list[dict] = []
@@ -134,7 +134,7 @@ def publish_approval_to_bridges(
         ).fetchone()
         task_label_ids = sorted(row["ls"] or []) if row else []
     from session_svc.access.viewer_access.threads import effective_thread_visibility
-    from session_svc.files.uploads import _room_file_min_epoch
+    from session_svc.files.uploads.room_files import _room_file_min_epoch
     from session_svc.notifications.event_notices.settling import load_approval
     from session_svc.teams.chat.visibility import outside_block
 

@@ -13,7 +13,7 @@ from session_svc.claims.notes.patterns import (
     _PRE_VALUE_APPROX_RE,
     _PROSE_VALUE_MARKER_RE,
 )
-from session_svc.claims.ready_source import _HitRef
+from session_svc.claims.ready_source.hit_ref import _HitRef
 
 
 def _hit_sentence_bounds(

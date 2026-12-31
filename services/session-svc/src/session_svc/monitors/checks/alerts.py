@@ -6,7 +6,7 @@ from conclave_labels import label_set_readable
 from conclave_service import new_id
 
 from session_svc.files.stored_files import can_save_to_room
-from session_svc.live.hub import hub
+from session_svc.live.hub.live_hub import hub
 from session_svc.monitors.checks.lifecycle import _recipients, _title, _where, link_to
 from session_svc.monitors.readings.subjects import Earlier, Found
 from session_svc.monitors.rules import conditions, evaluating, units, values

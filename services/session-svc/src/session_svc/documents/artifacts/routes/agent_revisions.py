@@ -23,7 +23,7 @@ from session_svc.documents.artifacts.render_modes import (
 from session_svc.documents.artifacts.schemas import TaskArtifactReviseIn
 from session_svc.documents.artifacts.versions import refuse_if_newer
 from session_svc.files.room_files import active_task
-from session_svc.live.hub import hub
+from session_svc.live.hub.live_hub import hub
 from session_svc.spaces.epochs import epoch_info
 
 

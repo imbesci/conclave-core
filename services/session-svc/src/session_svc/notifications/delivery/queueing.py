@@ -15,7 +15,7 @@ from datetime import UTC, datetime, timedelta
 from conclave_service import new_id
 
 from session_svc.automation.jobs import periodic
-from session_svc.live.hub import hub
+from session_svc.live.hub.live_hub import hub
 from session_svc.notifications.preferences import (
     CATEGORIES,
     OUTSIDE,

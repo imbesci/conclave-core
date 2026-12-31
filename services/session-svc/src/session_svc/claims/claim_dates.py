@@ -15,7 +15,7 @@ from session_svc.claims.periods.patterns import (
     _FULL_YEAR_POS_RE,
     _INLINE_SUBANNUAL_WORD_RE,
 )
-from session_svc.claims.ready_source import ReadySource
+from session_svc.claims.ready_source.source import ReadySource
 from session_svc.claims.vocabulary import _CLAUSE_SEP_RE
 
 _DATE_SEP_RE = re.compile(rf"{_CLAUSE_SEP_RE.pattern}|\(|\b(?:from|to|up|down)\b", re.IGNORECASE)

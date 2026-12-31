@@ -704,9 +704,9 @@ def test_fable_h3_h4_event_and_epoch_isolation(wf_env):
 
 
 def test_fable_m1_through_m9_and_l2_hardening(wf_env):
-    from session_svc.automation import events
     from session_svc.automation.event_bus.dispatching import dispatch_event_bus
     from session_svc.automation.event_bus.matching import _verify_webhook_auth
+    from session_svc.automation.events import emitting
 
     s, b, cf, div_space_id = wf_env["s"], wf_env["b"], wf_env["cf"], wf_env["div_space_id"]
 
@@ -777,7 +777,7 @@ def test_fable_m1_through_m9_and_l2_hardening(wf_env):
     assert replay["duplicate"] is True
 
     with cf.tx() as conn:
-        sys_ev = events.emit(
+        sys_ev = emitting.emit(
             conn,
             "file.uploaded",
             space_id=div_space_id,
@@ -892,8 +892,8 @@ def test_fable_m1_through_m9_and_l2_hardening(wf_env):
 def test_a_persons_own_workflow_fires_only_on_what_they_did_themselves(wf_env):
     """Events of the platform's own are read straight from `domain_event`: who did it is still worked out, so one
     person's workflow never runs on another's message or upload."""
-    from session_svc.automation import events
     from session_svc.automation.event_bus.dispatching import dispatch_event_bus
+    from session_svc.automation.events import emitting
 
     s, cf, div_space_id = wf_env["s"], wf_env["cf"], wf_env["div_space_id"]
     trigger = {
@@ -917,15 +917,15 @@ def test_a_persons_own_workflow_fires_only_on_what_they_did_themselves(wf_env):
         )
 
     with cf.tx() as conn:
-        events.emit(conn, "document.added", ref_id="own_alice", actor="wf_alice")
-        events.emit(conn, "document.added", ref_id="own_feed")
-        events.emit(
+        emitting.emit(conn, "document.added", ref_id="own_alice", actor="wf_alice")
+        emitting.emit(conn, "document.added", ref_id="own_feed")
+        emitting.emit(
             conn, "message.posted", ref_id="own_bob_in_alices", space_id=home["wf_alice"], actor="wf_bob"
         )
-        events.emit(
+        emitting.emit(
             conn, "message.posted", ref_id="own_alice_in_alices", space_id=home["wf_alice"], actor="wf_alice"
         )
-        events.emit(conn, "message.posted", ref_id="own_shared", space_id=div_space_id, actor="wf_alice")
+        emitting.emit(conn, "message.posted", ref_id="own_shared", space_id=div_space_id, actor="wf_alice")
     with cf.tx() as conn:
         assert dispatch_event_bus(conn) == 4
     assert fired("wf_alice") == ["own_alice", "own_alice_in_alices", "own_feed"]
@@ -952,8 +952,8 @@ def test_nothing_from_outside_reaches_the_readers_of_the_platforms_own_events(wf
     notifications, checks, monitors and run results never read it, and no trigger for the room's events fires on it."""
     import psycopg
     from session_svc.app import db
-    from session_svc.automation import events
     from session_svc.automation.event_bus.dispatching import dispatch_event_bus
+    from session_svc.automation.events import draining
     from session_svc.automation.jobs import run_job
     from session_svc.monitors.event_triggers import _MONITOR_EVENT_KINDS
     from session_svc.notifications.event_notices.common import KINDS as NOTIFY_KINDS
@@ -977,7 +977,7 @@ def test_nothing_from_outside_reaches_the_readers_of_the_platforms_own_events(wf
         run_job(db, job)
     with cf.tx() as conn:
         for probe in (*probes, "spoof_bus"):
-            events.drain(conn, probe)
+            draining.drain(conn, probe)
 
     s.post(
         "/v1/event-sources",
@@ -1047,7 +1047,7 @@ def test_nothing_from_outside_reaches_the_readers_of_the_platforms_own_events(wf
             )
 
     seen: dict[str, list[dict]] = {}
-    real = events.drain
+    real = draining.drain
 
     def watched(conn, consumer, **kw):
         got = real(conn, consumer, **kw)
@@ -1055,20 +1055,20 @@ def test_nothing_from_outside_reaches_the_readers_of_the_platforms_own_events(wf
         seen.setdefault(consumer, []).extend(got)
         return got
 
-    monkeypatch.setattr(events, "drain", watched)
+    monkeypatch.setattr(draining, "drain", watched)
     for job in readers:
         run_job(db, job)
     assert set(seen) >= set(readers.values())
     assert all(
         e["source_id"] == "internal" and e["kind"] != "bus.external" for got in seen.values() for e in got
     )
-    monkeypatch.setattr(events, "drain", real)
+    monkeypatch.setattr(draining, "drain", real)
     with cf.tx() as conn:
         for probe, kinds in probes.items():
-            assert not [e for e in events.drain(conn, probe, kinds=kinds) if e["source_id"] != "internal"], (
-                probe
-            )
-        got = events.drain(conn, "spoof_bus", kinds={"bus.external"}, include_external=True)
+            assert not [
+                e for e in draining.drain(conn, probe, kinds=kinds) if e["source_id"] != "internal"
+            ], probe
+        got = draining.drain(conn, "spoof_bus", kinds={"bus.external"}, include_external=True)
         assert sorted(e["bus_event_type"] for e in got if e["subject_ref"] == "spoof") == sorted(
             ["task.finished", "message.posted", "file.uploaded"] * 2
         )

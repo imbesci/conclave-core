@@ -15,7 +15,7 @@ from session_svc.automation.workflows.schemas import (
     WorkflowStatePutIn,
 )
 from session_svc.config.playbook_access import workflow_for_task
-from session_svc.files.uploads import _room_file_min_epoch
+from session_svc.files.uploads.room_files import _room_file_min_epoch
 from session_svc.spaces.epochs import epoch_info
 from session_svc.spaces.membership.task_context import _context_label_set, _task
 from session_svc.spaces.membership.untrusted_reads import task_has_untrusted_reads

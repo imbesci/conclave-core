@@ -8,7 +8,7 @@ from typing import Any, Literal
 
 from conclave_service import require_caller_roles
 
-from session_svc.automation import events
+from session_svc.automation.events import settings as events_settings
 
 log = logging.getLogger("conclave.launches")
 
@@ -30,7 +30,7 @@ START_WINDOW_SECONDS = 24 * 3600
 MAX_START_DELAY_SECONDS = 300
 
 
-MAX_HANDLE_ATTEMPTS = events.MAX_EVENT_ATTEMPTS
+MAX_HANDLE_ATTEMPTS = events_settings.MAX_EVENT_ATTEMPTS
 
 
 MAX_SCHEMA_BYTES = 40_000

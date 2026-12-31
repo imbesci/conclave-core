@@ -16,7 +16,7 @@ from pydantic import StringConstraints
 from session_svc.files.file_sources_api import _usable as usable_file_source
 from session_svc.files.stored_files import StoredFile, save_artifact
 from session_svc.governance.content_guard.checking import classify_and_check_room_content
-from session_svc.live.hub import hub
+from session_svc.live.hub.live_hub import hub
 from session_svc.platform_tools.actions.common import _MAX_FOLDER_IMPORT_BYTES, ShortStr
 from session_svc.platform_tools.making.audience import _in_room, _target
 from session_svc.platform_tools.making.inputs import Input, Named

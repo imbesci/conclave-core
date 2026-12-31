@@ -12,7 +12,7 @@ from session_svc.calculators.scenarios.access import _require_viewer_scenario
 from session_svc.calculators.scenarios.schemas import ExportExcelIn, WorkbookPlanIn
 from session_svc.calculators.scenarios.serializing import _record_scenario_export_audit
 from session_svc.calculators.scenarios.storage import _excel_filename
-from session_svc.calculators.workbook import layout
+from session_svc.calculators.workbook.layout import workbook
 from session_svc.files.stored_files import require_room_save, room_save_reason, save_artifact
 
 
@@ -31,7 +31,7 @@ def add_export_routes(router: APIRouter, db: Database) -> None:
                 checked = model.read_values(body.values) if body.values else {}
             except formats.ScenarioProblems as exc:
                 raise HTTPException(422, {"message": str(exc), "problems": exc.problems}) from exc
-            plan = layout.workbook(model, checked)
+            plan = workbook.workbook(model, checked)
             save_reason = room_save_reason(
                 conn,
                 space,

@@ -9,7 +9,7 @@ from conclave_service import new_id
 from fastapi import HTTPException
 
 from session_svc.features.evaluation import is_feature_enabled
-from session_svc.files.uploads import _room_file_min_epoch
+from session_svc.files.uploads.room_files import _room_file_min_epoch
 from session_svc.governance.content_guard.checking import classify_and_check_room_content
 from session_svc.memory.memory_rules import REPETITION_GRADUATION_SESSIONS, VALID_KINDS
 from session_svc.memory.quote_verification import (

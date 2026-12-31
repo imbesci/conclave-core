@@ -15,7 +15,7 @@ from session_svc.config.connector_urls import connector_permits_space
 from session_svc.config.platform_settings import latest_platform_config
 from session_svc.files.room_files import log_reads
 from session_svc.governance.compliance.wall_crossings import expire_wall_crossings
-from session_svc.live.hub import hub
+from session_svc.live.hub.live_hub import hub
 from session_svc.messages.threads import require_thread
 from session_svc.spaces.epochs import epoch_info, members
 from session_svc.spaces.membership.lookups import _principal, _space
@@ -317,7 +317,7 @@ def _create_task_in_tx(
             conn, {"task_id": task_id, "root_task_id": task_id}, "history", [("start", extra_taint_lids, {})]
         )
     if valid_source_aids and not parent_task_id:
-        from session_svc.files.uploads import _room_file_min_epoch
+        from session_svc.files.uploads.room_files import _room_file_min_epoch
 
         sp_row = _space(conn, space_id, for_update=False)
         ep_row = epoch_info(conn, space_id, int(epoch))

@@ -11,7 +11,7 @@ from fastapi import APIRouter, HTTPException
 from session_svc.access.viewer_access.rooms import room_scope
 from session_svc.access.viewer_access.threads import message_visible_in_scope
 from session_svc.files.text.storage import copy_text
-from session_svc.files.uploads import _division_upload_labels
+from session_svc.files.uploads.known_files import _division_upload_labels
 from session_svc.spaces.epochs import start_new_epoch
 from session_svc.spaces.membership.admission import _admit
 from session_svc.spaces.membership.lookups import _space

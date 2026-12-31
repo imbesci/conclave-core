@@ -9,7 +9,8 @@ from fastapi import HTTPException
 from session_svc.calculators.scenarios.copying import copy_calculator
 from session_svc.calculators.scenarios.storage import SCENARIO_KIND
 from session_svc.diagrams.copying import copy_diagram
-from session_svc.files.uploads import _division_upload_labels, _room_file_min_epoch
+from session_svc.files.uploads.known_files import _division_upload_labels
+from session_svc.files.uploads.room_files import _room_file_min_epoch
 from session_svc.grids.runs.ending import readable_by_space
 from session_svc.platform_tools.making.cloning import _check_copyable_artifact, _clone_artifact_to_room
 from session_svc.platform_tools.making.copy_item import _COPIES, _carry_reads, _item

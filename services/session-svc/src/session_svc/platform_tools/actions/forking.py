@@ -11,7 +11,7 @@ from pydantic import BeforeValidator, StringConstraints
 from session_svc.access.viewer_access.rooms import room_scope
 from session_svc.access.viewer_access.threads import message_visible_in_scope
 from session_svc.files.text.storage import copy_text
-from session_svc.files.uploads import _division_upload_labels
+from session_svc.files.uploads.known_files import _division_upload_labels
 from session_svc.platform_tools.actions.common import ShortStr
 from session_svc.platform_tools.making.audience import _target
 from session_svc.platform_tools.making.inputs import Input, Named, one_line

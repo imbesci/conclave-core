@@ -14,7 +14,7 @@ from session_svc.claims.evidence.quotes import match_quote
 from session_svc.claims.evidence.sources import source_text
 from session_svc.config.tool_policy import check_tool_policy_allowed
 from session_svc.files.room_files import active_task, log_reads
-from session_svc.files.uploads import _room_file_min_epoch
+from session_svc.files.uploads.room_files import _room_file_min_epoch
 from session_svc.grids.checks import FileText, find_quote, value_in, wrong_currency
 
 

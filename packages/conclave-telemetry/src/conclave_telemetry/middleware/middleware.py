@@ -1,20 +1,3 @@
-"""Pure-ASGI OpenTelemetry + structured HTTP/WebSocket observability middleware.
-
-Works identically on FastAPI services (``session-svc``, ``policy-svc``, ``broker-svc``, ``crm-mock``) and
-Starlette MCP Streamable HTTP apps (``store1-mcp``, ``docs-mcp``, ``crm-mcp``, ``actions-mcp``, ``sandbox-mcp``).
-
-Responsibilities on every HTTP request:
-1. Extract validated W3C ``traceparent`` (with AWS ALB ``X-Amzn-Trace-Id`` fallback) on trusted internal services.
-2. Wrap the ASGI stack outermost (outside Starlette's ``ServerErrorMiddleware``) so even unhandled 500
-   responses carry ``X-Trace-Id`` and ``traceparent`` headers.
-3. Start a ``SpanKind.SERVER`` span with low-cardinality naming (``<METHOD> <http.route>`` or
-   ``<METHOD> <unrouted>`` when unrouted) and content-free single-event error recording.
-4. Distinguish cancelled requests (``CancelledError``) from HTTP 500 failures: mark ``conclave.cancelled``
-   without setting ERROR status or 500 status code.
-5. Suppress orphan DB spans on skipped idle poll endpoints when no inbound trace context is present.
-6. Emit short ``WS <connect>`` spans for WebSockets and detach context before the long-lived socket/SSE loop.
-"""
-
 from __future__ import annotations
 
 import logging
@@ -29,6 +12,18 @@ from opentelemetry.trace import SpanKind, StatusCode
 
 from conclave_telemetry.log_context import domain_context
 from conclave_telemetry.logging import log_event
+from conclave_telemetry.middleware.quiet_paths import (
+    _DEFAULT_EXCLUDED_SPAN_PARTS,
+    _DEFAULT_QUIET_LOG_PATHS,
+    _is_long_lived_stream,
+    _should_skip_span,
+)
+from conclave_telemetry.middleware.request_facts import (
+    _headers_dict,
+    _inject_response_trace_headers,
+    _peer_ip,
+    _resolve_route,
+)
 from conclave_telemetry.paths import normalize_path
 from conclave_telemetry.spans import record_scrubbed_exception
 from conclave_telemetry.trace_headers import (
@@ -39,93 +34,6 @@ from conclave_telemetry.trace_headers import (
 )
 
 http_log = logging.getLogger("conclave.http")
-
-_DEFAULT_EXCLUDED_SPAN_PARTS = (
-    "/healthz",
-    "/readyz",
-    "/live-stream",
-    "/evictions/stream",
-    "/v1/launches/claim",
-    "/v1/approval-wakes/claim",
-    "/v1/question-wakes/claim",
-    "/v1/supervised",
-    "/v1/file-text/claim",
-    "/v1/reviews/claim",
-    "/outbox",
-)
-_DEFAULT_QUIET_LOG_PATHS = frozenset(
-    {
-        "/healthz",
-        "/readyz",
-        "/v1/launches/claim",
-        "/v1/approval-wakes/claim",
-        "/v1/question-wakes/claim",
-        "/v1/supervised",
-        "/v1/file-text/claim",
-        "/v1/reviews/claim",
-    }
-)
-_LONG_LIVED_STREAM_PARTS = ("/live-stream", "/evictions/stream")
-
-
-def _headers_dict(scope: dict[str, Any]) -> dict[str, str]:
-    out: dict[str, str] = {}
-    for raw_k, raw_v in scope.get("headers") or ():
-        k = raw_k.decode("latin-1").lower()
-        v = raw_v.decode("latin-1")
-        out[k] = v
-    return out
-
-
-def _peer_ip(scope: dict[str, Any]) -> str | None:
-    """Return direct peer socket IP (never trusting spoofable X-Forwarded-For)."""
-    client = scope.get("client")
-    if isinstance(client, (tuple, list)) and client:
-        return str(client[0])
-    return None
-
-
-def _resolve_route(scope: dict[str, Any]) -> str | None:
-    route = scope.get("route")
-    path = getattr(route, "path", None)
-    if isinstance(path, str) and path:
-        return path
-    return None
-
-
-def _should_skip_span(path: str, excluded_parts: tuple[str, ...]) -> bool:
-    return any(part and (path == part or path.endswith(part)) for part in excluded_parts)
-
-
-def _is_long_lived_stream(path: str) -> bool:
-    return any(path == part or path.endswith(part) for part in _LONG_LIVED_STREAM_PARTS)
-
-
-def _inject_response_trace_headers(
-    headers: list[tuple[bytes, bytes]],
-    trace_id: str | None,
-    traceparent: str | None,
-) -> list[tuple[bytes, bytes]]:
-    if not trace_id and not traceparent:
-        return headers
-    existing_lower = {k.lower() for k, _ in headers}
-    updated = list(headers)
-    if trace_id and b"x-trace-id" not in existing_lower:
-        updated.append((b"x-trace-id", trace_id.encode("ascii")))
-    if traceparent and b"traceparent" not in existing_lower:
-        updated.append((b"traceparent", traceparent.encode("ascii")))
-
-    for idx, (k, v) in enumerate(updated):
-        if k.lower() == b"access-control-expose-headers":
-            val = v.decode("latin-1")
-            parts = [p.strip() for p in val.split(",") if p.strip()]
-            lower_parts = {p.lower() for p in parts}
-            for needed in ("X-Trace-Id", "traceparent"):
-                if needed.lower() not in lower_parts:
-                    parts.append(needed)
-            updated[idx] = (k, ", ".join(parts).encode("latin-1"))
-            break
-    return updated
 
 
 class ObservabilityMiddleware:
@@ -409,52 +317,3 @@ class ObservabilityMiddleware:
             exc_info=(type(exc_raised), exc_raised, exc_raised.__traceback__) if exc_raised else None,
             extra={"event": "http.request", "http": http_info},
         )
-
-
-def instrument_asgi_app(
-    app: Any,
-    *,
-    service_name: str,
-    excluded_span_paths: Iterable[str] = _DEFAULT_EXCLUDED_SPAN_PARTS,
-    quiet_log_paths: Iterable[str] = _DEFAULT_QUIET_LOG_PATHS,
-    log_requests: bool = True,
-) -> Any:
-    """Attach ``ObservabilityMiddleware`` outermost on a FastAPI or Starlette ASGI app.
-
-    Wrapping ``build_middleware_stack`` places ``ObservabilityMiddleware`` outside Starlette's
-    ``ServerErrorMiddleware`` so even unhandled 500 responses always receive ``X-Trace-Id`` & ``traceparent``.
-    """
-    if getattr(app, "_conclave_obs_wrapped", False):
-        return app
-
-    native_cfg = getattr(app, "_telemetry", None)
-    if isinstance(native_cfg, dict):
-        native_cfg["tracing"] = False
-        native_cfg["operation_spans"] = False
-        native_cfg["logs"] = False
-        native_cfg["metrics"] = False
-
-    if hasattr(app, "build_middleware_stack"):
-        orig_build = app.build_middleware_stack
-
-        def _wrapped_build() -> Any:
-            return ObservabilityMiddleware(
-                orig_build(),
-                service_name=service_name,
-                excluded_span_paths=excluded_span_paths,
-                quiet_log_paths=quiet_log_paths,
-                log_requests=log_requests,
-            )
-
-        app.build_middleware_stack = _wrapped_build
-        app.middleware_stack = None
-        app._conclave_obs_wrapped = True
-        return app
-
-    return ObservabilityMiddleware(
-        app,
-        service_name=service_name,
-        excluded_span_paths=excluded_span_paths,
-        quiet_log_paths=quiet_log_paths,
-        log_requests=log_requests,
-    )

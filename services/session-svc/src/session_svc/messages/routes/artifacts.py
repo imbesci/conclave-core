@@ -19,7 +19,7 @@ from session_svc.documents.artifacts.render_modes import (
 from session_svc.documents.artifacts.versions import refuse_if_newer
 from session_svc.governance.content_guard.checking import classify_and_check_room_content
 from session_svc.governance.content_guard.normalizing import extract_text_values
-from session_svc.live.hub import hub
+from session_svc.live.hub.live_hub import hub
 from session_svc.messages.feed import _same_run_file
 from session_svc.messages.schemas import ArtifactIn
 from session_svc.spaces.epochs import epoch_info
@@ -30,7 +30,7 @@ from session_svc.spaces.membership.lookups import _space
 def add_artifacts_routes(router: APIRouter, db: Database) -> None:
     @router.post("/v1/artifacts")
     def create_artifact(body: ArtifactIn, _=ServiceCaller) -> dict:
-        from session_svc.files.uploads import _room_file_min_epoch
+        from session_svc.files.uploads.room_files import _room_file_min_epoch
 
         artifact_id = new_id("art")
         rmode = body.render_mode or infer_render_mode(body.kind, body.name)

@@ -90,7 +90,7 @@ def _visible_calculator_identities(
     """
     from session_svc.calculators.library.task_library import visible_library_for_task
     from session_svc.features.evaluation import is_feature_enabled
-    from session_svc.files.uploads import _room_file_min_epoch
+    from session_svc.files.uploads.room_files import _room_file_min_epoch
 
     space = conn.execute("select * from space where space_id = %s", (check["space_id"],)).fetchone()
     if not space:

@@ -21,7 +21,7 @@ from session_svc.documents.reviews.schemas import PURPOSE as REVIEW_PURPOSE
 from session_svc.documents.reviews.schemas import READ_TOOLS as REVIEW_READ_TOOLS
 from session_svc.documents.reviews.schemas import TEXT_MODES as REVIEW_TEXT_MODES
 from session_svc.documents.text_edits import chart_blocks, text_blocks
-from session_svc.files.uploads import _room_file_min_epoch
+from session_svc.files.uploads.room_files import _room_file_min_epoch
 from session_svc.governance.content_guard.checking import classify_and_check_room_content
 from session_svc.messages.mentions import CHAT_ROLES
 from session_svc.platform_tools.actions.common import ShortStr

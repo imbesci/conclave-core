@@ -19,7 +19,7 @@ from session_svc.diagrams.live_editing.hub import diagram_hub
 from session_svc.diagrams.live_state import _lock_or_init_live_state
 from session_svc.diagrams.model import describing, limits, merging, sanitizing, validation
 from session_svc.diagrams.schemas import LiveDiagramOpIn
-from session_svc.files.uploads import _division_upload_labels
+from session_svc.files.uploads.known_files import _division_upload_labels
 from session_svc.governance.content_guard.checking import classify_and_check_room_content
 from session_svc.spaces.membership.lookups import _principal
 

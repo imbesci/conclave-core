@@ -21,7 +21,7 @@ from session_svc.files.stored_files import (
     room_save_reason,
     save_artifact,
 )
-from session_svc.files.uploads import _room_file_min_epoch
+from session_svc.files.uploads.room_files import _room_file_min_epoch
 from session_svc.grids.questions.rules import strip_control_chars
 from session_svc.grids.reading import (
     MAX_ROWS,

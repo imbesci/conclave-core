@@ -704,7 +704,7 @@ def test_only_events_that_can_matter_start_a_check_and_bursts_make_one(w):
 
 
 def test_a_file_whose_text_arrives_later_is_looked_at_again(w, tx):
-    from session_svc.automation.events import emit
+    from session_svc.automation.events.emitting import emit
 
     room = _room(w)
     m = _create(w, room)
@@ -1774,7 +1774,7 @@ def test_store1_query_totals_confirm_exact_names_and_reject_mismatches_or_ambigu
 
 
 def test_revised_files_and_inline_artifacts_reach_monitors_once(w, tx, monkeypatch):
-    from session_svc.automation import events as ev_mod
+    from session_svc.automation.events import draining
     from session_svc.files.stored_files import StoredFile, save_artifact
     from session_svc.monitors import event_triggers as me
 
@@ -1840,9 +1840,9 @@ def test_revised_files_and_inline_artifacts_reach_monitors_once(w, tx, monkeypat
             saved_by=w["ada"],
             revises=parent,
         )["artifact_id"]
-    orig_drain = ev_mod.drain
+    orig_drain = draining.drain
     monkeypatch.setattr(
-        ev_mod,
+        draining,
         "drain",
         lambda conn, consumer, kinds=None, limit=200: orig_drain(conn, consumer, kinds=kinds, limit=1),
     )
@@ -1936,7 +1936,7 @@ def test_stale_or_revoked_agent_task_rejected_on_monitor_endpoints_and_future_ep
 def test_new_events_wake_monitor_during_retry_backoff_while_respecting_burst_and_daily_limit(w, tx):
     """W-11: A monitor in retry backoff still wakes for due event_due_at (news ends the wait),
     while scheduled ticks remain held back, event bursts stay coalesced, and daily_limit caps repeated failures."""
-    from session_svc.automation import events
+    from session_svc.automation.events import emitting
     from session_svc.monitors.checks import scheduling
 
     room = _room(w)
@@ -1955,13 +1955,13 @@ def test_new_events_wake_monitor_during_retry_backoff_while_respecting_burst_and
     _job("monitor-events")
     with tx() as conn:
         for i in range(3):
-            events.emit(conn, "document.added", ref_id=f"doc_burst_{i}", label_ids=[w["label"]])
+            emitting.emit(conn, "document.added", ref_id=f"doc_burst_{i}", label_ids=[w["label"]])
     _job("monitor-events")
     first_due = _due(w, mid)
     assert first_due is not None
     with tx() as conn:
         assert scheduling._tick(conn) == 0
-        events.emit(conn, "document.added", ref_id="doc_burst_extra", label_ids=[w["label"]])
+        emitting.emit(conn, "document.added", ref_id="doc_burst_extra", label_ids=[w["label"]])
     _job("monitor-events")
     assert _due(w, mid) == first_due
 

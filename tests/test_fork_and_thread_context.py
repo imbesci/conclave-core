@@ -83,7 +83,7 @@ def test_thread_history_includes_prior_session_context_up_to_root_and_stream_tag
         f"/v1/tasks/{reply_task}/stream",
         json={"kind": "token", "seq": 1, "role": "fk_lead", "delta": "Checking headroom…"},
     ).raise_for_status()
-    from session_svc.live.hub import hub
+    from session_svc.live.hub.live_hub import hub
 
     snaps = hub.active_snapshots(sid)
     snap = next(x for x in snaps if x["task_id"] == reply_task)

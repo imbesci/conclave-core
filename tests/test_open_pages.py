@@ -143,7 +143,7 @@ def test_streams_ask_for_themselves_when_nobody_tells_them(world, monkeypatch):
 def running(cf):
     """The watcher and the listener of a running service."""
     from session_svc.access.live_access_watch import watch
-    from session_svc.live.hub import hub
+    from session_svc.live.hub.live_hub import hub
 
     was = hub._pg_stop
     watch.start(lambda: connect(autocommit=True))
@@ -336,7 +336,7 @@ def notify_run(cf, world, root) -> None:
 
 
 def test_a_page_that_reports_less_often_is_shown_as_present_for_longer(world):
-    from session_svc.live.hub import hub
+    from session_svc.live.hub.live_hub import hub
 
     s, room, t = world["cf"].s, world["room"], time.monotonic()
     path = f"/v1/spaces/{room}/presence"

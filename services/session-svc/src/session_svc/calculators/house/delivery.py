@@ -5,7 +5,7 @@ from typing import Any
 
 from session_svc.calculators.house.answer_check import Checked, check_answer
 from session_svc.calculators.house.runs import rules_for_task
-from session_svc.files.uploads import _room_file_min_epoch
+from session_svc.files.uploads.room_files import _room_file_min_epoch
 from session_svc.spaces.epochs import epoch_info
 
 log = logging.getLogger(__name__)

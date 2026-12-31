@@ -23,7 +23,7 @@ from session_svc.access.viewer_access.threads import (
     visible_thread,
 )
 from session_svc.live.drafts import strip_internal, utc_iso
-from session_svc.live.hub import hub
+from session_svc.live.hub.live_hub import hub
 
 
 class PresenceIn(BaseModel):

@@ -18,7 +18,8 @@ from pydantic import BaseModel, Field
 
 from session_svc.config.tool_policy import check_tool_policy_allowed
 from session_svc.files.text.storage import MAX_PAGES, MAX_SECTIONS, text_status
-from session_svc.files.uploads import _escape_ilike, _room_file_min_epoch
+from session_svc.files.uploads.room_files import _room_file_min_epoch
+from session_svc.files.uploads.router import _escape_ilike
 from session_svc.governance.content_guard.admission import _intern_label
 from session_svc.spaces.epochs import epoch_info
 

@@ -15,7 +15,7 @@ from session_svc.claims.evidence.sources import Source
 from session_svc.claims.evidence.tables import table_context_for
 from session_svc.claims.excerpts import ref_for, snippet
 from session_svc.claims.hits.positions import _base_sheet_name
-from session_svc.claims.ready_source import is_primary
+from session_svc.claims.ready_source.candidates import is_primary
 from session_svc.claims.vocabulary import Claim, Finding
 from session_svc.spaces.epochs import epoch_info, members
 from session_svc.verification.checks.settings import _STRUCTURED
@@ -42,7 +42,7 @@ def _agent_allowed(conn, check: dict) -> tuple[str | None, str | None]:
     everyone in the room can read any more.
     """
     from session_svc.automation.scheduler.principals import service_principal_id
-    from session_svc.files.uploads import _room_file_min_epoch
+    from session_svc.files.uploads.room_files import _room_file_min_epoch
 
     space = conn.execute("select * from space where space_id = %s", (check["space_id"],)).fetchone()
     now = epoch_info(conn, space["space_id"], space["current_epoch"])

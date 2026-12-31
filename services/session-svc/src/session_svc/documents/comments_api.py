@@ -18,7 +18,7 @@ from session_svc.access.permissions import can
 from session_svc.documents.anchors import anchor_json, normalize_anchor
 from session_svc.files.stored_files import version_epoch
 from session_svc.governance.content_guard.checking import classify_and_check_room_content
-from session_svc.live.hub import hub
+from session_svc.live.hub.live_hub import hub
 from session_svc.messages.mentions import parse_mentions, room_people, who_can_see
 from session_svc.notifications.notify import notify
 

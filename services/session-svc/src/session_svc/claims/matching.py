@@ -7,17 +7,12 @@ from session_svc.claims.clauses import _SENT_BREAK_RE, _SENT_STOP_RE
 from session_svc.claims.evidence.dates import DateMention
 from session_svc.claims.evidence.figures import Figure
 from session_svc.claims.hits.positions import _ClaimSubject, _HitSubject
-from session_svc.claims.ready_source import ReadySource
+from session_svc.claims.ready_source.source import ReadySource
 from session_svc.claims.sheets.columns import _sheet_adds
-from session_svc.claims.subjects import (
-    beside,
-    names_in,
-    owners_in,
-    same_metric,
-    same_name,
-    told_after,
-    words_of,
-)
+from session_svc.claims.subjects.metrics import same_metric
+from session_svc.claims.subjects.names import names_in, owners_in, words_of
+from session_svc.claims.subjects.same_name import beside, same_name
+from session_svc.claims.subjects.standing import told_after
 
 
 def _same_thing(

@@ -5,7 +5,7 @@ import hashlib
 from conclave_policy import barriers_of, space_member_barriers
 from fastapi import HTTPException
 
-from session_svc.live.hub import hub
+from session_svc.live.hub.live_hub import hub
 from session_svc.spaces.epochs import start_new_epoch
 
 

@@ -27,12 +27,12 @@ from session_svc.calculators.library.schemas import (
     LibraryCalculatorPatchIn,
     LibraryCalculatorVersionIn,
 )
-from session_svc.calculators.library.serializing import _serialize_library_detail
+from session_svc.calculators.library.serializing.library import _serialize_library_detail
 from session_svc.calculators.model import formats, normalising
 from session_svc.calculators.scenarios.access import _require_viewer_space
 from session_svc.calculators.scenarios.serializing import _serialize_scenario, _visible_versions
 from session_svc.calculators.scenarios.storage import _insert_scenario_version, _scan_doc_dlp
-from session_svc.files.uploads import _division_upload_labels
+from session_svc.files.uploads.known_files import _division_upload_labels
 from session_svc.spaces.membership.lookups import _principal
 
 

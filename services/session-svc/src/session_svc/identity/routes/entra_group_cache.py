@@ -11,7 +11,7 @@ from fastapi.responses import StreamingResponse
 
 from session_svc.identity.schemas import EntraGroupLookupIn, EntraGroupStoreIn
 from session_svc.live.drafts import AUTH_EVICT_CHANNEL
-from session_svc.live.hub import hub
+from session_svc.live.hub.live_hub import hub
 
 
 def add_entra_group_cache_routes(router: APIRouter, db: Database) -> None:

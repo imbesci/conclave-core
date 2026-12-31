@@ -6,7 +6,7 @@ from fastapi import HTTPException
 from pydantic import BeforeValidator, StringConstraints
 
 from session_svc.governance.content_guard.checking import check_text_dlp_global
-from session_svc.live.hub import hub
+from session_svc.live.hub.live_hub import hub
 from session_svc.platform_tools.actions.common import ShortStr
 from session_svc.platform_tools.actions.database import _current_database
 from session_svc.platform_tools.making.audience import _audience, _target

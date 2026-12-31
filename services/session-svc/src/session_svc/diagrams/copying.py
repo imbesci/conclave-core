@@ -9,7 +9,7 @@ from fastapi import HTTPException
 from session_svc.diagrams.access import _require_viewer_space, _scan_diagram_dlp
 from session_svc.diagrams.model import describing, limits, merging
 from session_svc.diagrams.versions import _insert_diagram_version
-from session_svc.files.uploads import _division_upload_labels
+from session_svc.files.uploads.known_files import _division_upload_labels
 from session_svc.governance.content_guard.checking import classify_and_check_room_content
 
 

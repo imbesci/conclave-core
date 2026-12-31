@@ -12,7 +12,8 @@ from session_svc.calculators import plain_words as words
 from session_svc.calculators.library import access, builtin_sync, feature_checks, test_cases, text_cleaning
 from session_svc.calculators.library.access import require_active_human
 from session_svc.calculators.library.schemas import CalculatorValidateIn
-from session_svc.calculators.library.serializing import _batch_scope_label_maps, _serialize_library_summary
+from session_svc.calculators.library.serializing.library import _serialize_library_summary
+from session_svc.calculators.library.serializing.scope_labels import _batch_scope_label_maps
 from session_svc.calculators.model import formats, normalising
 from session_svc.calculators.scenarios.serializing import _serialize_results
 from session_svc.features.evaluation import is_feature_enabled

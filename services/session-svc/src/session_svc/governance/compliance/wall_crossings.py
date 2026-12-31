@@ -8,7 +8,7 @@ from conclave_policy import may_stay
 from conclave_service import new_id
 
 from session_svc.automation.jobs import periodic
-from session_svc.live.hub import hub
+from session_svc.live.hub.live_hub import hub
 from session_svc.spaces.epochs import start_new_epoch
 
 log = logging.getLogger("conclave.compliance")

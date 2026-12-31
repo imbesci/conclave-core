@@ -11,7 +11,7 @@ from session_svc.approvals.policy_matching import expire_pending_approvals
 from session_svc.approvals.stages import can_decide_approval_stage
 from session_svc.approvals.who_decides import nobody_for
 from session_svc.governance.compliance.wall_crossings import expire_wall_crossings
-from session_svc.live.hub import hub
+from session_svc.live.hub.live_hub import hub
 from session_svc.notifications.event_notices.common import principal_name
 from session_svc.notifications.event_notices.settling import settle_approval
 from session_svc.spaces.membership.lookups import _space

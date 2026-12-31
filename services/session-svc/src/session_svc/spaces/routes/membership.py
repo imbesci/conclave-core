@@ -77,7 +77,7 @@ def add_membership_routes(router: APIRouter, db: Database) -> None:
 
             cancel_member_work_in_space(conn, space_id, principal_id)
             if space["kind"] == "division":
-                from session_svc.live.hub import hub
+                from session_svc.live.hub.live_hub import hub
 
                 hub.publish_space_event(space_id, "epoch", epoch=int(space["current_epoch"]), conn=conn)
                 return {"space_id": space_id, "epoch": space["current_epoch"], "changed": False}

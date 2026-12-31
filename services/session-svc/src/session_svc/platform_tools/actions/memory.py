@@ -13,7 +13,7 @@ from session_svc.access.viewer_access.rooms import room_scope
 from session_svc.access.viewer_access.threads import effective_thread_visibility, message_visible_in_scope
 from session_svc.calculators.house.delivery import text_with_notes
 from session_svc.governance.content_guard.checking import classify_and_check_room_content
-from session_svc.live.hub import hub
+from session_svc.live.hub.live_hub import hub
 from session_svc.platform_tools.actions.common import OptShort, ShortStr
 from session_svc.platform_tools.making.audience import _in_room, _target
 from session_svc.platform_tools.making.inputs import Input, Named, one_line

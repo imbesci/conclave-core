@@ -12,7 +12,7 @@ from fastapi import APIRouter, HTTPException
 from session_svc.access.permissions import can, require_permission
 from session_svc.governance.compliance.release_rules import never_released_groups
 from session_svc.governance.compliance.schemas import ReleaseDecision, ReleaseIn
-from session_svc.live.hub import hub
+from session_svc.live.hub.live_hub import hub
 from session_svc.spaces.epochs import members
 
 

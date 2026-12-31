@@ -13,7 +13,7 @@ from conclave_policy import viewer_permitted
 from fastapi import HTTPException
 
 from session_svc.governance.compliance.wall_crossings import expire_wall_crossings
-from session_svc.live.hub import hub
+from session_svc.live.hub.live_hub import hub
 from session_svc.notifications.notify import user_channel
 
 CAP = 100

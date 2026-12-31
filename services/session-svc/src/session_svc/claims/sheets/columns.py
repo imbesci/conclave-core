@@ -6,7 +6,8 @@ from session_svc.claims.evidence.dates import DateMention, dates_in, matching_da
 from session_svc.claims.evidence.figures import Figure
 from session_svc.claims.hits.positions import _base_sheet_name, _ClaimSubject, _HitSubject
 from session_svc.claims.periods.comparing import _text_has_non_annual_period
-from session_svc.claims.ready_source import ReadySource, _sheet_words
+from session_svc.claims.ready_source.source import ReadySource
+from session_svc.claims.ready_source.tables import _sheet_words
 from session_svc.claims.sheets.scope import (
     _ACTUAL_RE,
     _NOT_YET_REAL,
@@ -17,7 +18,7 @@ from session_svc.claims.sheets.scope import (
     _sheet_scope,
     _sheet_scope_unsaid,
 )
-from session_svc.claims.subjects import names_in
+from session_svc.claims.subjects.names import names_in
 
 
 def _sheet_adds(

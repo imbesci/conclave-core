@@ -8,8 +8,8 @@ from conclave_db import Database
 from conclave_labels import label_set_readable
 from fastapi import APIRouter, HTTPException
 
-from session_svc.automation import events
-from session_svc.live.hub import hub
+from session_svc.automation.events import draining, emitting
+from session_svc.live.hub.live_hub import hub
 from session_svc.spaces.epochs import epoch_info
 from session_svc.spaces.membership.child_tasks import _close_children
 from session_svc.spaces.membership.task_context import _context_label_set
@@ -165,7 +165,7 @@ def add_results_routes(router: APIRouter, db: Database) -> None:
                     event_id = (
                         int(ev["event_id"])
                         if ev
-                        else events.emit(
+                        else emitting.emit(
                             conn,
                             "task.finished",
                             ref_id=task_id,
@@ -179,7 +179,7 @@ def add_results_routes(router: APIRouter, db: Database) -> None:
                             },
                         )
                     )
-                    attempts, fail_status = events.record_failure(
+                    attempts, fail_status = draining.record_failure(
                         conn, "launch-outcomes", event_id, exc, max_attempts=MAX_HANDLE_ATTEMPTS
                     )
                     log.exception(

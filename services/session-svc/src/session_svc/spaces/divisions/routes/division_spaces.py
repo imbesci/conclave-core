@@ -20,7 +20,7 @@ from session_svc.config.identifiers import _SPACE_ID_RE, is_valid_barrier
 from session_svc.config.platform_settings import latest_platform_config
 from session_svc.config.roles import _require_active
 from session_svc.governance.compliance.wall_crossings import expire_wall_crossings
-from session_svc.live.hub import hub
+from session_svc.live.hub.live_hub import hub
 from session_svc.spaces.divisions.schemas import AdmissionEditIn, DivisionSpaceIn
 from session_svc.spaces.epochs import start_new_epoch
 

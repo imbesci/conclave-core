@@ -10,7 +10,7 @@ from session_svc.documents.comments_api import load_comments
 from session_svc.documents.reviews.applying import _go
 from session_svc.documents.reviews.review_state import _fail, _set
 from session_svc.documents.reviews.schemas import ACTIVE, ActorIn
-from session_svc.files.uploads import _room_file_min_epoch
+from session_svc.files.uploads.room_files import _room_file_min_epoch
 from session_svc.spaces.epochs import epoch_info
 from session_svc.tasks.launches.queueing import cancel_runs
 

@@ -117,7 +117,7 @@ def test_prejoin_and_restricted_thread_replies_and_tasks_hidden_everywhere(apps)
     ).json()["message_id"]
 
     apr_id = f"apr_pj_{t}"
-    from session_svc.live.hub import hub
+    from session_svc.live.hub.live_hub import hub
     from session_svc.verification.checks.settings import text_digest
 
     with _tx() as conn:
@@ -378,7 +378,7 @@ def test_live_sse_stream_filters_hidden_thread_tokens_typing_and_events(apps):
 
     async def _run_sse() -> tuple[list[dict], list[dict]]:
         from session_svc.app import db
-        from session_svc.live.hub import hub
+        from session_svc.live.hub.live_hub import hub
         from session_svc.live.realtime_api import build_realtime_router
 
         rt = build_realtime_router(db)

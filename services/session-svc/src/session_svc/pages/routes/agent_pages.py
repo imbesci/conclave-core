@@ -22,7 +22,7 @@ def add_agent_pages_routes(router: APIRouter, db: Database) -> None:
     @router.get("/v1/tasks/{task_id}/pages")
     def agent_list_pages(task_id: str, q: str = "", _=AgentsOrCoreCaller) -> dict[str, Any]:
         """`pages.list`: list active pages published in this session that the task may read."""
-        from session_svc.files.uploads import _escape_ilike
+        from session_svc.files.uploads.router import _escape_ilike
         from session_svc.platform_tools.task_access import is_alone
 
         with db.tx() as conn:

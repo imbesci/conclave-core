@@ -13,7 +13,7 @@ from fastapi.responses import StreamingResponse
 
 from session_svc.access.live_access_watch import backstop, watch
 from session_svc.features.catalog import GLOBAL_FEATURES_CHANNEL
-from session_svc.live.hub import hub
+from session_svc.live.hub.live_hub import hub
 from session_svc.notifications.access import _me
 from session_svc.notifications.notify import user_channel
 from session_svc.notifications.presentation import _what

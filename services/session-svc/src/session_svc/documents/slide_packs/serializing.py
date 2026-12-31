@@ -9,7 +9,7 @@ from conclave_policy import intern_label
 from session_svc.documents.slide_packs.access import _can_manage_scope
 from session_svc.documents.slide_packs.schemas import ScopeKind
 from session_svc.documents.slide_packs.validation import _clean_line, _safe_int
-from session_svc.files.uploads import _division_upload_labels
+from session_svc.files.uploads.known_files import _division_upload_labels
 
 
 def _derive_pack_labels(
