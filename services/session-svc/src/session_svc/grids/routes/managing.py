@@ -8,7 +8,7 @@ from fastapi import APIRouter, HTTPException
 from session_svc.grids.agent_tools import build_grid_tools_router
 from session_svc.grids.contents import _changed, _no_nul, make_grid
 from session_svc.grids.export import build_grid_export_router, grid_export_save_reason
-from session_svc.grids.question_sets_api import build_question_sets_router
+from session_svc.grids.question_sets_router import build_question_sets_router
 from session_svc.grids.reading import (
     MAX_COLUMNS,
     MAX_ROWS,

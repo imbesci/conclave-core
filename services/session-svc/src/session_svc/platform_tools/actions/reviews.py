@@ -11,7 +11,7 @@ from pydantic import Field, StringConstraints
 from session_svc.agents.model_pool import require_enabled_model
 from session_svc.config.platform_settings import latest_platform_config
 from session_svc.documents.artifacts.versions import viewer_artifact
-from session_svc.documents.comments_api import comment_labels, load_comments
+from session_svc.documents.comments_router import comment_labels, load_comments
 from session_svc.documents.reviews.prompting import _prompt as review_prompt
 from session_svc.documents.reviews.prompting import result_schema as review_result_schema
 from session_svc.documents.reviews.review_state import _mode as review_mode

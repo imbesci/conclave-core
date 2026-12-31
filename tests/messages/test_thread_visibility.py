@@ -379,7 +379,7 @@ def test_live_sse_stream_filters_hidden_thread_tokens_typing_and_events(apps):
     async def _run_sse() -> tuple[list[dict], list[dict]]:
         from session_svc.app import db
         from session_svc.live.hub.live_hub import hub
-        from session_svc.live.realtime_api import build_realtime_router
+        from session_svc.live.realtime_router import build_realtime_router
 
         rt = build_realtime_router(db)
         live_ep = next(

@@ -1,8 +1,8 @@
 """Approval-gated internal platform action tools (26 Makers).
 
-Every tool here is registered in ``platform_making.MAKERS`` and executes through
-``platform_making.carry_out``. By default all 26 tools require human confirmation
-via Temporal (``tool_approvals.DEFAULT_REQUIRED_TOOLS``); admins can unpromote any
+Every tool here is registered in ``platform_tools.making.makers`` and executes through
+``carry_out`` in ``platform_tools.making.carrying_out``. By default all 26 tools require human confirmation
+via Temporal (``DEFAULT_REQUIRED_TOOLS`` in ``approvals.tool_approvals``); admins can unpromote any
 tool to ``mode='none'`` (or re-promote it to ``mode='required'``) via
 ``PUT /v1/tool-approvals/{tool}``. Even when unpromoted, every IFC, DLP, barrier,
 RBAC, membership, and Compliance ``approval_policy`` invariant still executes.

@@ -7,7 +7,7 @@ needs under its own permission checks. Data services report warehouse and docume
 What workflows react to is in the same stream (migration 0061): a finished workflow is one more kind, and what comes
 from outside (a webhook, an event a running agent emits) is kind ``bus.external`` with a ``source_id`` other than
 ``internal`` and the sender's own type in ``bus_event_type``. Those rows do carry a payload, so ``drain`` leaves them
-out unless it is asked for them, and only ``session_svc.event_bus`` asks.
+out unless it is asked for them, and only ``automation.event_bus`` asks.
 """
 
 from __future__ import annotations

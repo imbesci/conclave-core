@@ -8,7 +8,7 @@ from fastapi import HTTPException
 
 from session_svc.files.uploads.known_files import _division_upload_labels
 from session_svc.files.uploads.room_files import _room_file_min_epoch
-from session_svc.grids.question_sets_api import set_labels
+from session_svc.grids.question_sets_router import set_labels
 from session_svc.grids.questions.rules import Question
 from session_svc.grids.reading import (
     MAX_COLUMNS,

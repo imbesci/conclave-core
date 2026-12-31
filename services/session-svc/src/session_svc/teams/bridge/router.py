@@ -15,7 +15,7 @@ Security invariants:
 - Inbound webhooks verify UTF-8 HMAC-SHA256 over `raw_body`, enforce a 5-minute window + `replay_guard` replay
   cache (M2), return uniform 401 on invalid/unknown bindings (L2), and re-parse fields strictly from signed
   `raw_body` (L3).
-- A channel without a webhook is served by the chat adapter: ``chat_api`` repeats these checks right before it sends.
+- A channel without a webhook is served by the chat adapter: ``teams.chat`` repeats these checks right before it sends.
 - Webhook addresses must be on the installation's list, and a private room's cards carry no answer text.
 - Webhook posts go through the ``notification_delivery`` queue: checked again right before sending, retried, and
   recorded on `channel_delivery.status`. The HTTP call pins a public IP, follows no redirects, and has a 5s timeout.

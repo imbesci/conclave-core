@@ -1,9 +1,9 @@
 """Team boards: several widgets that people open together, next to their own Home.
 
 * A board is made of widgets from its owner's Home. Every version is checked by a second person before anybody sees it: it
-  is a `widget_share` of kind `board`, so the approval, the reminders and the end are those of `widget_shares`.
+  is a `widget_share` of kind `board`, so the approval, the reminders and the end are those of `widgets.sharing`.
 * No figures are shared, and a board opens none. Whoever opens it gets a copy of its widgets, which read with that person's
-  own access (`widgets_api`). Two people can see different figures on the same board.
+  own access (`widgets.board`). Two people can see different figures on the same board.
 * A widget an agent wrote from restricted reads is left out for people who may not read those.
 """
 

@@ -2,7 +2,7 @@
 another of their rooms, a review grid, a post, or a draft of a skill or workflow.
 
 A draft is theirs alone and turned off, so it needs no confirmation. Each of the others always needs the person's
-confirmation of exactly that (``CONFIRM_TOOLS`` in ``approval_engine``). Before they are
+confirmation of exactly that (``CONFIRM_TOOLS`` in ``approvals.confirmations``). Before they are
 asked, ``propose`` works out the ``plan`` (which room, files or answer is meant) and the card. The plan is kept with the
 approval and is what is carried out, so that a name that means something else by then changes nothing. The same checks run
 both times, and what is made goes through the functions the web app uses.

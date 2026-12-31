@@ -26,8 +26,8 @@ The `core` namespace of Conclave, the multiplayer-agents platform: the label mod
 - **Tasks.** A task is pinned to its epoch. A child task's scope can only narrow its parent's. Delivery posts to the room only when the room is still in the task's epoch; otherwise the result goes privately to the requester, who can re-run it.
 - **Broker.** Checks the task is running and its epoch wasn't revoked, the tool is in the task's scope, and Cedar lets the requester use the tool. Every mint and denial is logged for the maze view.
 - **Running agents.** `GET /v1/admin/runs` lists every run that goes on and `POST /v1/admin/runs/{id}/stop` ends one, for people with `runs.manage` (super and platform admins). The permission opens no room: the prompt is there only for someone who may read it in the room or oversees division rooms, and the room's name only for its members and those overseers. A stop ends the run in core whether or not its agent still reacts, tells the person who asked, and is kept in the audit trail (stream `run_stop`). `POST /v1/tasks/stopped` tells the agents which of their open workflows belong to a stopped run.
-- **Work that Temporal looks after.** Core keeps every state change of an approval in stages (features, calculators), an answer check, a review grid and a monitor check, but no loops that watch over them. `GET /v1/supervised` lists what is open; the agents service keeps one workflow for each and calls `POST /v1/supervised/{kind}/{id}/tend` for the next step of a job. A new kind of job registers itself with `supervise(...)` in `supervised.py`. While Temporal is away these wait, and they catch up afterwards.
-- **Agent questions.** A lead run that somebody started in the conversation can ask the people in its room one of nine kinds of question and wait up to 3 days. `questions.py` says what a good question and a good answer look like; `questions_api.py` decides how each question ends, in one transaction: answered on the card, answered in a message, out of time, feature turned off, or the run ended. The card is a message of kind `question` and carries the labels of everything the run has read. A run may ask only if it was created with `can_ask`, so older apps, Teams, schedules and features never leave one waiting. An answer gives no permission: approvals are separate. Turn it off under Admin > Features ("Agent questions").
+- **Work that Temporal looks after.** Core keeps every state change of an approval in stages (features, calculators), an answer check, a review grid and a monitor check, but no loops that watch over them. `GET /v1/supervised` lists what is open; the agents service keeps one workflow for each and calls `POST /v1/supervised/{kind}/{id}/tend` for the next step of a job. A new kind of job registers itself with `supervise(...)` in `tasks/supervised.py`. While Temporal is away these wait, and they catch up afterwards.
+- **Agent questions.** A lead run that somebody started in the conversation can ask the people in its room one of nine kinds of question and wait up to 3 days. The `questions` folder says what a good question (`question_shapes.py`) and a good answer (`answers.py`) look like, and decides how each question ends, in one transaction: answered on the card, answered in a message, out of time, feature turned off, or the run ended. The card is a message of kind `question` and carries the labels of everything the run has read. A run may ask only if it was created with `can_ask`, so older apps, Teams, schedules and features never leave one waiting. An answer gives no permission: approvals are separate. Turn it off under Admin > Features ("Agent questions").
 
 ## Run locally
 
@@ -70,13 +70,13 @@ The integration suite walks the design's scenario with A {1,2,3} and B {1,2,4}: 
 
 ## Notifications
 
-Features call `notify()` (`session_svc/notify.py`) inside their transaction. Everything else follows from the row it writes: the list in the app, the badge, and a queued delivery to each place the person chose.
+Features call `notify()` (`session_svc/notifications/notify.py`) inside their transaction. Everything else follows from the row it writes: the list in the app, the badge, and a queued delivery to each place the person chose.
 
 - **What leaves the app** is the short title, the kind and a link. A platform admin can allow the text itself per channel; even then it only goes out from division rooms and only when nothing in it is restricted. Access is checked again right before each send.
 - **Delivery** is a queue in Postgres (`notification_delivery`). Rows are claimed with a lease, sent outside the transaction, and retried with growing pauses. Several replicas share the work.
 - **Stop switch.** Pausing the platform's actions, or disabling `notifications`, holds everything back until it is lifted.
 - **Teams** is spoken by `conclave-edge/services/chat-adapter`, which may only call `/v1/chat/*` here.
-- **Morning brief.** A feature adds its own section with `@brief_section(name, title, order=)` in `session_svc/brief.py`.
+- **Morning brief.** A feature adds its own section with `@brief_section(name, title, order=)` in `session_svc/notifications/morning_brief/sections.py`.
 
 A push key pair is made once per installation. Only the private half is configured:
 
@@ -91,7 +91,7 @@ Changing it later silently ends every browser's subscription; people have to swi
 
 ## Widgets
 
-Each person has a board of widgets, their start page. `widgets_api.py` keeps the recipes and the last answers. A refresh is
+Each person has a board of widgets, their start page. The `widgets` folder keeps the recipes and the last answers. A refresh is
 one task in the person's own workspace (`purpose = 'widget'`, scope `store1.query`, no model), so the broker, the read log
 and the audit trail see it like any other read, but it isn't listed as a run and starts no workflow. An answer is stored with
 its labels and shown only while its owner may read all of them. At most 40 widgets a person and 30 refreshes a minute.
@@ -103,7 +103,7 @@ An approved shared calculator can be the firm's required way to work out named f
 
 - Agents are told the rule in every mode. `POST /v1/tasks/{id}/calculators/check` tells the agents service which required
   figures a finished answer states without a matching run, and the answer goes back once.
-- When the answer is posted, `house_calculators.py` checks it again and adds `calculations` (what it rests on) and
+- When the answer is posted, `calculators/house/answer_check.py` checks it again and adds `calculations` (what it rests on) and
   `house_figures` (what no calculator backs) to the message. The answer itself is never changed or held back.
 - `calculation_run` keeps every run: inputs, which of them were example values, and results.
 

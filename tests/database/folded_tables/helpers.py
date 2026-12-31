@@ -1,6 +1,6 @@
 """What the folded tables still guarantee (migrations 0051 to 0062), through the API wherever there is one.
 
-``test_schema_upgrade`` checks that existing rows arrive. This checks that the rules they lived under still hold.
+``tests/database/upgrade`` checks that existing rows arrive. This checks that the rules they lived under still hold.
 """
 
 from __future__ import annotations

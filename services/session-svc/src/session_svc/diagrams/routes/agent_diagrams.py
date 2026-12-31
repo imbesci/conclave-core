@@ -14,8 +14,8 @@ from session_svc.diagrams.model import compiling, describing, limits, validation
 from session_svc.diagrams.schemas import AgentDiagramCreateIn
 from session_svc.diagrams.versions import _insert_diagram_version, _require_active_task, _resolve_agent_series
 from session_svc.documents.artifacts.content_validation import _task_taint_labels
-from session_svc.documents.comments_api import comment_labels, load_comments
-from session_svc.documents.comments_api import for_agent as comments_for_agent
+from session_svc.documents.comments_router import comment_labels, load_comments
+from session_svc.documents.comments_router import for_agent as comments_for_agent
 from session_svc.files.room_files import log_reads
 from session_svc.governance.content_guard.checking import classify_and_check_room_content
 from session_svc.spaces.epochs import epoch_info

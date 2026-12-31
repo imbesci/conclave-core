@@ -36,7 +36,7 @@ class Proposal:
     link: tuple[str, str] | None = None
 
     def summary(self) -> dict[str, Any]:
-        """What the approval keeps. ``KEPT`` in ``approval_engine`` names the same keys."""
+        """What the approval keeps."""
         confirm = {"fields": [[name, one_line(value)] for name, value in self.fields], "text": self.text}
         if self.link:
             confirm["link"] = {"label": self.link[0], "href": self.link[1]}

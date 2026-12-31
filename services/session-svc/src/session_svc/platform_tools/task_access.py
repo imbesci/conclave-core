@@ -1,5 +1,5 @@
 """Tools that let an agent use Conclave itself for a person: finding their work and what is waiting for them. Those that
-make something are in ``platform_making``.
+make something are in ``making``.
 
 ``Acting`` says for whom and within what limits. It is worked out here from the run, never from what the model sends, and
 the tools below it take nothing else, so another way in only has to work out its own ``Acting``. They return what they
@@ -25,7 +25,7 @@ from session_svc.files.room_files import AgentsOrCoreCaller, active_task, log_re
 from session_svc.notifications.morning_brief.building import brief_lines
 from session_svc.notifications.morning_brief.sections import MAX_LINES
 from session_svc.search.query import MAX_QUERY_CHARS
-from session_svc.search.search_api import SearchIn, run_search
+from session_svc.search.router import SearchIn, run_search
 from session_svc.search.sources.viewer import AGENT, Room, Viewer, load_viewer
 
 SERVER = "conclave"

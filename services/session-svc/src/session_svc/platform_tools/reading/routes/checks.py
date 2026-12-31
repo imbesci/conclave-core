@@ -6,8 +6,8 @@ from conclave_db import Database
 from conclave_labels import label_set_readable
 from fastapi import APIRouter, HTTPException
 
-from session_svc.documents.comments_api import comment_labels, load_comments
-from session_svc.documents.comments_api import for_agent as comment_for_agent
+from session_svc.documents.comments_router import comment_labels, load_comments
+from session_svc.documents.comments_router import for_agent as comment_for_agent
 from session_svc.files.room_files import AgentsOrCoreCaller, log_reads
 from session_svc.platform_tools.reading.common import _call_edge, _require_task_tool
 from session_svc.platform_tools.reading.schemas import (
@@ -17,9 +17,9 @@ from session_svc.platform_tools.reading.schemas import (
 )
 from session_svc.verification.checks.settings import current_check, text_digest
 from session_svc.verification.checks.starting import check_message, message_run, message_text
+from session_svc.verification.router import answer_state
 from session_svc.verification.signoff.approvals import approvals_of
 from session_svc.verification.signoff.eligibility import why_not_approve
-from session_svc.verification.verification_api import answer_state
 
 
 def add_checks_routes(router: APIRouter, db: Database) -> None:

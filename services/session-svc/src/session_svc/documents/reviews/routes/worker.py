@@ -7,7 +7,7 @@ from fastapi import APIRouter, HTTPException
 from session_svc.documents.artifacts.content_scan import _scan_inline_dlp
 from session_svc.documents.artifacts.content_validation import _reject_nul, _sanitize_content
 from session_svc.documents.artifacts.render_modes import MAX_INLINE_ARTIFACT_BYTES
-from session_svc.documents.comments_api import load_comments
+from session_svc.documents.comments_router import load_comments
 from session_svc.documents.reviews.applying import _apply_text, _edits, _finish, _ready_to_save, _screen
 from session_svc.documents.reviews.review_state import _fail, _mode
 from session_svc.documents.reviews.schemas import (

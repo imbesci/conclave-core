@@ -101,7 +101,7 @@ def _apply_override_in_tx(
 
 
 def list_tool_approval_modes(conn, viewer: str) -> list[dict[str, Any]]:
-    from session_svc.agents.agent_tools_api import AGENT_TOOLS_MANIFEST
+    from session_svc.agents.router import AGENT_TOOLS_MANIFEST
     from session_svc.agents.tool_catalog import tool_catalog
 
     manifest_desc = {t["name"]: t.get("description", "") for t in AGENT_TOOLS_MANIFEST}

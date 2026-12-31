@@ -92,7 +92,7 @@ def mint(cf, task, tool):
 def heard(room, viewers, act, until):
     """What each of ``viewers`` gets on their open page while ``act`` runs, up to a frame that has ``until`` in it."""
     from session_svc.app import db
-    from session_svc.live.realtime_api import build_realtime_router
+    from session_svc.live.realtime_router import build_realtime_router
 
     routes = build_realtime_router(db).routes
     live = next(r.endpoint for r in routes if getattr(r, "path", "") == "/v1/spaces/{space_id}/live-stream")

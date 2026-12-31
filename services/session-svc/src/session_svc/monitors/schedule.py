@@ -1,6 +1,6 @@
 """When a monitor checks: plain choices ("Every weekday at 8:00") kept as cron, and the next time each one is due.
 
-The division playbooks' cron and time-zone rules apply here too (see ``config_common``). Their schedules are fired by
+The division playbooks' cron and time-zone rules apply here too (see ``automation.cron``). Their schedules are fired by
 the agents service; monitors only need the next time, so it is worked out here.
 """
 

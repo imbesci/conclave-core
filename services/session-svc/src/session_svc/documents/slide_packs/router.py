@@ -9,7 +9,7 @@ Security & IFC invariants:
   `CONCLAVE_ARTIFACT_BASE` (`file://` with empty netloc, or `s3://` matching bucket/prefix).
 * Labels (`label_ids`) are derived strictly server-side from scope (`division` admission groups, `group` id, or
   `space` upload labels); callers never supply labels.
-* Visibility enforces strict Scope x Room zero-leakage (matching `calculator_library.visible_library_for_task`):
+* Visibility enforces strict Scope x Room zero-leakage (matching `calculators.library.task_library`):
   - `global`: visible everywhere when enabled.
   - `division`: visible to barrier-valid division members; in private rooms ONLY when ALL active non-service members
     hold barrier-valid access to that division.

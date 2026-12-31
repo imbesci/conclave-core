@@ -56,7 +56,7 @@ def first_time(conn, scope: str, key: str, *, keep_seconds: int) -> bool:
     counts as new again.
 
     Scopes: ``bridge:<binding_id>`` for signed callbacks of a room's channel, ``chat:<provider>`` for Teams
-    events. ``notify_delivery.prune`` clears what has run out.
+    events. ``prune`` in ``notifications.delivery.rendering`` clears what has run out.
     """
     return bool(
         conn.execute(

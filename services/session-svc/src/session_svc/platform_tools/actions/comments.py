@@ -11,7 +11,7 @@ from session_svc.documents.anchors import anchor_json, normalize_anchor
 from session_svc.documents.artifacts.content_validation import _has_visible_text, _validate_flat_anchor
 from session_svc.documents.artifacts.render_modes import effective_render_mode
 from session_svc.documents.artifacts.versions import viewer_artifact
-from session_svc.documents.comments_api import MAX_ANCHOR_BYTES, MAX_REPLIES, load_comments
+from session_svc.documents.comments_router import MAX_ANCHOR_BYTES, MAX_REPLIES, load_comments
 from session_svc.files.stored_files import version_epoch
 from session_svc.governance.content_guard.checking import classify_and_check_room_content
 from session_svc.live.hub.live_hub import hub

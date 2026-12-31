@@ -1,7 +1,7 @@
 """Structural guard ensuring every core viewer/room endpoint uses the shared viewer_access helper.
 
 If someone adds a new FastAPI route that takes a viewer/actor parameter or exposes room content
-without going through ``session_svc.viewer_access``, this test fails immediately and points to
+without going through ``session_svc.access.viewer_access``, this test fails immediately and points to
 the missing route.
 """
 

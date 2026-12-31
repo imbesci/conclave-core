@@ -8,7 +8,7 @@ Security invariants:
 * Division-space uploads automatically intern the division's declared admission label(s) so files uploaded to a
   division space carry that division's label on taint/flow-check/share.
 
-How a file's text is read and stored is in ``file_text``; how agents search and read it is in ``room_files``.
+How a file's text is read and stored is in ``files.text``; how agents search and read it is in ``files.room_files``.
 """
 
 from __future__ import annotations

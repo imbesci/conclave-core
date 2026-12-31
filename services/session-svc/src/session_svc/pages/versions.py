@@ -181,7 +181,7 @@ def store_enabled(conn, page: dict[str, Any], principal_id: str) -> bool:
 
 
 def _saves(conn, page_id: str, version: int) -> bool:
-    """Whether people can save things on it (`page_items`), which whoever checks it is told. However its code gets there."""
+    """Whether people can save things on it (`saved_items`), which whoever checks it is told. However its code gets there."""
     row = conn.execute(
         "select html like %s and html like %s as yes from shared_page_version where page_id = %s and version = %s",
         ("%conclave%", "%store%", page_id, version),

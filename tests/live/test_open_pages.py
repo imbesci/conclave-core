@@ -189,11 +189,11 @@ def listen(build, path, act, until, seconds=8.0, **kw):
 def test_an_open_room_closes_within_two_seconds_of_losing_access_and_asks_nothing_before(
     world, running, monkeypatch
 ):
-    from session_svc.live import realtime_api
+    from session_svc.live import realtime_router
 
-    looks, real = [], realtime_api.room_scope
+    looks, real = [], realtime_router.room_scope
     monkeypatch.setattr(
-        realtime_api, "room_scope", lambda *a, **k: (looks.append(time.monotonic()), real(*a, **k))[1]
+        realtime_router, "room_scope", lambda *a, **k: (looks.append(time.monotonic()), real(*a, **k))[1]
     )
     cf, before = world["cf"], []
 
@@ -203,7 +203,7 @@ def test_an_open_room_closes_within_two_seconds_of_losing_access_and_asks_nothin
         cf.sql("update principal set active = false where principal_id = %s", world["bob"])
 
     _, took = listen(
-        realtime_api.build_realtime_router,
+        realtime_router.build_realtime_router,
         "/v1/spaces/{space_id}/live-stream",
         act,
         "revoked",
@@ -214,13 +214,13 @@ def test_an_open_room_closes_within_two_seconds_of_losing_access_and_asks_nothin
 
 
 def test_an_open_room_is_loaded_again_when_its_viewer_may_see_more_of_it(world, running):
-    from session_svc.live import realtime_api
+    from session_svc.live import realtime_router
 
     cf = world["cf"]
     more = cf.group("more")
     cf.label(all_of=[more])
     _, took = listen(
-        realtime_api.build_realtime_router,
+        realtime_router.build_realtime_router,
         "/v1/spaces/{space_id}/live-stream",
         lambda: cf.sql("insert into principal_group values (%s, %s)", world["bob"], more),
         '"kind": "message"',
@@ -231,7 +231,7 @@ def test_an_open_room_is_loaded_again_when_its_viewer_may_see_more_of_it(world, 
 
 
 def test_something_with_a_label_newer_than_the_last_check_is_held_back_only_for_a_moment(world, running):
-    from session_svc.live import realtime_api
+    from session_svc.live import realtime_router
 
     cf = world["cf"]
 
@@ -248,7 +248,7 @@ def test_something_with_a_label_newer_than_the_last_check_is_held_back_only_for_
         cf.sql("select pg_notify('conclave_live', %s)", json.dumps(ev))
 
     listen(
-        realtime_api.build_realtime_router,
+        realtime_router.build_realtime_router,
         "/v1/spaces/{space_id}/live-stream",
         act,
         '"kind": "message"',

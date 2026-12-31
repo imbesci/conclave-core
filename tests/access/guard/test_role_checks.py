@@ -133,7 +133,7 @@ def test_room_content_routes_do_not_bypass_viewer_access_with_role_checks(apps):
                 violations.append(f"{method} {full_path} ({mod}.{fn}) -> {sorted(hits)}")
 
     assert not violations, (
-        "Routes may not inspect Compliance/admin roles outside session_svc.viewer_access "
+        "Routes may not inspect Compliance/admin roles outside session_svc.access.viewer_access "
         "(use compliance_may_see_space_item / viewer_may_read_approval instead):\n- "
         + "\n- ".join(violations)
     )

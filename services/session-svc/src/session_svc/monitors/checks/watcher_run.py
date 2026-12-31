@@ -1,8 +1,8 @@
 """Running monitors: when to look, asking a watcher run to read the figures, and deciding by rule who to tell.
 
-* ``monitor-tick`` starts what is due by the timer or by something that changed (``monitor_events``), and pauses a
+* ``monitor-tick`` starts what is due by the timer or by something that changed (``event_triggers``), and pauses a
   monitor whose owner is gone.
-* A run reports what it read. ``monitor_readings`` confirms it, ``monitor_rules`` compares it, and only then is anyone told.
+* A run reports what it read. ``readings`` confirms it, ``rules`` compares it, and only then is anyone told.
 """
 
 from __future__ import annotations

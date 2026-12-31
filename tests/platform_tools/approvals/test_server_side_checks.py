@@ -358,7 +358,7 @@ def test_promoted_tools_ask_on_the_server_and_leak_no_room_names(apps):
     assert re_apr["stages"] and re_apr["stages"][0]["status"] == "pending"
 
     from conclave_contracts import tool_matches
-    from session_svc.agents.agent_tools_api import AGENT_TOOLS_MANIFEST
+    from session_svc.agents.router import AGENT_TOOLS_MANIFEST
     from session_svc.features.catalog import FEATURE_CATALOG
 
     mapped_patterns = [p for spec in FEATURE_CATALOG for p in spec.tool_patterns]

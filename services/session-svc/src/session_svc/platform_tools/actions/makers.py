@@ -163,5 +163,5 @@ PLATFORM_ACTION_MAKERS: dict[str, Maker] = {
 
 
 def register_platform_actions() -> None:
-    """Register all 26 approval-gated platform action makers into ``platform_making.MAKERS``."""
+    """Register all 26 approval-gated platform action makers into ``MAKERS``."""
     MAKERS.update(PLATFORM_ACTION_MAKERS)

@@ -131,7 +131,7 @@ def identities_from_calculator(
     calc_db_id: str = "",
     label_ids: Sequence[int] = (),
 ) -> list[CalculatorIdentity]:
-    """Compile binary ``target = lhs op rhs`` identities from a Calculator document using ``scenario_lang.parse``."""
+    """Compile binary ``target = lhs op rhs`` identities from a Calculator document using ``calculators.formula.parser.parse``."""
     from session_svc.calculators.formula import grammar, parser
 
     if not isinstance(doc, dict):

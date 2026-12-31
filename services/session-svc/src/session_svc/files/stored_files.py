@@ -35,7 +35,7 @@ MAX_NAME_CHARS, MAX_NAME_BYTES = 160, 200
 class StoredFile(BaseModel):
     """What the edge knows about a file it stored: where it is and the text it extracted from it.
 
-    With ``text_pending`` the text is read in the background instead (see ``file_text``).
+    With ``text_pending`` the text is read in the background instead (see ``files.text``).
     """
 
     uri: str = Field(min_length=1, max_length=1024)

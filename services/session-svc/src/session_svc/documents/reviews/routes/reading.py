@@ -6,7 +6,7 @@ from conclave_service import EdgeOrCoreCaller
 from fastapi import APIRouter, HTTPException
 
 from session_svc.documents.artifacts.versions import latest_version, viewer_artifact
-from session_svc.documents.comments_api import load_comments
+from session_svc.documents.comments_router import load_comments
 from session_svc.documents.reviews.applying import _go, _reap_dead_reviews, _shown
 from session_svc.documents.reviews.review_state import _fail, _set
 from session_svc.documents.reviews.schemas import ACTIVE, ActorIn

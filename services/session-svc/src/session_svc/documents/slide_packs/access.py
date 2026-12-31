@@ -35,7 +35,7 @@ def _require_active_human(conn, principal_id: str) -> dict:
 def _member_divisions(conn, viewer: str, person: dict | None = None) -> set[str]:
     """Divisions a principal holds barrier-valid membership or admission to (pure membership, no admin bypass).
 
-    Mirrors `calculator_library.viewer_divisions` barrier evaluation using `barriers_of`,
+    Mirrors `calculators.library.access.viewer_divisions` barrier evaluation using `barriers_of`,
     `space_member_barriers`, `barrier_conflicts`, and `authorize_join(...).allowed` (C3).
     """
     expire_wall_crossings(conn, principal_id=viewer)
@@ -123,7 +123,7 @@ def _can_manage_scope(
     group_id: str | None = None,
     space_id: str | None = None,
 ) -> bool:
-    """Authorization matching `calculator_library.can_manage_calculator` (M1, M2):
+    """Authorization matching `can_manage_calculator` in `calculators.library.access` (M1, M2):
     - `global` & `group`: firm-wide `slide_packs.manage` (prevents division admin overriding shared group across divisions).
     - `division`: `slide_packs.manage` for that division (or firm-wide).
     - `space`:

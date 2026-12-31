@@ -1,7 +1,7 @@
-"""Reading, preferences, delivery channels and the morning brief, for ``session_svc.notify``.
+"""Reading, preferences, delivery channels and the morning brief, for ``notifications.notify``.
 
-The people-facing routes; what makes a notification is in ``notify_events``, room read state in ``read_state``, sending in
-``notify_delivery``, the brief in ``brief``, and Teams in ``chat_api``.
+The people-facing routes; what makes a notification is in ``event_notices``, room read state in ``messages.feed``, sending in
+``delivery``, the brief in ``morning_brief``, and Teams in ``teams.chat``.
 """
 
 from __future__ import annotations

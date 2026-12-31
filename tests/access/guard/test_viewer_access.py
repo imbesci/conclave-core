@@ -74,7 +74,7 @@ def test_guard_reads_the_whole_service():
 
 
 def test_every_viewer_and_room_route_uses_shared_viewer_access_helper(apps):
-    """Fail if any new viewer-facing or room-content endpoint bypasses session_svc.viewer_access."""
+    """Fail if any new viewer-facing or room-content endpoint bypasses session_svc.access.viewer_access."""
     from session_svc.app import app
 
     func_calls, mod_imports = _build_call_graph()
@@ -122,7 +122,7 @@ def test_every_viewer_and_room_route_uses_shared_viewer_access_helper(apps):
                 violations.append(f"{method} {full_path} ({mod}.{fn}, fields={vfields})")
 
     assert not violations, (
-        "Endpoints exposing room content or taking a viewer/actor parameter must call session_svc.viewer_access:\n- "
+        "Endpoints exposing room content or taking a viewer/actor parameter must call session_svc.access.viewer_access:\n- "
         + "\n- ".join(violations)
     )
 

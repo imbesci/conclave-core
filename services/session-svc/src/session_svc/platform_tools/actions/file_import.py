@@ -13,7 +13,7 @@ from conclave_service import new_id
 from fastapi import HTTPException
 from pydantic import StringConstraints
 
-from session_svc.files.file_sources_api import _usable as usable_file_source
+from session_svc.files.file_sources_router import _usable as usable_file_source
 from session_svc.files.stored_files import StoredFile, save_artifact
 from session_svc.governance.content_guard.checking import classify_and_check_room_content
 from session_svc.live.hub.live_hub import hub

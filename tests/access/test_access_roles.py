@@ -209,7 +209,7 @@ def test_the_list_says_what_the_viewer_can_do(core):
 
 
 def test_the_first_super_admin_is_named_by_the_operator(core, monkeypatch):
-    from session_svc.access.roles_api import give_first_super_admin
+    from session_svc.access.roles_router import give_first_super_admin
 
     def run():
         with psycopg.connect(
