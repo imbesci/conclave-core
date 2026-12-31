@@ -1,7 +1,7 @@
 """The formula language of a calculator: read the text into a tree, check the tree, walk the tree.
 
 A formula is data an agent wrote, so nothing here runs code: no ``eval``, no attribute access, no names from outside the
-document. ``conclave-edge/web/src/lib/scenario-engine.ts`` is the same language for instant sliders, and
+document. ``conclave-edge/web/src/lib/calculators/engine`` is the same language for instant sliders, and
 ``tests/scenario_cases.json`` holds both to the same answers. Change one, change the other, add a case.
 
 The language:
