@@ -8,9 +8,9 @@ from conclave_service import new_id
 
 from session_svc.approvals.approval_cards import post_card
 from session_svc.approvals.confirmations import KEPT, new_stages
+from session_svc.approvals.gate.evidence import _add_proposal_to_summary, _approval_summary
 from session_svc.approvals.policy_matching import _args_digest, call_digest, expire_pending_approvals
 from session_svc.approvals.policy_schemas import ToolGateCheckIn, _NobodyToApprove
-from session_svc.approvals.routes.approval_evidence import _add_proposal_to_summary, _approval_summary
 from session_svc.approvals.stages import ensure_approval_satisfies_stages
 from session_svc.approvals.who_decides import nobody_for
 

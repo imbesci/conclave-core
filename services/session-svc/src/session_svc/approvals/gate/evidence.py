@@ -7,6 +7,7 @@ from typing import Any
 
 from conclave_policy import flow_allowed
 
+from session_svc.approvals.gate.refusing import Refused
 from session_svc.approvals.policy_schemas import ToolGateCheckIn
 from session_svc.approvals.stages import rewrite_stages_for_service_workflow
 from session_svc.approvals.tool_approvals.modes import requires_default_approval
@@ -33,10 +34,10 @@ def _attachment_bytes(art, uri):
     return att_bytes
 
 
-def _check_email_recipients(conn, label_ids, canon):
+def _check_email_recipients(conn, label_ids, canon) -> None:
     recipients = canon["to"]
     if not recipients:
-        return {"status": "declined", "reason": "no recipients"}
+        raise Refused("no recipients")
     known = {
         r["principal_id"]
         for r in conn.execute(
@@ -45,12 +46,9 @@ def _check_email_recipients(conn, label_ids, canon):
     }
     unknown = sorted(set(recipients) - known)
     if unknown:
-        return {"status": "declined", "reason": f"unknown recipients: {', '.join(unknown)}"}
+        raise Refused(f"unknown recipients: {', '.join(unknown)}")
     if not flow_allowed(conn, label_ids, recipients):
-        return {
-            "status": "declined",
-            "reason": "This work includes information that can't go to all of these recipients.",
-        }
+        raise Refused("This work includes information that can't go to all of these recipients.")
 
 
 def _add_connector_evidence(body: ToolGateCheckIn, conn, server, wf, is_write_connector, ev):

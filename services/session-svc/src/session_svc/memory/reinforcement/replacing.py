@@ -6,6 +6,7 @@ from typing import Any
 from session_svc.memory.reinforcement.confirming import _confirm_prior_memory, _confirm_same_memory
 from session_svc.memory.reinforcement.row_checks import RowChecks
 from session_svc.memory.reinforcement.similar_memories import _load_prior_on_subject, _load_similar_candidates
+from session_svc.memory.reinforcement.source import Source
 from session_svc.memory.reinforcement.wording import Wording
 from session_svc.memory.text_safety import _norm_quote, compute_memory_sha256
 from session_svc.memory.versions import count_distinct_evidence_sessions
@@ -49,11 +50,8 @@ class ReplaceExisting:
         requester: str,
         wording: Wording,
         checks: RowChecks,
+        source: Source,
         *,
-        verified_msg,
-        matched_verbatim: str,
-        source_steer_id: str | None,
-        source_message_id: str | None,
         supersede_existing: bool,
     ) -> None:
         self.conn = conn
@@ -63,10 +61,7 @@ class ReplaceExisting:
         self.requester = requester
         self.wording = wording
         self.checks = checks
-        self.verified_msg = verified_msg
-        self.matched_verbatim = matched_verbatim
-        self.source_steer_id = source_steer_id
-        self.source_message_id = source_message_id
+        self.source = source
         self.supersede_existing = supersede_existing
         self.retirements = Retirements()
 
@@ -83,7 +78,7 @@ class ReplaceExisting:
         return {
             **dict(row),
             "action": "kept_existing",
-            "quote_verified": self.verified_msg is not None,
+            "quote_verified": self.source.verified_message is not None,
             "distinct_sessions": count_distinct_evidence_sessions(self.conn, row["memory_id"]),
             "graduation_ready": False,
         }
@@ -93,12 +88,12 @@ class ReplaceExisting:
             self.conn,
             self.task,
             self.space,
-            self.source_steer_id,
+            self.source.steer_id,
             self.requester,
-            self.verified_msg,
-            self.matched_verbatim,
+            self.source.verified_message,
+            self.source.quote,
             self.wording.labels,
-            self.source_message_id,
+            self.source.message_id,
             row,
         )
 
@@ -164,7 +159,7 @@ class ReplaceExisting:
         )
 
     def _can_supersede(self, prior: dict[str, Any]) -> bool:
-        if not self.supersede_existing or not self.checks.has_proof or self.verified_msg is None:
+        if not self.supersede_existing or not self.checks.has_proof or self.source.verified_message is None:
             return False
         replacing_untrusted_squat = (
             not self.checks.stale_task_epoch
@@ -172,6 +167,6 @@ class ReplaceExisting:
             and not self.wording.untrusted
             and prior["authority"] != "directive"
         )
-        return (self.verified_msg["created_at"] > prior["created_at"] or replacing_untrusted_squat) and (
-            prior["authority"] != "directive" or self.wording.authority == "directive"
-        )
+        return (
+            self.source.verified_message["created_at"] > prior["created_at"] or replacing_untrusted_squat
+        ) and (prior["authority"] != "directive" or self.wording.authority == "directive")
