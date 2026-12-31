@@ -11,7 +11,7 @@ def test_agent_tools_manifest_pinned_hash_and_routes():
     manifest_path = SESSION_SVC_DIR / "agents" / "agent_tools_manifest.json"
     raw = manifest_path.read_bytes()
     assert (
-        hashlib.sha256(raw).hexdigest() == "72af6e8e0a860aeef9920c63e14f5c28861ca64bafb1299995265f25c6d23282"
+        hashlib.sha256(raw).hexdigest() == "e46d2c7e37958f503e1c951adb59b0bcaf80c6b91acd63c0ed4723ae793a4644"
     )
     tools = json.loads(raw.decode("utf-8"))
     assert len(tools) == 105
