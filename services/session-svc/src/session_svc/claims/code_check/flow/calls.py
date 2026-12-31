@@ -948,6 +948,47 @@ class Calls:
             self.rejected = True
         return "none"
 
+    def _eval_in_place_method(self, node: ast.Call, fn_name, root_var, is_inplace) -> _Taint:
+        val_args = [*node.args, *(kw.value for kw in node.keywords if kw.arg != "inplace")]
+        res_t: _Taint = "none"
+        if fn_name == "fillna" and len(val_args) == 1 and _num_literal(val_args[0]) == 0:
+            res_t = "data"
+        elif fn_name in ("mul", "multiply", "div", "divide", "truediv") and len(val_args) == 1:
+            num = _num_literal(val_args[0])
+            if (num is not None and abs(num) in _SANDBOX_SCALES) or self.eval_expr(
+                val_args[0]
+            ) in _USABLE_TAINT:
+                res_t = "data"
+        elif fn_name == "add" and root_var is not None and len(val_args) == 1:
+            if self.eval_expr(val_args[0]) in _USABLE_TAINT:
+                res_t = "data"
+            else:
+                self._untaint_with_aliases(root_var)
+                res_t = "none"
+        elif fn_name in ("merge", "join"):
+            ok_m = True
+            for a in node.args:
+                if self.eval_expr(a) not in _USABLE_TAINT and not (
+                    isinstance(a, ast.Constant) and isinstance(a.value, (str, bool, type(None)))
+                ):
+                    ok_m = False
+            for kw in node.keywords:
+                if kw.arg in _SANDBOX_SAFE_KWARGS:
+                    continue
+                if self.eval_expr(kw.value) not in _USABLE_TAINT and not (
+                    isinstance(kw.value, ast.Constant) and isinstance(kw.value.value, (str, bool, type(None)))
+                ):
+                    ok_m = False
+            res_t = "data" if ok_m else "none"
+        else:
+            res_t = self._check_fill_arguments(node, fn_name, val_args, root_var, res_t)
+        if is_inplace and root_var is not None:
+            if res_t not in _USABLE_TAINT:
+                self._untaint_with_aliases(root_var)
+            else:
+                self.taint[root_var] = res_t
+        return res_t
+
     def _eval_call(self, node: ast.Call, *, allow_top_print: bool = False) -> _Taint:
         self._last_call_is_void = False
         self._last_call_is_nonfinal_ok = False
@@ -1032,46 +1073,7 @@ class Calls:
                     self._last_call_is_void = True
                     return "data"
                 if fn_name in _SANDBOX_MUTATING_METHODS or is_inplace:
-                    val_args = [*node.args, *(kw.value for kw in node.keywords if kw.arg != "inplace")]
-                    res_t: _Taint = "none"
-                    if fn_name == "fillna" and len(val_args) == 1 and _num_literal(val_args[0]) == 0:
-                        res_t = "data"
-                    elif fn_name in ("mul", "multiply", "div", "divide", "truediv") and len(val_args) == 1:
-                        num = _num_literal(val_args[0])
-                        if (num is not None and abs(num) in _SANDBOX_SCALES) or self.eval_expr(
-                            val_args[0]
-                        ) in _USABLE_TAINT:
-                            res_t = "data"
-                    elif fn_name == "add" and root_var is not None and len(val_args) == 1:
-                        if self.eval_expr(val_args[0]) in _USABLE_TAINT:
-                            res_t = "data"
-                        else:
-                            self._untaint_with_aliases(root_var)
-                            res_t = "none"
-                    elif fn_name in ("merge", "join"):
-                        ok_m = True
-                        for a in node.args:
-                            if self.eval_expr(a) not in _USABLE_TAINT and not (
-                                isinstance(a, ast.Constant) and isinstance(a.value, (str, bool, type(None)))
-                            ):
-                                ok_m = False
-                        for kw in node.keywords:
-                            if kw.arg in _SANDBOX_SAFE_KWARGS:
-                                continue
-                            if self.eval_expr(kw.value) not in _USABLE_TAINT and not (
-                                isinstance(kw.value, ast.Constant)
-                                and isinstance(kw.value.value, (str, bool, type(None)))
-                            ):
-                                ok_m = False
-                        res_t = "data" if ok_m else "none"
-                    else:
-                        res_t = self._check_fill_arguments(node, fn_name, val_args, root_var, res_t)
-                    if is_inplace and root_var is not None:
-                        if res_t not in _USABLE_TAINT:
-                            self._untaint_with_aliases(root_var)
-                        else:
-                            self.taint[root_var] = res_t
-                    return res_t
+                    return self._eval_in_place_method(node, fn_name, root_var, is_inplace)
                 if fn_name in _SANDBOX_SAFE_READ_METHODS:
                     is_selector = fn_name in _SANDBOX_COL_SELECTOR_METHODS
                     decided = self._check_keyword_arguments(node, fn_name, root_var)

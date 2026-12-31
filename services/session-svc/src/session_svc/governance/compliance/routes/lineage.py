@@ -261,6 +261,78 @@ def _add_message_nodes(
             )
 
 
+def _record_lineage_view(
+    viewer: str,
+    message_id: str | None,
+    artifact_id: str | None,
+    task_id: str | None,
+    approval_id: str | None,
+    conn,
+) -> None:
+    conn.execute(
+        "insert into audit_event (stream, record_id, op, record) values ('lineage_access', %s, 'read', %s)",
+        (
+            message_id or artifact_id or task_id or approval_id or "",
+            json.dumps(
+                {
+                    "viewer": viewer,
+                    "message_id": message_id,
+                    "artifact_id": artifact_id,
+                    "task_id": task_id,
+                    "approval_id": approval_id,
+                }
+            ),
+        ),
+    )
+
+
+def _add_space_and_label_nodes(
+    conn, space_id, target_epoch, target_labels: list[int], space, comp_view, add_node
+):
+    ep = epoch_info(conn, space_id, target_epoch)
+    space_node = f"space:{space_id}:e{target_epoch}"
+    add_node(
+        space_node,
+        "space",
+        f"{space['name']} (epoch {target_epoch})",
+        space_id=space_id,
+        space_kind=space["kind"],
+        epoch=target_epoch,
+        participants=ep["participants"] if ep else [],
+    )
+
+    label_map: dict[int, dict] = {}
+    if comp_view and target_labels:
+        for lr in conn.execute(
+            "select label_id, all_of, any_of, none_of from label where label_id = any(%s)",
+            (target_labels,),
+        ).fetchall():
+            label_map[lr["label_id"]] = {
+                "all_of": lr["all_of"],
+                "any_of": lr["any_of"],
+                "none_of": lr["none_of"],
+            }
+    return space_node, label_map
+
+
+def _add_message_links(conn, root_task_id, edges: list[dict[str, str]], add_node, tids, visible_here) -> None:
+    msgs = conn.execute(
+        "select message_id, space_id, epoch, thread_root_id, label_ids from message where task_id = any(%s) and kind = 'agent'",
+        (tids,),
+    ).fetchall()
+    for dm in visible_here(msgs):
+        mid = f"message:{dm['message_id']}"
+        add_node(
+            mid,
+            "message",
+            f"Answer in {dm['space_id']}",
+            message_id=dm["message_id"],
+            space_id=dm["space_id"],
+            epoch=dm["epoch"],
+        )
+        edges.append({"from": f"task:{root_task_id}", "to": mid, "relation": "delivered"})
+
+
 def add_lineage_routes(router: APIRouter, db: Database) -> None:
     @router.get("/v1/lineage")
     def lineage(
@@ -390,21 +462,7 @@ def add_lineage_routes(router: APIRouter, db: Database) -> None:
                     raise HTTPException(404, "not found")
             else:
                 root_task_id = _find_root_task(conn, msg, art, root_task_id)
-                conn.execute(
-                    "insert into audit_event (stream, record_id, op, record) values ('lineage_access', %s, 'read', %s)",
-                    (
-                        message_id or artifact_id or task_id or approval_id or "",
-                        json.dumps(
-                            {
-                                "viewer": viewer,
-                                "message_id": message_id,
-                                "artifact_id": artifact_id,
-                                "task_id": task_id,
-                                "approval_id": approval_id,
-                            }
-                        ),
-                    ),
-                )
+                _record_lineage_view(viewer, message_id, artifact_id, task_id, approval_id, conn)
 
             comp_view = allow_comp_lineage
 
@@ -417,29 +475,9 @@ def add_lineage_routes(router: APIRouter, db: Database) -> None:
                     seen_nodes.add(nid)
                     nodes.append({"id": nid, "kind": kind, "title": title, **meta})
 
-            ep = epoch_info(conn, space_id, target_epoch)
-            space_node = f"space:{space_id}:e{target_epoch}"
-            add_node(
-                space_node,
-                "space",
-                f"{space['name']} (epoch {target_epoch})",
-                space_id=space_id,
-                space_kind=space["kind"],
-                epoch=target_epoch,
-                participants=ep["participants"] if ep else [],
+            space_node, label_map = _add_space_and_label_nodes(
+                conn, space_id, target_epoch, target_labels, space, comp_view, add_node
             )
-
-            label_map: dict[int, dict] = {}
-            if comp_view and target_labels:
-                for lr in conn.execute(
-                    "select label_id, all_of, any_of, none_of from label where label_id = any(%s)",
-                    (target_labels,),
-                ).fetchall():
-                    label_map[lr["label_id"]] = {
-                        "all_of": lr["all_of"],
-                        "any_of": lr["any_of"],
-                        "none_of": lr["none_of"],
-                    }
 
             if root_task_id:
                 tids = _add_task_nodes(
@@ -448,21 +486,7 @@ def add_lineage_routes(router: APIRouter, db: Database) -> None:
 
                 _add_output_nodes(viewer, conn, comp_view, edges, add_node, visible_here, tids)
 
-                msgs = conn.execute(
-                    "select message_id, space_id, epoch, thread_root_id, label_ids from message where task_id = any(%s) and kind = 'agent'",
-                    (tids,),
-                ).fetchall()
-                for dm in visible_here(msgs):
-                    mid = f"message:{dm['message_id']}"
-                    add_node(
-                        mid,
-                        "message",
-                        f"Answer in {dm['space_id']}",
-                        message_id=dm["message_id"],
-                        space_id=dm["space_id"],
-                        epoch=dm["epoch"],
-                    )
-                    edges.append({"from": f"task:{root_task_id}", "to": mid, "relation": "delivered"})
+                _add_message_links(conn, root_task_id, edges, add_node, tids, visible_here)
 
             _add_message_nodes(conn, msg, space_id, target_epoch, space, comp_view, edges, add_node)
 

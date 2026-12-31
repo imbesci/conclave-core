@@ -219,6 +219,171 @@ def _add_proposal_to_summary(server, canon, proposal, compact_summary: dict[str,
         compact_summary["args_preview"] = json.dumps(safe_preview, default=str, separators=(",", ":"))[:360]
 
 
+def _read_labels_and_trust(conn, task, wf):
+    from session_svc.spaces.membership.untrusted_reads import task_has_untrusted_reads
+
+    reads = conn.execute(
+        "select distinct label_id from read_log where root_task_id = %s order by label_id",
+        (task["root_task_id"],),
+    ).fetchall()
+    label_ids = [r["label_id"] for r in reads]
+    untrusted = task_has_untrusted_reads(conn, task["root_task_id"], exempt_history=True)
+    tier1_tainted = bool(
+        untrusted
+        or task_has_untrusted_reads(conn, task["root_task_id"], exempt_history=False)
+        or (wf and wf.get("untrusted_trigger"))
+    )
+    return label_ids, untrusted, tier1_tainted
+
+
+def _evidence_without_policy(space, wf, ev):
+    ev = {
+        **ev,
+        "required": True,
+        "stages": rewrite_stages_for_service_workflow(ev["stages"], space, wf, require_human_stage=True),
+    }
+    if not ev["matched_policies"]:
+        ev["matched_policies"] = [
+            {
+                "policy_id": None,
+                "name": f"Workflow write approval ({wf['name']})",
+                "owner_tier": "platform",
+            }
+        ]
+    return ev
+
+
+def _request_approval(
+    body: ToolGateCheckIn,
+    conn,
+    server,
+    task,
+    canon,
+    proposal,
+    wf,
+    untrusted,
+    email_attachments_meta: list[dict[str, Any]],
+    ev,
+):
+    if server == "actions" or not body.call_id:
+        digest = _args_digest(canon)
+    else:
+        digest = call_digest(canon, body.call_id)
+    root = conn.execute(
+        "select requested_by from task where task_id = %s", (task["root_task_id"],)
+    ).fetchone()
+    approver = root["requested_by"]
+    stages_init = new_stages(conn, ev["stages"])
+    compact_summary = _approval_summary(body, canon, untrusted, email_attachments_meta, ev, stages_init)
+    _add_proposal_to_summary(server, canon, proposal, compact_summary)
+    full_summary = {
+        **compact_summary,
+        "args": canon,
+        **({"call_id": body.call_id} if body.call_id and server != "actions" else {}),
+        **(proposal or {}),
+    }
+    if canon.get("body"):
+        full_summary["body"] = str(canon["body"])
+
+    policy_id = ev["matched_policies"][0]["policy_id"]
+    expire_pending_approvals(conn, space_id=task["space_id"])
+    ttl_min = int(ev.get("ttl_minutes") or 4320)
+    if wf:
+        ttl_min = min(ttl_min, 1440)
+    expires_at = datetime.now(UTC) + timedelta(minutes=ttl_min)
+    row = conn.execute(
+        """
+                insert into approval (approval_id, task_id, approver, tool, args_digest, summary, policy_id, stages, current_stage, expires_at)
+                values (%s, %s, %s, %s, %s, %s, %s, %s, 0, %s)
+                on conflict (task_id, tool, args_digest) do update set summary = approval.summary
+                returning *
+                """,
+        (
+            new_id("apr"),
+            body.task_id,
+            approver,
+            body.tool,
+            digest,
+            json.dumps(full_summary, default=str),
+            policy_id,
+            json.dumps(stages_init),
+            expires_at,
+        ),
+    ).fetchone()
+    if proposal:
+        full_summary |= {k: row["summary"][k] for k in KEPT if k in row["summary"]}
+    row = ensure_approval_satisfies_stages(
+        conn,
+        row,
+        required_stages=ev["stages"],
+        policy_id=policy_id,
+        summary_doc=full_summary,
+    )
+    if row["status"] == "pending":
+        nobody = nobody_for(conn, row, task=task)
+        if nobody:
+            raise _NobodyToApprove(nobody)
+    from session_svc.verification.send_gate.requesting import approval_requested
+
+    row = approval_requested(conn, row, task)
+    return approver, compact_summary, row
+
+
+def _recheck_attachments(email_attachments_meta: list[dict[str, Any]], row):
+    if row["status"] == "approved" and email_attachments_meta:
+        existing_atts = {
+            str(a.get("artifact_id")): str(a.get("sha256") or "")
+            for a in ((row.get("summary") or {}).get("attachments") or [])
+            if isinstance(a, dict)
+        }
+        for item in email_attachments_meta:
+            if existing_atts.get(item["artifact_id"]) != item["sha256"]:
+                return {
+                    "status": "declined",
+                    "approval_id": row["approval_id"],
+                    "reason": f"attachment {item['artifact_id']} changed after approval",
+                }
+
+
+def _announce_request(
+    conn, space, label_ids, task, proposal, ev, approver, compact_summary, row
+) -> dict | None:
+    if row["status"] == "pending":
+        post_card(
+            conn,
+            space=space,
+            task=task,
+            approval=row,
+            label_ids=label_ids,
+            card={
+                "approval_id": row["approval_id"],
+                "approver": approver,
+                **compact_summary,
+                **({"confirm": row["summary"]["confirm"]} if proposal else {}),
+                "stages": row["stages"],
+                "expires_at": row["expires_at"].isoformat() if row.get("expires_at") else None,
+            },
+        )
+        res_out = {
+            "status": "approval_required",
+            "approval_id": row["approval_id"],
+            "approver": approver,
+            "stages": row["stages"],
+            "expires_at": row["expires_at"].isoformat() if row.get("expires_at") else None,
+            "matched_policies": ev["matched_policies"],
+        }
+    else:
+        res_out = {
+            "status": "approved"
+            if row["status"] == "approved"
+            else ("expired" if row["status"] == "expired" else "declined"),
+            "approval_id": row["approval_id"],
+            "stages": row["stages"],
+            "matched_policies": ev["matched_policies"],
+        }
+    return res_out
+
+
 def add_tool_gate_routes(router: APIRouter, db: Database) -> None:
     @router.post("/v1/policies/simulate-approval")
     def simulate_approval(body: SimulateApprovalIn, _=EdgeOrCoreCaller) -> dict:
@@ -312,19 +477,7 @@ def add_tool_gate_routes(router: APIRouter, db: Database) -> None:
             cc = conn.execute("select * from connector_config where server_id = %s", (server,)).fetchone()
             is_write_connector = is_connector_write_tool(cc, server, body.tool)
 
-            from session_svc.spaces.membership.untrusted_reads import task_has_untrusted_reads
-
-            reads = conn.execute(
-                "select distinct label_id from read_log where root_task_id = %s order by label_id",
-                (task["root_task_id"],),
-            ).fetchall()
-            label_ids = [r["label_id"] for r in reads]
-            untrusted = task_has_untrusted_reads(conn, task["root_task_id"], exempt_history=True)
-            tier1_tainted = bool(
-                untrusted
-                or task_has_untrusted_reads(conn, task["root_task_id"], exempt_history=False)
-                or (wf and wf.get("untrusted_trigger"))
-            )
+            label_ids, untrusted, tier1_tainted = _read_labels_and_trust(conn, task, wf)
 
             email_attachments_meta: list[dict[str, Any]] = []
             if (
@@ -467,135 +620,21 @@ def add_tool_gate_routes(router: APIRouter, db: Database) -> None:
                     return {"status": "ok", "matched_policies": []}
                 if is_write_connector and auto_internal_ok:
                     return {"status": "ok", "matched_policies": []}
-                ev = {
-                    **ev,
-                    "required": True,
-                    "stages": rewrite_stages_for_service_workflow(
-                        ev["stages"], space, wf, require_human_stage=True
-                    ),
-                }
-                if not ev["matched_policies"]:
-                    ev["matched_policies"] = [
-                        {
-                            "policy_id": None,
-                            "name": f"Workflow write approval ({wf['name']})",
-                            "owner_tier": "platform",
-                        }
-                    ]
+                ev = _evidence_without_policy(space, wf, ev)
             else:
                 ev = _add_connector_evidence(body, conn, server, wf, is_write_connector, ev)
                 ev = person_first(body.tool, ev, conn=conn)
                 if not ev["required"]:
                     return {"status": "ok", "matched_policies": []}
 
-            if server == "actions" or not body.call_id:
-                digest = _args_digest(canon)
-            else:
-                digest = call_digest(canon, body.call_id)
-            root = conn.execute(
-                "select requested_by from task where task_id = %s", (task["root_task_id"],)
-            ).fetchone()
-            approver = root["requested_by"]
-            stages_init = new_stages(conn, ev["stages"])
-            compact_summary = _approval_summary(
-                body, canon, untrusted, email_attachments_meta, ev, stages_init
+            approver, compact_summary, row = _request_approval(
+                body, conn, server, task, canon, proposal, wf, untrusted, email_attachments_meta, ev
             )
-            _add_proposal_to_summary(server, canon, proposal, compact_summary)
-            full_summary = {
-                **compact_summary,
-                "args": canon,
-                **({"call_id": body.call_id} if body.call_id and server != "actions" else {}),
-                **(proposal or {}),
-            }
-            if canon.get("body"):
-                full_summary["body"] = str(canon["body"])
-
-            policy_id = ev["matched_policies"][0]["policy_id"]
-            expire_pending_approvals(conn, space_id=task["space_id"])
-            ttl_min = int(ev.get("ttl_minutes") or 4320)
-            if wf:
-                ttl_min = min(ttl_min, 1440)
-            expires_at = datetime.now(UTC) + timedelta(minutes=ttl_min)
-            row = conn.execute(
-                """
-                insert into approval (approval_id, task_id, approver, tool, args_digest, summary, policy_id, stages, current_stage, expires_at)
-                values (%s, %s, %s, %s, %s, %s, %s, %s, 0, %s)
-                on conflict (task_id, tool, args_digest) do update set summary = approval.summary
-                returning *
-                """,
-                (
-                    new_id("apr"),
-                    body.task_id,
-                    approver,
-                    body.tool,
-                    digest,
-                    json.dumps(full_summary, default=str),
-                    policy_id,
-                    json.dumps(stages_init),
-                    expires_at,
-                ),
-            ).fetchone()
-            if proposal:
-                full_summary |= {k: row["summary"][k] for k in KEPT if k in row["summary"]}
-            row = ensure_approval_satisfies_stages(
-                conn,
-                row,
-                required_stages=ev["stages"],
-                policy_id=policy_id,
-                summary_doc=full_summary,
+            decided = _recheck_attachments(email_attachments_meta, row)
+            if decided is not None:
+                return decided
+            res_out = _announce_request(
+                conn, space, label_ids, task, proposal, ev, approver, compact_summary, row
             )
-            if row["status"] == "pending":
-                nobody = nobody_for(conn, row, task=task)
-                if nobody:
-                    raise _NobodyToApprove(nobody)
-            from session_svc.verification.send_gate.requesting import approval_requested
-
-            row = approval_requested(conn, row, task)
-            if row["status"] == "approved" and email_attachments_meta:
-                existing_atts = {
-                    str(a.get("artifact_id")): str(a.get("sha256") or "")
-                    for a in ((row.get("summary") or {}).get("attachments") or [])
-                    if isinstance(a, dict)
-                }
-                for item in email_attachments_meta:
-                    if existing_atts.get(item["artifact_id"]) != item["sha256"]:
-                        return {
-                            "status": "declined",
-                            "approval_id": row["approval_id"],
-                            "reason": f"attachment {item['artifact_id']} changed after approval",
-                        }
-            if row["status"] == "pending":
-                post_card(
-                    conn,
-                    space=space,
-                    task=task,
-                    approval=row,
-                    label_ids=label_ids,
-                    card={
-                        "approval_id": row["approval_id"],
-                        "approver": approver,
-                        **compact_summary,
-                        **({"confirm": row["summary"]["confirm"]} if proposal else {}),
-                        "stages": row["stages"],
-                        "expires_at": row["expires_at"].isoformat() if row.get("expires_at") else None,
-                    },
-                )
-                res_out = {
-                    "status": "approval_required",
-                    "approval_id": row["approval_id"],
-                    "approver": approver,
-                    "stages": row["stages"],
-                    "expires_at": row["expires_at"].isoformat() if row.get("expires_at") else None,
-                    "matched_policies": ev["matched_policies"],
-                }
-            else:
-                res_out = {
-                    "status": "approved"
-                    if row["status"] == "approved"
-                    else ("expired" if row["status"] == "expired" else "declined"),
-                    "approval_id": row["approval_id"],
-                    "stages": row["stages"],
-                    "matched_policies": ev["matched_policies"],
-                }
         assert res_out is not None
         return res_out

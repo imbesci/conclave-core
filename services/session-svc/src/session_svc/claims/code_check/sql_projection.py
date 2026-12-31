@@ -66,6 +66,45 @@ def _mark_divided_items(proj: Sequence[tuple[str, str]], n, item_has_div: list[b
         item_has_div[k_d] = cur_div
 
 
+def _still_names_a_column(has_ident, tv_low):
+    if tv_low not in (
+        "distinct",
+        "all",
+        "as",
+        "and",
+        "or",
+        "not",
+        "is",
+        "null",
+        "true",
+        "false",
+        "cast",
+        "in",
+        "between",
+        "like",
+        "ilike",
+        "over",
+        "partition",
+        "by",
+        "order",
+        "asc",
+        "desc",
+        "filter",
+        "within",
+        "group",
+        "where",
+        "rows",
+        "range",
+        "preceding",
+        "following",
+        "current",
+        "row",
+        "unbounded",
+    ):
+        has_ident = True
+    return has_ident
+
+
 def _validate_sql_projection_tokens(
     proj: Sequence[tuple[str, str]],
     *,
@@ -165,41 +204,7 @@ def _validate_sql_projection_tokens(
             if tv_low == "end" and case_states:
                 case_states.pop()
                 continue
-            if tv_low not in (
-                "distinct",
-                "all",
-                "as",
-                "and",
-                "or",
-                "not",
-                "is",
-                "null",
-                "true",
-                "false",
-                "cast",
-                "in",
-                "between",
-                "like",
-                "ilike",
-                "over",
-                "partition",
-                "by",
-                "order",
-                "asc",
-                "desc",
-                "filter",
-                "within",
-                "group",
-                "where",
-                "rows",
-                "range",
-                "preceding",
-                "following",
-                "current",
-                "row",
-                "unbounded",
-            ):
-                has_ident = True
+            has_ident = _still_names_a_column(has_ident, tv_low)
             continue
         if tk == "QIDENT":
             tv_s = tv.strip()

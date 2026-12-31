@@ -125,6 +125,111 @@ def _finish_run_answer(
     return resp
 
 
+def _run_and_record(
+    body: AgentScenarioRunIn,
+    conn,
+    task,
+    source_kind: str,
+    ref_id: str,
+    title: str,
+    version: int,
+    slug: str | None,
+    scope_str,
+    doc: dict[str, Any],
+    sha,
+    model,
+    extra_labels: set[int],
+    keep,
+) -> dict[str, Any]:
+    if body.batch:
+        if len(body.batch) > text_cleaning.MAX_BATCH_RUNS:
+            raise HTTPException(
+                400, f"batch supports at most {text_cleaning.MAX_BATCH_RUNS} evaluations per call"
+            )
+        batch_results: list[dict[str, Any]] = []
+        _run_batch(body, doc, model, batch_results, keep)
+
+        log_reads(
+            conn,
+            task,
+            "scenarios",
+            [
+                (
+                    ref_id,
+                    sorted(extra_labels),
+                    {
+                        "kind": "calculation_batch",
+                        "source": source_kind,
+                        "slug": slug,
+                        "scope": scope_str,
+                        "version": version,
+                        "title": title,
+                        "sha256": sha,
+                        "count": len(batch_results),
+                    },
+                )
+            ],
+        )
+        return {
+            "source": source_kind,
+            "ref_id": ref_id,
+            **({"slug": slug} if slug else {}),
+            "scope": scope_str,
+            "version": version,
+            "title": title,
+            "document_sha256": sha,
+            "batch_results": batch_results,
+            "cite": CITE_RUN,
+            "label_ids": sorted(extra_labels),
+        }
+
+    try:
+        checked, warnings = model.read_values_freely(body.inputs)
+    except formats.ScenarioProblems as exc:
+        raise HTTPException(422, {"message": str(exc), "problems": exc.problems}) from exc
+    run = model.run(checked)
+    serialized = _serialize_results(model, run)
+    inputs_used = {**model.starting(), **checked}
+
+    log_reads(
+        conn,
+        task,
+        "scenarios",
+        [
+            (
+                ref_id,
+                sorted(extra_labels),
+                {
+                    "kind": "calculation",
+                    "source": source_kind,
+                    "slug": slug,
+                    "scope": scope_str,
+                    "version": version,
+                    "title": title,
+                    "sha256": sha,
+                    "inputs": inputs_used,
+                    "results": serialized,
+                },
+            )
+        ],
+    )
+    resp: dict[str, Any] = {
+        "source": source_kind,
+        "ref_id": ref_id,
+        **({"slug": slug} if slug else {}),
+        "scope": scope_str,
+        "version": version,
+        "title": title,
+        "document_sha256": sha,
+        **keep(checked, run, warnings),
+        "inputs_used": inputs_used,
+        "results": serialized,
+        "cite": CITE_RUN,
+        "label_ids": sorted(extra_labels),
+    }
+    return _finish_run_answer(body, doc, model, run, resp)
+
+
 def add_agent_runs_routes(router: APIRouter, db: Database) -> None:
     @router.post("/v1/tasks/{task_id}/scenarios/run")
     def agent_run_scenario(task_id: str, body: AgentScenarioRunIn, _=AgentsOrCoreCaller) -> dict[str, Any]:
@@ -260,90 +365,19 @@ def add_agent_runs_routes(router: APIRouter, db: Database) -> None:
                     **({"warnings": warnings} if warnings else {}),
                 }
 
-            if body.batch:
-                if len(body.batch) > text_cleaning.MAX_BATCH_RUNS:
-                    raise HTTPException(
-                        400, f"batch supports at most {text_cleaning.MAX_BATCH_RUNS} evaluations per call"
-                    )
-                batch_results: list[dict[str, Any]] = []
-                _run_batch(body, doc, model, batch_results, keep)
-
-                log_reads(
-                    conn,
-                    task,
-                    "scenarios",
-                    [
-                        (
-                            ref_id,
-                            sorted(extra_labels),
-                            {
-                                "kind": "calculation_batch",
-                                "source": source_kind,
-                                "slug": slug,
-                                "scope": scope_str,
-                                "version": version,
-                                "title": title,
-                                "sha256": sha,
-                                "count": len(batch_results),
-                            },
-                        )
-                    ],
-                )
-                return {
-                    "source": source_kind,
-                    "ref_id": ref_id,
-                    **({"slug": slug} if slug else {}),
-                    "scope": scope_str,
-                    "version": version,
-                    "title": title,
-                    "document_sha256": sha,
-                    "batch_results": batch_results,
-                    "cite": CITE_RUN,
-                    "label_ids": sorted(extra_labels),
-                }
-
-            try:
-                checked, warnings = model.read_values_freely(body.inputs)
-            except formats.ScenarioProblems as exc:
-                raise HTTPException(422, {"message": str(exc), "problems": exc.problems}) from exc
-            run = model.run(checked)
-            serialized = _serialize_results(model, run)
-            inputs_used = {**model.starting(), **checked}
-
-            log_reads(
+            return _run_and_record(
+                body,
                 conn,
                 task,
-                "scenarios",
-                [
-                    (
-                        ref_id,
-                        sorted(extra_labels),
-                        {
-                            "kind": "calculation",
-                            "source": source_kind,
-                            "slug": slug,
-                            "scope": scope_str,
-                            "version": version,
-                            "title": title,
-                            "sha256": sha,
-                            "inputs": inputs_used,
-                            "results": serialized,
-                        },
-                    )
-                ],
+                source_kind,
+                ref_id,
+                title,
+                version,
+                slug,
+                scope_str,
+                doc,
+                sha,
+                model,
+                extra_labels,
+                keep,
             )
-            resp: dict[str, Any] = {
-                "source": source_kind,
-                "ref_id": ref_id,
-                **({"slug": slug} if slug else {}),
-                "scope": scope_str,
-                "version": version,
-                "title": title,
-                "document_sha256": sha,
-                **keep(checked, run, warnings),
-                "inputs_used": inputs_used,
-                "results": serialized,
-                "cite": CITE_RUN,
-                "label_ids": sorted(extra_labels),
-            }
-            return _finish_run_answer(body, doc, model, run, resp)

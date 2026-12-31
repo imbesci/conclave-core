@@ -166,89 +166,24 @@ def _labels_seen_before(conn, saved_by: str, space_id, sha, text_hash):
     return prior_hash_labels, actor_perm
 
 
-def save_artifact(
+def _store_new_version(
     conn,
     file: StoredFile,
-    *,
-    space: dict,
     saved_by: str,
-    label_ids: Iterable[int] = (),
-    revises: dict | None = None,
-    source_epoch: int | None = None,
-    title: str | None = None,
-    note: str = "",
-    source: dict[str, Any] | None = None,
-    message: str | None = None,
-    inline_content: str | None = None,
+    revises: dict | None,
+    title: str | None,
+    note: str,
+    source: dict[str, Any] | None,
+    message: str | None,
+    inline_content: str | None,
+    space_id,
+    epoch,
+    name,
+    sha,
+    text_hash,
+    lids,
 ) -> dict:
-    """Add ``file`` to ``space`` at its current epoch, as version 1 or as the next version of the ``revises`` row.
-
-    ``label_ids`` must cover everything that went into the file. The division's own labels, and those of the file it
-    revises, are added here. ``saved_by`` must be able to read the result, or this raises 403. The caller has already
-    checked membership (and access to ``revises``). ``source`` records which feature made it, e.g.
-    ``{"feature": "grid", "ref": "grd_1"}``. ``inline_content`` is for text kept in the database instead of a stored file; the
-    caller has already checked it. ``message`` posts the file to the room with that text; ``{version}`` in it becomes the version number.
-    """
     from session_svc.documents.artifacts.render_modes import infer_mime_type, infer_render_mode
-    from session_svc.files.uploads.known_files import _division_upload_labels
-    from session_svc.governance.content_guard.checking import classify_and_check_room_content
-    from session_svc.governance.content_guard.normalizing import chunk_texts_for_hash, normalized_text_sha256
-    from session_svc.spaces.epochs import epoch_info
-
-    if space.get("archived_at") is not None:
-        raise HTTPException(409, "This session is archived.")
-    if source_epoch is not None:
-        require_room_save(conn, space, source_epoch)
-
-    space_id = space["space_id"]
-    epoch = (
-        version_epoch(space, int(revises["epoch"])) if revises is not None else int(space["current_epoch"])
-    )
-    name = clean_name(file.name, (revises or {}).get("name") or "file")
-    title = title or (revises or {}).get("title") or name
-    sha = str(file.meta.get("raw_sha256") or "")
-    chunk_texts = chunk_texts_for_hash(file.chunks or [])
-    raw_sheets = file.meta.get("sheets")
-    sheet_names = [str(x) for x in raw_sheets if isinstance(x, str)] if isinstance(raw_sheets, list) else []
-    scan_texts = [
-        name,
-        title,
-        note or "",
-        message or "",
-        inline_content or "",
-        *sheet_names,
-        *chunk_texts,
-    ]
-    text_hash = normalized_text_sha256([inline_content or "", *chunk_texts])
-
-    prior_hash_labels, actor_perm = _labels_seen_before(conn, saved_by, space_id, sha, text_hash)
-
-    base_existing = sorted(
-        {*label_ids, *_division_upload_labels(conn, space), *((revises or {}).get("label_ids") or [])}
-    )
-    if prior_hash_labels - set(base_existing):
-        ep_info = epoch_info(conn, space_id, epoch)
-        ep_perm = set(ep_info["permitted_label_ids"]) if ep_info else set()
-        if not label_set_readable(sorted(prior_hash_labels - set(base_existing)), ep_perm):
-            raise HTTPException(403, "This content is restricted and cannot be shared in this room.")
-
-    meta_mips = file.meta.get("sensitivity_labels")
-    mip_labels = [str(s) for s in meta_mips if isinstance(s, str)] if isinstance(meta_mips, list) else []
-    lids = classify_and_check_room_content(
-        conn,
-        space=space,
-        actor=saved_by,
-        texts=scan_texts,
-        sensitivity_labels=mip_labels,
-        existing_label_ids=sorted(set(base_existing) | prior_hash_labels),
-        epoch=epoch,
-        enforce_actor=True,
-        enforce_epoch=True,
-        enforce_epoch_on_existing=False,
-        include_space_admission=True,
-    )
-    if not label_set_readable(lids, actor_perm):
-        raise HTTPException(403, "you can't save a file built from sources you can't read")
 
     kind = file.kind.strip().lower()
     render_mode = infer_render_mode(kind, name)
@@ -358,3 +293,105 @@ def save_artifact(
         "parent_artifact_id": revises["artifact_id"] if revises else None,
         "message_id": message_id,
     }
+
+
+def save_artifact(
+    conn,
+    file: StoredFile,
+    *,
+    space: dict,
+    saved_by: str,
+    label_ids: Iterable[int] = (),
+    revises: dict | None = None,
+    source_epoch: int | None = None,
+    title: str | None = None,
+    note: str = "",
+    source: dict[str, Any] | None = None,
+    message: str | None = None,
+    inline_content: str | None = None,
+) -> dict:
+    """Add ``file`` to ``space`` at its current epoch, as version 1 or as the next version of the ``revises`` row.
+
+    ``label_ids`` must cover everything that went into the file. The division's own labels, and those of the file it
+    revises, are added here. ``saved_by`` must be able to read the result, or this raises 403. The caller has already
+    checked membership (and access to ``revises``). ``source`` records which feature made it, e.g.
+    ``{"feature": "grid", "ref": "grd_1"}``. ``inline_content`` is for text kept in the database instead of a stored file; the
+    caller has already checked it. ``message`` posts the file to the room with that text; ``{version}`` in it becomes the version number.
+    """
+    from session_svc.files.uploads.known_files import _division_upload_labels
+    from session_svc.governance.content_guard.checking import classify_and_check_room_content
+    from session_svc.governance.content_guard.normalizing import chunk_texts_for_hash, normalized_text_sha256
+    from session_svc.spaces.epochs import epoch_info
+
+    if space.get("archived_at") is not None:
+        raise HTTPException(409, "This session is archived.")
+    if source_epoch is not None:
+        require_room_save(conn, space, source_epoch)
+
+    space_id = space["space_id"]
+    epoch = (
+        version_epoch(space, int(revises["epoch"])) if revises is not None else int(space["current_epoch"])
+    )
+    name = clean_name(file.name, (revises or {}).get("name") or "file")
+    title = title or (revises or {}).get("title") or name
+    sha = str(file.meta.get("raw_sha256") or "")
+    chunk_texts = chunk_texts_for_hash(file.chunks or [])
+    raw_sheets = file.meta.get("sheets")
+    sheet_names = [str(x) for x in raw_sheets if isinstance(x, str)] if isinstance(raw_sheets, list) else []
+    scan_texts = [
+        name,
+        title,
+        note or "",
+        message or "",
+        inline_content or "",
+        *sheet_names,
+        *chunk_texts,
+    ]
+    text_hash = normalized_text_sha256([inline_content or "", *chunk_texts])
+
+    prior_hash_labels, actor_perm = _labels_seen_before(conn, saved_by, space_id, sha, text_hash)
+
+    base_existing = sorted(
+        {*label_ids, *_division_upload_labels(conn, space), *((revises or {}).get("label_ids") or [])}
+    )
+    if prior_hash_labels - set(base_existing):
+        ep_info = epoch_info(conn, space_id, epoch)
+        ep_perm = set(ep_info["permitted_label_ids"]) if ep_info else set()
+        if not label_set_readable(sorted(prior_hash_labels - set(base_existing)), ep_perm):
+            raise HTTPException(403, "This content is restricted and cannot be shared in this room.")
+
+    meta_mips = file.meta.get("sensitivity_labels")
+    mip_labels = [str(s) for s in meta_mips if isinstance(s, str)] if isinstance(meta_mips, list) else []
+    lids = classify_and_check_room_content(
+        conn,
+        space=space,
+        actor=saved_by,
+        texts=scan_texts,
+        sensitivity_labels=mip_labels,
+        existing_label_ids=sorted(set(base_existing) | prior_hash_labels),
+        epoch=epoch,
+        enforce_actor=True,
+        enforce_epoch=True,
+        enforce_epoch_on_existing=False,
+        include_space_admission=True,
+    )
+    if not label_set_readable(lids, actor_perm):
+        raise HTTPException(403, "you can't save a file built from sources you can't read")
+
+    return _store_new_version(
+        conn,
+        file,
+        saved_by,
+        revises,
+        title,
+        note,
+        source,
+        message,
+        inline_content,
+        space_id,
+        epoch,
+        name,
+        sha,
+        text_hash,
+        lids,
+    )

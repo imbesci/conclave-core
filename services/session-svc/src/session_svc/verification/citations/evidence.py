@@ -470,7 +470,6 @@ def _load_citation_evidence(
         )
 
         if not allow_comp_override:
-
             src_space_id = space_id
             src_space = space
             src_min_epoch = min_epoch

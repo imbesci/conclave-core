@@ -279,6 +279,39 @@ def _finish_request(body: PromotionCreateIn, conn, auto_apply, row) -> dict[str,
     }
 
 
+def _find_existing_target(
+    conn, target_scope, target_space_id, target_group_id, target_division_id, target_slug, target_calc_id
+):
+    existing_target = conn.execute(
+        """
+                select * from calculator_def
+                where scope = %s and slug = %s and status <> 'archived'
+                  and space_id is not distinct from %s
+                  and group_id is not distinct from %s
+                  and division_id is not distinct from %s
+                """,
+        (target_scope, target_slug, target_space_id, target_group_id, target_division_id),
+    ).fetchone()
+    if target_calc_id:
+        explicit = conn.execute(
+            "select * from calculator_def where calc_id = %s and status <> 'archived'",
+            (target_calc_id,),
+        ).fetchone()
+        if (
+            not explicit
+            or explicit["scope"] != target_scope
+            or explicit.get("space_id") != target_space_id
+            or explicit.get("group_id") != target_group_id
+            or explicit.get("division_id") != target_division_id
+        ):
+            raise HTTPException(404, "target_calc_id not found in target scope")
+        target_slug = explicit["slug"]
+        existing_target = explicit
+    elif existing_target:
+        target_calc_id = existing_target["calc_id"]
+    return target_slug, target_calc_id, existing_target
+
+
 def add_promotion_requests_routes(router: APIRouter, db: Database) -> None:
     @router.post("/v1/calculators/{calc_id}/promotions", status_code=201)
     def create_promotion_request(calc_id: str, body: PromotionCreateIn, _=EdgeOrCoreCaller) -> dict[str, Any]:
@@ -322,33 +355,15 @@ def add_promotion_requests_routes(router: APIRouter, db: Database) -> None:
             else:
                 _check_group_target(body, conn, v_divs, target_scope, target_group_id, target_division_id)
 
-            existing_target = conn.execute(
-                """
-                select * from calculator_def
-                where scope = %s and slug = %s and status <> 'archived'
-                  and space_id is not distinct from %s
-                  and group_id is not distinct from %s
-                  and division_id is not distinct from %s
-                """,
-                (target_scope, target_slug, target_space_id, target_group_id, target_division_id),
-            ).fetchone()
-            if target_calc_id:
-                explicit = conn.execute(
-                    "select * from calculator_def where calc_id = %s and status <> 'archived'",
-                    (target_calc_id,),
-                ).fetchone()
-                if (
-                    not explicit
-                    or explicit["scope"] != target_scope
-                    or explicit.get("space_id") != target_space_id
-                    or explicit.get("group_id") != target_group_id
-                    or explicit.get("division_id") != target_division_id
-                ):
-                    raise HTTPException(404, "target_calc_id not found in target scope")
-                target_slug = explicit["slug"]
-                existing_target = explicit
-            elif existing_target:
-                target_calc_id = existing_target["calc_id"]
+            target_slug, target_calc_id, existing_target = _find_existing_target(
+                conn,
+                target_scope,
+                target_space_id,
+                target_group_id,
+                target_division_id,
+                target_slug,
+                target_calc_id,
+            )
 
             request_kind = body.request_kind
             if request_kind == "publish" and existing_target is not None:

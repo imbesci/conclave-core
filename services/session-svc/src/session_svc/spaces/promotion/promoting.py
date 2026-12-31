@@ -425,6 +425,25 @@ def _announce_promotion(
     }
 
 
+def _load_message_to_promote(conn, space_id: str, body: PromoteIn, room_floor):
+    msg, msg_space, _m = visible_message(conn, body.item_id, body.actor)
+    if msg_space["space_id"] != space_id:
+        raise HTTPException(404, "unknown message")
+    if msg["kind"] not in ("chat", "agent", "task"):
+        raise HTTPException(400, "only chat, task, or agent messages can be promoted")
+    if msg.get("thread_root_id"):
+        root = conn.execute(
+            "select epoch from message where message_id = %s and space_id = %s",
+            (msg["thread_root_id"], space_id),
+        ).fetchone()
+        if root and int(root["epoch"]) < room_floor:
+            raise HTTPException(
+                409,
+                "Promote the thread instead so replies remain attached to their conversation.",
+            )
+    return msg
+
+
 def promote_item_in_tx(conn, space_id: str, body: PromoteIn, *, db: Database | None = None) -> dict[str, Any]:
     space = conn.execute("select * from space where space_id = %s for no key update", (space_id,)).fetchone()
     if not space:
@@ -481,21 +500,7 @@ def promote_item_in_tx(conn, space_id: str, body: PromoteIn, *, db: Database | N
         )
 
     elif body.kind == "message":
-        msg, msg_space, _m = visible_message(conn, body.item_id, body.actor)
-        if msg_space["space_id"] != space_id:
-            raise HTTPException(404, "unknown message")
-        if msg["kind"] not in ("chat", "agent", "task"):
-            raise HTTPException(400, "only chat, task, or agent messages can be promoted")
-        if msg.get("thread_root_id"):
-            root = conn.execute(
-                "select epoch from message where message_id = %s and space_id = %s",
-                (msg["thread_root_id"], space_id),
-            ).fetchone()
-            if root and int(root["epoch"]) < room_floor:
-                raise HTTPException(
-                    409,
-                    "Promote the thread instead so replies remain attached to their conversation.",
-                )
+        msg = _load_message_to_promote(conn, space_id, body, room_floor)
         msg, labels, texts, mips, attached_arts, removed_att_ids = _collect_message_data(
             conn, space, msg, body.actor
         )

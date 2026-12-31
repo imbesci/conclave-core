@@ -401,6 +401,118 @@ def _finish_delivery(
         )
 
 
+def _deliver_result(
+    task_id: str,
+    payload: DeliverIn,
+    blocked_exc: HTTPException | None,
+    result: dict | None,
+    final_task_status,
+    checked,
+    conn,
+    space,
+    task,
+    root,
+    wf,
+    info,
+    label_ids,
+):
+    eff_epoch, eff_labels, tr_id = effective_thread_visibility(
+        conn, space, epoch=int(task["epoch"]), label_ids=label_ids, task=root
+    )
+    sources = _task_sources(conn, task["root_task_id"])
+    enriched_body = {**payload.body}
+    _keep_correction_warnings(enriched_body)
+    if sources and "sources" not in enriched_body:
+        enriched_body["sources"] = sources
+    if isinstance(enriched_body.get("artifacts"), list):
+        enriched_body["artifacts"] = latest_versions(conn, enriched_body["artifacts"])
+    if payload.usage and "usage" not in enriched_body:
+        enriched_body["usage"] = payload.usage
+    if wf:
+        enriched_body["workflow_id"] = wf["workflow_id"]
+        enriched_body["workflow_name"] = wf["name"]
+        enriched_body["workflow_run_id"] = wf["workflow_run_id"]
+    same_epoch = space["current_epoch"] == task["epoch"]
+    permitted = set(info["permitted_label_ids"]) if info else set()
+    for claimed in ("calculations", "calculations_more", "house_figures", "figure_notes", "pages"):
+        enriched_body.pop(claimed, None)
+    if pages := published_in_run(conn, task["root_task_id"]):
+        enriched_body["pages"] = pages
+    plain_text = str(enriched_body.get("text") or "")
+    if not payload.failed:
+        if not same_epoch:
+            checked = without_the_room(checked)
+        if checked.runs:
+            enriched_body["calculations"] = checked.runs
+        if checked.more_runs:
+            enriched_body["calculations_more"] = checked.more_runs
+        if checked.missing:
+            enriched_body["house_figures"] = checked.missing
+            enriched_body["figure_notes"] = checked.note()
+            plain_text = f"{checked.note()}\n\n{plain_text}"
+    if same_epoch:
+        if not label_set_readable(label_ids, permitted):
+            log.critical(
+                "SECURITY_ALERT delivery_label_mismatch task=%s space=%s epoch=%s read_labels=%s",
+                task_id,
+                space["space_id"],
+                task["epoch"],
+                label_ids,
+            )
+            conn.execute(
+                "update task set status = 'failed', ended_at = now() where task_id = %s and status = 'running'",
+                (task_id,),
+            )
+            if wf:
+                finalize_workflow_run(conn, task_id, status="failed", error="read log exceeds epoch scope")
+            blocked_exc = HTTPException(
+                403, {"error": "delivery_blocked", "reason": "read log exceeds epoch scope"}
+            )
+        elif wf and wf.get("output_mode") in ("digest", "inbox") and not payload.failed:
+            result = _deliver_workflow_to_inbox(task_id, conn, space, wf, eff_epoch, eff_labels, plain_text)
+        else:
+            result = _deliver_answer_message(
+                task_id,
+                payload,
+                conn,
+                space,
+                task,
+                wf,
+                eff_epoch,
+                eff_labels,
+                tr_id,
+                sources,
+                enriched_body,
+                permitted,
+                plain_text,
+            )
+    else:
+        requester_row = _principal(conn, root["requested_by"])
+        if requester_row.get("is_service"):
+            blocked_exc = _block_missing_epoch(task_id, conn, task, wf)
+        elif not label_set_readable(eff_labels, viewer_permitted(conn, root["requested_by"])):
+            blocked_exc = _block_unreadable_answer(task_id, conn, root, wf)
+        else:
+            result = _deliver_private_notice(
+                task_id, payload, conn, space, task, root, wf, eff_epoch, eff_labels, enriched_body
+            )
+    _close_children(conn, task_id)
+    _finish_delivery(
+        task_id,
+        payload,
+        blocked_exc,
+        result,
+        final_task_status,
+        conn,
+        space,
+        task,
+        eff_epoch,
+        eff_labels,
+        tr_id,
+    )
+    return blocked_exc, result
+
+
 def add_delivery_routes(router: APIRouter, db: Database) -> None:
     @router.post("/v1/tasks/{task_id}/deliver")
     def deliver(task_id: str, payload: DeliverIn, _=AppCaller) -> dict:
@@ -485,103 +597,20 @@ def add_delivery_routes(router: APIRouter, db: Database) -> None:
             if missing_lids:
                 log_reads(conn, task, "prompt", [("delivery", missing_lids, {})])
                 label_ids = sorted(set(label_ids) | set(missing_lids))
-            eff_epoch, eff_labels, tr_id = effective_thread_visibility(
-                conn, space, epoch=int(task["epoch"]), label_ids=label_ids, task=root
-            )
-            sources = _task_sources(conn, task["root_task_id"])
-            enriched_body = {**payload.body}
-            _keep_correction_warnings(enriched_body)
-            if sources and "sources" not in enriched_body:
-                enriched_body["sources"] = sources
-            if isinstance(enriched_body.get("artifacts"), list):
-                enriched_body["artifacts"] = latest_versions(conn, enriched_body["artifacts"])
-            if payload.usage and "usage" not in enriched_body:
-                enriched_body["usage"] = payload.usage
-            if wf:
-                enriched_body["workflow_id"] = wf["workflow_id"]
-                enriched_body["workflow_name"] = wf["name"]
-                enriched_body["workflow_run_id"] = wf["workflow_run_id"]
-            same_epoch = space["current_epoch"] == task["epoch"]
-            permitted = set(info["permitted_label_ids"]) if info else set()
-            for claimed in ("calculations", "calculations_more", "house_figures", "figure_notes", "pages"):
-                enriched_body.pop(claimed, None)
-            if pages := published_in_run(conn, task["root_task_id"]):
-                enriched_body["pages"] = pages
-            plain_text = str(enriched_body.get("text") or "")
-            if not payload.failed:
-                if not same_epoch:
-                    checked = without_the_room(checked)
-                if checked.runs:
-                    enriched_body["calculations"] = checked.runs
-                if checked.more_runs:
-                    enriched_body["calculations_more"] = checked.more_runs
-                if checked.missing:
-                    enriched_body["house_figures"] = checked.missing
-                    enriched_body["figure_notes"] = checked.note()
-                    plain_text = f"{checked.note()}\n\n{plain_text}"
-            if same_epoch:
-                if not label_set_readable(label_ids, permitted):
-                    log.critical(
-                        "SECURITY_ALERT delivery_label_mismatch task=%s space=%s epoch=%s read_labels=%s",
-                        task_id,
-                        space["space_id"],
-                        task["epoch"],
-                        label_ids,
-                    )
-                    conn.execute(
-                        "update task set status = 'failed', ended_at = now() where task_id = %s and status = 'running'",
-                        (task_id,),
-                    )
-                    if wf:
-                        finalize_workflow_run(
-                            conn, task_id, status="failed", error="read log exceeds epoch scope"
-                        )
-                    blocked_exc = HTTPException(
-                        403, {"error": "delivery_blocked", "reason": "read log exceeds epoch scope"}
-                    )
-                elif wf and wf.get("output_mode") in ("digest", "inbox") and not payload.failed:
-                    result = _deliver_workflow_to_inbox(
-                        task_id, conn, space, wf, eff_epoch, eff_labels, plain_text
-                    )
-                else:
-                    result = _deliver_answer_message(
-                        task_id,
-                        payload,
-                        conn,
-                        space,
-                        task,
-                        wf,
-                        eff_epoch,
-                        eff_labels,
-                        tr_id,
-                        sources,
-                        enriched_body,
-                        permitted,
-                        plain_text,
-                    )
-            else:
-                requester_row = _principal(conn, root["requested_by"])
-                if requester_row.get("is_service"):
-                    blocked_exc = _block_missing_epoch(task_id, conn, task, wf)
-                elif not label_set_readable(eff_labels, viewer_permitted(conn, root["requested_by"])):
-                    blocked_exc = _block_unreadable_answer(task_id, conn, root, wf)
-                else:
-                    result = _deliver_private_notice(
-                        task_id, payload, conn, space, task, root, wf, eff_epoch, eff_labels, enriched_body
-                    )
-            _close_children(conn, task_id)
-            _finish_delivery(
+            blocked_exc, result = _deliver_result(
                 task_id,
                 payload,
                 blocked_exc,
                 result,
                 final_task_status,
+                checked,
                 conn,
                 space,
                 task,
-                eff_epoch,
-                eff_labels,
-                tr_id,
+                root,
+                wf,
+                info,
+                label_ids,
             )
         if blocked_exc is not None:
             raise blocked_exc

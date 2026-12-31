@@ -331,7 +331,6 @@ def add_forking_routes(router: APIRouter, db: Database) -> None:
             info = start_new_epoch(conn, new_space, None)
             new_permitted = set(info["permitted_label_ids"])
 
-
             src_vmodes, old_art_to_new, old_series_to_new = _copy_artifacts(
                 space_id, body, conn, min_epoch, target, div_labels, new_space_id, new_permitted
             )
