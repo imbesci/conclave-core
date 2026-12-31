@@ -10,8 +10,8 @@ from typing import Any
 import psycopg
 from conclave_contracts import tool_matches
 
-from .cedar import authorize_join
-from .scope import compute_scope, groups_of, meets_admission
+from conclave_policy.cedar import authorize_join
+from conclave_policy.scope import compute_scope, groups_of, meets_admission
 
 _WORKFLOW_INTERNAL_SERVERS = frozenset({"workflow_state", "digest", "events"})
 

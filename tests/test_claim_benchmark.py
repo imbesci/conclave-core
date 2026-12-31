@@ -16,8 +16,8 @@ from collections import defaultdict
 from dataclasses import dataclass
 from typing import Literal
 
-from session_svc.claims import check_by_rule, ready, recheck, split_claims
-from session_svc.evidence import Source
+from session_svc.claims.claims import check_by_rule, ready, recheck, split_claims
+from session_svc.claims.evidence import Source
 
 Mark = Literal["supported", "wrong", "checker"]
 
@@ -711,7 +711,7 @@ def test_realistic_claim_benchmark_meets_precision_and_recall_limits():
 def test_recheck_does_not_overrule_correct_checker_answers_on_headers_or_brackets():
     """After a claim goes to the checker, recheck() must never overrule a correct answer due to a lost table
     scale/column header or a positive parenthetical prose figure, and must still reject wrong years/formulas."""
-    from session_svc import verification
+    from session_svc.verification import verification
 
     tbl_src = _src(_TABLE_10K_M, ref="10k#0")
     memo_src = _src(_CREDIT_MEMO, ref="memo#0")

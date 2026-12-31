@@ -16,9 +16,9 @@ from starlette.concurrency import run_in_threadpool
 from starlette.requests import Request
 from starlette.responses import JSONResponse
 
-from .auth import TaskTokenVerifier
-from .core_client import close_clients
-from .stores import close_pools
+from conclave_mcp_kit.auth import TaskTokenVerifier
+from conclave_mcp_kit.core_client import close_clients
+from conclave_mcp_kit.stores import close_pools
 
 log = logging.getLogger("conclave.mcp")
 

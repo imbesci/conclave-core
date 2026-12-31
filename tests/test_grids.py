@@ -290,7 +290,7 @@ def test_wide_grids_are_asked_in_batches_a_few_files_at_a_time(cf, world, room):
 
 def test_a_file_still_being_read_waits_and_a_scan_says_so(cf, world, room):
     from session_svc.app import db
-    from session_svc.jobs import run_job
+    from session_svc.automation.jobs import run_job
 
     s, ann = cf.s, world["ann"]
     slow = upload(s, room, ann, "Slow.pdf", text_pending=True)
@@ -355,7 +355,7 @@ def test_a_superseded_attempt_is_dropped_but_the_rest_of_its_run_counts(cf, worl
 
 def test_failures_say_why_after_one_more_try_and_can_be_asked_again(apps, world, room):
     from session_svc.app import db
-    from session_svc.jobs import run_job
+    from session_svc.automation.jobs import run_job
 
     s, ann = apps["session"], world["ann"]
     run_job(db, "launch-outcomes")
@@ -499,7 +499,7 @@ def test_outsiders_and_late_joiners_see_nothing_and_agents_stop(apps, world, roo
 
 def test_a_member_who_joins_mid_run_ends_the_work_with_a_reason(apps, world, room):
     from session_svc.app import db
-    from session_svc.jobs import run_job
+    from session_svc.automation.jobs import run_job
 
     s, ann, cat = apps["session"], world["ann"], world["cat"]
     run_job(db, "launch-outcomes")
@@ -866,7 +866,7 @@ def test_hidden_rows_and_columns_cannot_be_changed_counted_or_dropped_from_taint
 def test_hidden_column_edits_do_not_change_columns_key_or_since_poll_and_future_answers_are_bounded(
     cf, world
 ):
-    from session_svc.grid_read import Reader, read_rows
+    from session_svc.grids.reading import Reader, read_rows
 
     s = cf.s
     _, lbl_sec, alice, bob, rm = _secret_pair(cf)
@@ -930,7 +930,7 @@ def test_hidden_column_edits_do_not_change_columns_key_or_since_poll_and_future_
 
 
 def test_tending_a_grid_does_not_overwrite_newly_completed_run_and_advances_truly_stuck_runs(cf, world, room):
-    from session_svc import grid_runs
+    from session_svc.grids import runs as grid_runs
 
     s, ann = cf.s, world["ann"]
     grid = make(s, room, ann, [upload(s, room, ann, "Race.pdf")], [LAW])

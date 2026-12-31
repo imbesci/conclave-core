@@ -11,7 +11,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 from conftest import ok
-from session_svc.brief import brief_lines
+from session_svc.notifications.morning_brief import brief_lines
 from test_search import World
 
 TOOL = "conclave.start_session"
@@ -357,7 +357,7 @@ def test_only_for_a_person_in_a_conversation_and_only_when_switched_on(d):
     d.start(task, status=403)
     d.f.sql("update task set purpose = 'chat' where task_id = %s", task)
     with d.tx() as conn:
-        from session_svc.features import ensure_feature_catalog
+        from session_svc.features.features import ensure_feature_catalog
 
         ensure_feature_catalog(conn)
     d.f.sql("update feature_flag set default_enabled = false where feature_key = 'platform_tools'")
@@ -463,7 +463,7 @@ def test_the_role_may_go_away_between_the_two_steps(d, senior):
 
 
 def test_a_run_without_a_person_needs_a_role_holder_who_may_authorize_actions(d, senior):
-    from session_svc.approval_engine import can_decide_approval_stage, new_stages, nobody_for
+    from session_svc.approvals.approval_engine import can_decide_approval_stage, new_stages, nobody_for
 
     senior.give("lee")
     d.f.sql("update principal set can_act = false where principal_id = %s", d.id("lee"))

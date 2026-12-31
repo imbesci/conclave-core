@@ -44,7 +44,7 @@ class Verify:
         self.run("verify-new-answers", "launch-outcomes")
 
     def run(self, *jobs):
-        from session_svc.jobs import run_job
+        from session_svc.automation.jobs import run_job
 
         for j in jobs:
             run_job(self.db, j)
@@ -135,7 +135,7 @@ class Verify:
 
     def email(self, room, who, body, task=None, *, to=None, subject="Northwind"):
         """What actions-mcp does: ask for approval of exactly this email."""
-        from session_svc.approval_engine import _args_digest
+        from session_svc.approvals.approval_engine import _args_digest
 
         t = task or self.task(room, who)
         if not task:
@@ -302,7 +302,7 @@ def test_asking_for_a_check_on_one_run(v, world):
 
 
 def test_a1_rule_budget_hands_remaining_claims_to_checker_never_passes(v, world, monkeypatch):
-    from session_svc import verification
+    from session_svc.verification import verification
 
     monkeypatch.setattr(verification, "RULE_BUDGET_SECONDS", 0.0)
     mid = v.answer(v.room(world["ada"]), world["ada"], GOOD)
@@ -763,7 +763,7 @@ def test_desk_approval_of_answers_and_files(v, world):
     )
     assert v.state(mid, world["bo"]).json()["approvals"] == []
 
-    from session_svc.stored_files import StoredFile, save_artifact
+    from session_svc.files.stored_files import StoredFile, save_artifact
 
     file = StoredFile(
         uri="file:///tmp/x", name="Model.xlsx", kind="xlsx", size_bytes=1, meta={"raw_sha256": "a"}
@@ -884,7 +884,7 @@ def test_citation_report_keeps_check_labels_and_never_launders_restricted_eviden
 
 
 def test_workbook_findings_belong_to_one_version(v, world):
-    from session_svc.stored_files import StoredFile, save_artifact
+    from session_svc.files.stored_files import StoredFile, save_artifact
 
     room = v.room(world["ada"], world["bo"])
     with v.db.tx() as conn:
@@ -1070,7 +1070,7 @@ def test_provenance_follows_multi_hop_shares_forks_redirects_and_old_copies(v, w
         v.s.post(f"/v1/releases/{rel['release_id']}/decide", json={"approver": world["lex"], "allow": True}),
         200,
     )["released_message_id"]
-    from session_svc.send_gate import message_egress_block
+    from session_svc.verification.send_gate import message_egress_block
 
     with v.db.tx() as conn:
         rel_msg = conn.execute("select * from message where message_id = %s", (rel_msg_id,)).fetchone()
@@ -1769,7 +1769,7 @@ def test_a_room_that_holds_back_what_leaves_it_still_checks_its_answers(v, world
 
 
 def test_a_missing_flag_row_means_the_default_of_the_catalogue(v, world, checks_off):
-    from session_svc.features import evaluate_features, is_feature_enabled
+    from session_svc.features.features import evaluate_features, is_feature_enabled
 
     with v.db.tx() as conn:
         conn.execute("delete from feature_flag where feature_key = 'verification.answers'")

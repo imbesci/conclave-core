@@ -13,7 +13,7 @@ from conftest import CoreFactory, ok
 @pytest.fixture(autouse=True)
 def _clean_seam_queue(cf: CoreFactory):
     """Keep background launch queue & event cursor isolated across tests in this module."""
-    from session_svc import monitor_events
+    from session_svc.monitors import event_triggers as monitor_events
 
     with cf.tx() as conn:
         monitor_events._on_events(conn)
@@ -153,7 +153,7 @@ def _search(s, viewer: str, q: str) -> dict:
 
 def test_monitor_waits_for_file_text_ready_and_ignores_failed(cf: CoreFactory):
     """Monitors must not fire prematurely on a `text_pending` upload, ignore `file.text_failed`, and alert on `file.text_ready`."""
-    from session_svc import monitor_events
+    from session_svc.monitors import event_triggers as monitor_events
 
     s = cf.s
     alice, bob = _person(cf, "alice", "Alice Seam"), _person(cf, "bob", "Bob Seam")
@@ -334,10 +334,12 @@ def test_search_covers_grids_monitors_and_scenarios_with_governance(cf: CoreFact
 
 def test_verification_gate_blocks_share_bridge_and_chat_approval(cf: CoreFactory):
     """In `required` verification mode, unverified answers cannot be shared or bridged, and email approvals cannot be decided outside."""
-    from session_svc import chat_api, notify_events, send_gate, verification
-    from session_svc.approval_engine import _args_digest
-    from session_svc.bridge import sign_bridge_payload
-    from session_svc.config_common import canonical_tool_args
+    from session_svc.approvals.approval_engine import _args_digest
+    from session_svc.config.common import canonical_tool_args
+    from session_svc.notifications import event_notices as notify_events
+    from session_svc.teams import chat_api
+    from session_svc.teams.bridge import sign_bridge_payload
+    from session_svc.verification import send_gate, verification
 
     s = cf.s
     alice = _person(cf, "alice", "Alice Verify")
@@ -483,7 +485,9 @@ def test_verification_gate_blocks_share_bridge_and_chat_approval(cf: CoreFactory
 
 def test_thread_read_state_persists_and_brief_includes_grids(cf: CoreFactory):
     """Thread read timestamps persist in `thread_read` and return on feeds; morning brief includes updated grids."""
-    from session_svc import brief, notify_delivery, notify_prefs
+    from session_svc.notifications import delivery as notify_delivery
+    from session_svc.notifications import morning_brief as brief
+    from session_svc.notifications import preferences as notify_prefs
 
     s = cf.s
     alice, bob = _person(cf, "alice", "Alice Thread"), _person(cf, "bob", "Bob Thread")

@@ -95,7 +95,7 @@ def test_a_new_version_keeps_what_was_saved(w):
 
 
 def test_limits_and_secrets(w, monkeypatch):
-    from session_svc import page_items
+    from session_svc.pages import saved_items as page_items
 
     assert w.save(w.ana, "a", "x" * 50_001).status_code == 413 and w.save(w.ana, " ", 1).status_code == 422
     assert w.save(w.ana, "a", "nul \x00").status_code == 400
@@ -124,7 +124,7 @@ def test_whoever_checks_a_page_is_told_that_people_can_save_on_it(w):
 
 
 def test_saving_can_be_turned_off_on_its_own(w, db_sql):
-    from session_svc.features import disabled_tools_for_task, globally_disabled_feature_tools
+    from session_svc.features.features import disabled_tools_for_task, globally_disabled_feature_tools
 
     html = "<script>conclave.store.list()</script>"
     page = ok(w.s.post(f"/v1/spaces/{w.room}/pages", json={"actor": w.ana, "title": "T", "html": html}), 201)[
@@ -222,7 +222,7 @@ def test_a_page_goes_on_after_its_session_closes_and_stops_on_legal_hold(w):
 
 
 def test_removing_makes_room_and_nobody_fills_the_page_for_others(w, monkeypatch):
-    from session_svc import page_items
+    from session_svc.pages import saved_items as page_items
 
     monkeypatch.setattr(page_items, "MAX_ITEMS", 2)
     for key in ("a", "b"):

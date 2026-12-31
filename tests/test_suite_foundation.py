@@ -47,7 +47,7 @@ def tx(apps):
 
 @pytest.fixture()
 def handled():
-    from session_svc import launches
+    from session_svc.tasks import launches
 
     seen: list = []
     launches.on_result("test")(lambda conn, o: seen.append(o))
@@ -56,7 +56,7 @@ def handled():
 
 
 def _enqueue_in(conn, world, ref, **kw):
-    from session_svc.launches import enqueue_run
+    from session_svc.tasks.launches import enqueue_run
 
     return enqueue_run(
         conn,
@@ -135,7 +135,7 @@ def _run_threads(n, fn, timeout=10):
 
 
 def test_events_come_from_triggers_and_drain_once_in_commit_order(apps, world, tx):
-    from session_svc.events import drain, emit
+    from session_svc.automation.events import drain, emit
 
     f = world["f"]
     consumer = f"t_{uuid.uuid4().hex[:6]}"
@@ -173,7 +173,7 @@ def test_events_come_from_triggers_and_drain_once_in_commit_order(apps, world, t
 
 
 def test_notify_respects_membership_labels_and_dedupe(apps, world, tx):
-    from session_svc.notify import notify
+    from session_svc.notifications.notify import notify
 
     lbl = world["f"].label([world["grp"]])
     everyone = [world["ada"], world["bo"], world["cy"], "nobody"]
@@ -227,8 +227,8 @@ def test_background_run_returns_a_checked_result_to_its_feature(apps, world, tx,
 
 def test_bad_failed_and_cancelled_runs_reach_the_feature(apps, world, tx, handled):
     from session_svc.app import db
-    from session_svc.jobs import run_job
-    from session_svc.launches import cancel_runs
+    from session_svc.automation.jobs import run_job
+    from session_svc.tasks.launches import cancel_runs
 
     s = apps["session"]
     run_job(db, "launch-outcomes")
@@ -298,7 +298,7 @@ def test_a_generated_file_keeps_its_sources_labels_and_becomes_the_next_version(
     from conclave_labels import Label
     from conclave_policy import intern_label
     from fastapi import HTTPException
-    from session_svc.stored_files import StoredFile, save_artifact
+    from session_svc.files.stored_files import StoredFile, save_artifact
 
     file = StoredFile(
         uri="file:///tmp/grid.xlsx",
@@ -353,7 +353,7 @@ def test_a_generated_file_keeps_its_sources_labels_and_becomes_the_next_version(
 
 
 def test_cancelled_launch_never_restarts_after_failed_started_or_stale_reclaim(apps, world, tx):
-    from session_svc.launches import cancel_runs
+    from session_svc.tasks.launches import cancel_runs
 
     s, f = apps["session"], world["f"]
     _cancel_bg(tx)
@@ -503,9 +503,9 @@ def test_busy_or_locked_group_does_not_block_other_groups(apps, world, tx):
 
 
 def test_raising_result_handler_does_not_block_claims_or_other_outcomes(apps, world, tx, caplog):
-    from session_svc import launches
     from session_svc.app import db
-    from session_svc.jobs import run_job
+    from session_svc.automation.jobs import run_job
+    from session_svc.tasks import launches
 
     s, f = apps["session"], world["f"]
     _cancel_bg(tx)
@@ -649,9 +649,12 @@ def test_raising_result_handler_does_not_block_claims_or_other_outcomes(apps, wo
 
 
 def test_drain_consumers_isolate_bad_events_and_retry(apps, world, tx, monkeypatch, caplog):
-    from session_svc import events, monitor_events, notify_events, verification
     from session_svc.app import db
-    from session_svc.jobs import run_job
+    from session_svc.automation import events
+    from session_svc.automation.jobs import run_job
+    from session_svc.monitors import event_triggers as monitor_events
+    from session_svc.notifications import event_notices as notify_events
+    from session_svc.verification import verification
 
     f = world["f"]
     tag = uuid.uuid4().hex[:6]

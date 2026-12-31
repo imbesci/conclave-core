@@ -25,14 +25,14 @@ def env(wf_env):
 
 def pass_over(cf) -> None:
     """Whatever happened so far is behind the dispatcher, and nothing waits to be tried again."""
-    from session_svc.event_bus import _pass_over_events
+    from session_svc.automation.event_bus import _pass_over_events
 
     with cf.tx() as conn:
         _pass_over_events(conn)
 
 
 def dispatch(cf) -> int:
-    from session_svc.event_bus import dispatch_event_bus
+    from session_svc.automation.event_bus import dispatch_event_bus
 
     with cf.tx() as conn:
         return dispatch_event_bus(conn)
@@ -81,7 +81,7 @@ def waiting(cf) -> list[dict]:
 
 
 def broken_launch(monkeypatch, error: Exception):
-    import session_svc.workflows_api as api
+    from session_svc.automation import workflows_api as api
 
     real = api.launch_workflow_run
 
@@ -199,9 +199,9 @@ def test_a_resumed_workflow_waits_for_its_next_time(env):
 
 
 def test_schedules_pass_while_workflows_are_switched_off(env, monkeypatch):
-    from session_svc import features
     from session_svc.app import db
-    from session_svc.jobs import run_job
+    from session_svc.automation.jobs import run_job
+    from session_svc.features import features
 
     s, cf, room = env
     wf_id = workflow(s, room, CRON)
@@ -214,9 +214,10 @@ def test_schedules_pass_while_workflows_are_switched_off(env, monkeypatch):
 
 
 def test_events_pass_while_workflows_are_switched_off(env, monkeypatch):
-    from session_svc import event_bus, events, features
     from session_svc.app import db
-    from session_svc.jobs import run_job
+    from session_svc.automation import event_bus, events
+    from session_svc.automation.jobs import run_job
+    from session_svc.features import features
 
     s, cf, room = env
     wf_id = workflow(s, room, EVENT, {"kind": "event", "event_pattern": "data.changed"})
@@ -260,7 +261,7 @@ def test_events_pass_while_workflows_are_switched_off(env, monkeypatch):
 
 
 def test_an_event_that_failed_is_tried_again_and_holds_up_no_other(env, monkeypatch):
-    from session_svc import event_bus
+    from session_svc.automation import event_bus
 
     s, cf, room = env
     wf_id = workflow(s, room, {**EVENT, "concurrency_mode": "queue"})
@@ -294,7 +295,7 @@ def test_an_event_that_failed_is_tried_again_and_holds_up_no_other(env, monkeypa
 
 
 def test_events_a_run_names_are_kept_and_the_rest_go_after_thirty_days(env):
-    from session_svc import events
+    from session_svc.automation import events
 
     s, cf, room = env
     wf_id = workflow(s, room, {"kind": "event", "event_pattern": "document.added"})
@@ -341,7 +342,7 @@ def test_runs_whose_workflow_is_gone_are_found_and_ended(env):
 
 
 def test_the_live_relay_survives_a_failed_sign_in():
-    from session_svc.live import LiveHub
+    from session_svc.live.hub import LiveHub
 
     hub, calls, again = LiveHub(), [], threading.Event()
 

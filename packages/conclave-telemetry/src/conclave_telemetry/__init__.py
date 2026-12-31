@@ -1,6 +1,6 @@
 """Conclave unified W3C OpenTelemetry tracing and structured JSON logging."""
 
-from .logging import (
+from conclave_telemetry.logging import (
     SAFE_DOMAIN_KEYS,
     SAFE_METRIC_KEYS,
     ConclaveJsonFormatter,
@@ -17,8 +17,8 @@ from .logging import (
     scrub_text,
     scrub_value,
 )
-from .middleware import ObservabilityMiddleware, instrument_asgi_app
-from .tracing import (
+from conclave_telemetry.middleware import ObservabilityMiddleware, instrument_asgi_app
+from conclave_telemetry.tracing import (
     ConclaveTracerProvider,
     XRayCompatibleIdGenerator,
     current_span_id,

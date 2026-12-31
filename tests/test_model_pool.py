@@ -10,7 +10,7 @@ import psycopg
 import pytest
 from conftest import BASE, CoreFactory, ok
 from psycopg.rows import dict_row
-from session_svc.model_pool import DEFAULT_MODEL_POOLS
+from session_svc.agents.model_pool import DEFAULT_MODEL_POOLS
 
 SONNET = "anthropic/claude-sonnet-4.5"
 HAIKU = "anthropic/claude-haiku-4.5"

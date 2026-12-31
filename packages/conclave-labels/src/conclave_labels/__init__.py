@@ -11,7 +11,7 @@ admission policy (declared scope). A declared scope is evaluated as placeholder 
 groups the policy guarantees, one placeholder per alternative.
 """
 
-from .model import (
+from conclave_labels.model import (
     Audience,
     Label,
     Mode,

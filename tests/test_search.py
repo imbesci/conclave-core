@@ -11,7 +11,7 @@ from datetime import UTC, datetime, timedelta
 
 import pytest
 from conftest import CoreFactory, ok
-from session_svc.search_query import Query, Term
+from session_svc.search.query import Query, Term
 
 START = datetime(2026, 1, 5, 9, 0, tzinfo=UTC)
 
@@ -444,7 +444,7 @@ def test_paging_through_results_gives_each_once(w):
 
 
 def test_another_feature_can_add_its_rows(w):
-    from session_svc import search_sources as src
+    from session_svc.search import sources as src
 
     with w.tx() as conn:
         conn.execute(

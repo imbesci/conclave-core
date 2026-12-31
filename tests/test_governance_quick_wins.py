@@ -395,7 +395,7 @@ def test_task_usage_budget_config_and_live_spillover(apps, qw_world):
     assert any(m["tool"] == "store1.search" for m in details["token_mints"])
 
     from conclave_db import Database
-    from session_svc.live import LiveHub
+    from session_svc.live.hub import LiveHub
 
     db = Database(os.environ["CONCLAVE_APP_DB_URL"])
     hub = LiveHub()

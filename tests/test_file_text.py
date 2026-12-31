@@ -98,7 +98,7 @@ def task_in(s, room, who):
 
 def test_a_file_is_stored_first_then_read_in_batches(apps, world):
     from session_svc.app import db
-    from session_svc.events import drain
+    from session_svc.automation.events import drain
 
     s, room, ann = apps["session"], world["room"], world["ann"]
     consumer = f"t_{uuid.uuid4().hex[:6]}"
@@ -310,8 +310,8 @@ def test_a_diverged_session_keeps_the_text(apps, world):
 
 
 def test_stale_timeout_clears_partial_chunks_and_notifies_live_hub(apps, world, monkeypatch):
-    from session_svc import file_text as ft
     from session_svc.app import db
+    from session_svc.files import file_text as ft
 
     s, room, ann = apps["session"], world["room"], world["ann"]
     aid = upload(s, room, ann, name="Broken.pdf", text_pending=True)["artifact_id"]

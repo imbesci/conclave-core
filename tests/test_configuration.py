@@ -1110,7 +1110,7 @@ def test_a_division_takes_only_real_groups_and_tools(apps, cfg_world):
 
 
 def test_the_tool_catalog_lists_every_tool_an_agent_can_have(apps, cfg_world):
-    from session_svc.agent_tools_api import AGENT_TOOLS_MANIFEST
+    from session_svc.agents.agent_tools_api import AGENT_TOOLS_MANIFEST
 
     s = apps["session"]
     listed = ok(s.get("/v1/tool-catalog", params={"viewer": "cfg_plat"}))

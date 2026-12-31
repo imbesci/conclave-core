@@ -125,7 +125,7 @@ def w(apps):
             )
 
         def callback(self, binding: dict, secret: str, **payload):
-            from session_svc.bridge import sign_bridge_payload
+            from session_svc.teams.bridge import sign_bridge_payload
 
             raw, ts = json.dumps({"binding_id": binding["binding_id"], **payload}), str(int(time.time()))
             return s.post(
@@ -168,7 +168,7 @@ def test_reactivated_people_do_not_get_their_old_scope_back(apps, w):
 
 
 def test_a_draft_is_hidden_from_those_who_cannot_read_its_sources(apps, w):
-    from session_svc.live import hub
+    from session_svc.live.hub import hub
 
     s, deal = apps["session"], w.group("deal")
     ann, label = w.person("ann", deal), w.label(deal)
@@ -216,8 +216,8 @@ def test_deleting_a_group_in_the_identity_provider_takes_it_from_everyone(apps, 
 
 
 def test_a_join_that_overlaps_a_removal_ends_with_the_smaller_scope(apps, w, monkeypatch):
-    from session_svc import epochs
     from session_svc.app import db
+    from session_svc.spaces import epochs
 
     s, deal = apps["session"], w.group("deal")
     bob, cat, dan = (w.person(n, deal) for n in ("bob", "cat", "dan"))
@@ -246,7 +246,7 @@ def test_a_join_that_overlaps_a_removal_ends_with_the_smaller_scope(apps, w, mon
 
 
 def test_an_answer_and_a_revocation_in_one_room_do_not_deadlock(apps, w, monkeypatch):
-    from session_svc import tasks_api
+    from session_svc.tasks import tasks_api
 
     s, deal = apps["session"], w.group("deal")
     bob, cat = w.person("bob", deal), w.person("cat", deal)
@@ -333,7 +333,7 @@ def test_an_expired_crossing_keeps_people_who_never_needed_it(apps, w):
 
 
 def test_rooms_post_only_to_addresses_the_installation_allows(apps, w, monkeypatch):
-    from session_svc.bridge import webhook_allowed
+    from session_svc.teams.bridge import webhook_allowed
 
     fay = w.person("fay")
     room = w.room(fay)
@@ -358,7 +358,7 @@ def test_rooms_post_only_to_addresses_the_installation_allows(apps, w, monkeypat
 
 def _posts(monkeypatch, *outcomes):
     """Stand in for Teams: each post is recorded and answered with the next outcome, then with success."""
-    from session_svc import bridge
+    from session_svc.teams import bridge
 
     sent, answers = [], list(outcomes)
 
@@ -373,8 +373,8 @@ def _posts(monkeypatch, *outcomes):
 
 def _send_now(delivery_id: str) -> dict:
     """Run the sender for one room post, whenever it was due."""
-    from session_svc import notify_delivery
     from session_svc.app import db
+    from session_svc.notifications import delivery as notify_delivery
 
     notify_delivery.use_database(db)
     with db.tx() as conn:
@@ -422,7 +422,7 @@ def test_a_private_rooms_channel_learns_only_that_there_is_an_answer(apps, w, mo
 
 def test_a_channel_post_is_tried_again_and_checked_again(apps, w, monkeypatch):
     from session_svc.app import db
-    from session_svc.bridge import WebhookGone
+    from session_svc.teams.bridge import WebhookGone
 
     monkeypatch.setenv("CONCLAVE_BRIDGE_WEBHOOK_HOSTS", "firm.webhook.office.com/webhookb2/T000/")
     s, base = apps["session"], w.group("base")
@@ -454,7 +454,7 @@ def test_a_channel_post_is_tried_again_and_checked_again(apps, w, monkeypatch):
     assert _send_now(d["delivery_id"])["status"] == "blocked" and sent == []
     w.ok(s.patch(f"/v1/channel-bindings/{b['binding_id']}", json={"actor": adm, "enabled": True}))
 
-    from session_svc import artifacts_api
+    from session_svc.documents import artifacts_api
 
     monkeypatch.setattr(
         artifacts_api, "latest_platform_config", lambda conn: {"export_deny_regex": "project\\s+falcon"}
@@ -698,7 +698,7 @@ def test_a_second_different_decision_is_not_reported_as_recorded(apps, w):
 
 def test_open_rooms_hear_of_approvals_and_notices_at_once(apps, w, monkeypatch):
     """The web app reloads a room when told to, so whatever appears in one has to be announced."""
-    from session_svc.live import hub
+    from session_svc.live.hub import hub
 
     heard, real = [], hub.publish_space_event
     monkeypatch.setattr(
@@ -884,7 +884,7 @@ def test_scim_put_group_rename_keeps_members(apps, w):
 def test_periodic_job_enforces_pre_upgrade_ethical_walls(apps, w):
     """C7: Ethical walls declared before an upgrade are enforced by the periodic sweep."""
     from session_svc.app import db
-    from session_svc.jobs import run_job
+    from session_svc.automation.jobs import run_job
 
     base = w.group("base")
     a_side, b_side = w.id("wa"), w.id("wb")

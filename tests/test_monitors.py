@@ -9,7 +9,7 @@ from decimal import Decimal
 
 import pytest
 from conftest import CoreFactory, ok
-from session_svc.monitor_rules import (
+from session_svc.monitors.rules import (
     ValueProblem,
     clean_condition,
     describe,
@@ -131,7 +131,7 @@ def test_unlike_values_are_refused_not_compared():
 
 
 def test_a9_monitor_parses_covenant_ratios_and_qualified_figures():
-    from session_svc.monitor_rules import differs
+    from session_svc.monitors.rules import differs
 
     forms = [parse_value(s) for s in ("6.50 to 1.00", "6.50:1.00", "6.50 : 1.0", "6.50x")]
     for v in forms:
@@ -159,7 +159,7 @@ def test_a9_monitor_parses_covenant_ratios_and_qualified_figures():
 
 
 def test_next_check_follows_the_local_clock():
-    from session_svc.monitor_schedule import (
+    from session_svc.monitors.schedule import (
         ScheduleIn,
         clean_schedule,
         describe_schedule,
@@ -248,7 +248,7 @@ def _quiet_queue(request, apps):
 
 def _job(name):
     from session_svc.app import db
-    from session_svc.jobs import run_job
+    from session_svc.automation.jobs import run_job
 
     return run_job(db, name)
 
@@ -416,8 +416,8 @@ def test_from_a_sentence_to_an_alert_told_once(w):
 
 
 def test_the_same_result_twice_changes_nothing(w, tx):
-    from session_svc.launches import Outcome
-    from session_svc.monitor_checks import _on_check
+    from session_svc.monitors.checks import _on_check
+    from session_svc.tasks.launches import Outcome
 
     m = _create(w, _room(w))
     c = _check(w, m, 9.1)
@@ -710,7 +710,7 @@ def test_only_events_that_can_matter_start_a_check_and_bursts_make_one(w):
 
 
 def test_a_file_whose_text_arrives_later_is_looked_at_again(w, tx):
-    from session_svc.events import emit
+    from session_svc.automation.events import emit
 
     room = _room(w)
     m = _create(w, room)
@@ -763,7 +763,7 @@ def test_new_uploads_are_reported_once_without_a_run(w):
 
 
 def test_many_files_at_once_are_one_message_and_a_failed_message_is_sent_later(w, monkeypatch):
-    from session_svc import monitor_events
+    from session_svc.monitors import event_triggers as monitor_events
 
     room = _room(w, w["bo"])
     m = _create(w, room, tell="everyone", post_in_room=True, **NEWS)
@@ -1194,7 +1194,7 @@ def test_totals_are_read_from_the_group_they_name(w):
 
 
 def test_confirm_rejects_currency_mismatch_and_opposite_accounting_sign(w, tx):
-    from session_svc.monitor_readings import confirm
+    from session_svc.monitors.readings import confirm
 
     task = _lead(w, _room(w))
     quote = "Northwind net income was ($50M) and debt is ¥100M."
@@ -1224,7 +1224,7 @@ def test_confirm_rejects_currency_mismatch_and_opposite_accounting_sign(w, tx):
 def test_confirm_accepts_parenthetical_prose_and_table_scale_headers(w, tx):
     """W-1 / W-2: monitor_readings.confirm accepts positive parenthetical prose and propagates table scale headers
     when a reading quotes an isolated row from a '($ in millions)' table."""
-    from session_svc.monitor_readings import confirm
+    from session_svc.monitors.readings import confirm
 
     task = _lead(w, _room(w))
     prose = "Northwind maintains a Revolving Credit Facility ($150M) with covenant headroom (12.4%)."
@@ -1255,8 +1255,8 @@ def test_confirm_accepts_parenthetical_prose_and_table_scale_headers(w, tx):
 
 
 def test_restricted_prior_reading_never_leaks_into_suspicious_problems_alerts_or_brief(cf, tx):
-    from session_svc import monitor_checks as mc
-    from session_svc.brief import build_brief
+    from session_svc.monitors import checks as mc
+    from session_svc.notifications.morning_brief import build_brief
 
     s, t = cf.s, cf.tag
     g_sec = cf.group("sec")
@@ -1423,7 +1423,7 @@ def test_restricted_prior_reading_never_leaks_into_suspicious_problems_alerts_or
 
 
 def test_multi_condition_limit_alert_does_not_leak_restricted_prior_reading(cf, tx):
-    from session_svc import monitor_checks as mc
+    from session_svc.monitors import checks as mc
 
     tag = cf.tag
     g_open, g_deal = cf.group("open"), cf.group("deal")
@@ -1556,9 +1556,9 @@ def test_inherited_unit_from_restricted_prior_reading_taints_new_reading(w):
 
 
 def test_personal_session_auto_title_stays_out_of_monitor_safe_titles(w, tx):
-    from session_svc import monitor_checks as mc
-    from session_svc.brief import build_brief, outside_brief
-    from session_svc.notify_delivery import outside_message
+    from session_svc.monitors import checks as mc
+    from session_svc.notifications.delivery import outside_message
+    from session_svc.notifications.morning_brief import build_brief, outside_brief
 
     secret_prompt = f"Acquisition bid for Project Zeus {uuid.uuid4().hex[:6]}"
     ps = w["f"].space(w["ada"], name="New chat", kind="personal")
@@ -1627,7 +1627,7 @@ def test_prejoin_null_epoch_check_stays_hidden_after_share(w):
 
 
 def test_store1_query_totals_confirm_exact_names_and_reject_mismatches_or_ambiguity(w, tx):
-    from session_svc import monitor_readings
+    from session_svc.monitors import readings as monitor_readings
 
     task_id = _lead(w, _room(w))
 
@@ -1770,9 +1770,9 @@ def test_store1_query_totals_confirm_exact_names_and_reject_mismatches_or_ambigu
 
 
 def test_revised_files_and_inline_artifacts_reach_monitors_once(w, tx, monkeypatch):
-    from session_svc import events as ev_mod
-    from session_svc import monitor_events as me
-    from session_svc.stored_files import StoredFile, save_artifact
+    from session_svc.automation import events as ev_mod
+    from session_svc.files.stored_files import StoredFile, save_artifact
+    from session_svc.monitors import event_triggers as me
 
     assert "artifact.revised" in me._MONITOR_EVENT_KINDS
     room = _room(w)
@@ -1888,7 +1888,7 @@ def test_monitor_agent_tools_log_reads_even_with_empty_labels(w):
 
 
 def test_stale_or_revoked_agent_task_rejected_on_monitor_endpoints_and_future_epoch_bounded(w, tx):
-    from session_svc.monitor_store import Viewer, detail
+    from session_svc.monitors.store import Viewer, detail
 
     room = _room(w)
     m_e1 = _create(w, room)
@@ -1932,7 +1932,8 @@ def test_stale_or_revoked_agent_task_rejected_on_monitor_endpoints_and_future_ep
 def test_new_events_wake_monitor_during_retry_backoff_while_respecting_burst_and_daily_limit(w, tx):
     """W-11: A monitor in retry backoff still wakes for due event_due_at (news ends the wait),
     while scheduled ticks remain held back, event bursts stay coalesced, and daily_limit caps repeated failures."""
-    from session_svc import events, monitor_checks
+    from session_svc.automation import events
+    from session_svc.monitors import checks as monitor_checks
 
     room = _room(w)
     m = _create(w, room, on_changes=["files", "documents", "data"])
@@ -2001,7 +2002,7 @@ def test_new_events_wake_monitor_during_retry_backoff_while_respecting_burst_and
 
 def test_sentence_split_preserves_entity_abbreviations_in_peer_check():
     """F16: Single-letter-dot entity abbreviations like S.A., L.P., and U.S. do not split an entity from its figure."""
-    from session_svc.monitor_readings import _CLAUSE_RE
+    from session_svc.monitors.readings import _CLAUSE_RE
 
     for text in (
         "Acme S.A. leverage was 3.2x.",

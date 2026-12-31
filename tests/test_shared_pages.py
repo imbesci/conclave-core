@@ -351,8 +351,8 @@ def test_an_agent_is_told_when_a_script_will_not_load(w, db_sql):
 def test_agents_are_told_the_libraries_there_are():
     import re
 
-    from session_svc.agent_tools_api import AGENT_TOOLS_MANIFEST
-    from session_svc.page_libraries import LIBRARIES
+    from session_svc.agents.agent_tools_api import AGENT_TOOLS_MANIFEST
+    from session_svc.pages.libraries import LIBRARIES
 
     tool = next(t for t in AGENT_TOOLS_MANIFEST if t["name"] == "pages.publish")
     text = next(d["text"] for d in tool["description_if"] if d["tool"] == "pages.libraries")

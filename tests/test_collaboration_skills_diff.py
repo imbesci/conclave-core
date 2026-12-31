@@ -381,7 +381,7 @@ def test_skills_zero_god_mode_governance_kill_switch_and_validation(collab_world
 
 def test_leverage_regex_and_pin_diff_exclusions():
     """H3, H7, and zero-baseline regression checks for scheduler diff engine."""
-    from session_svc.scheduler import compute_run_diff, extract_metrics
+    from session_svc.automation.scheduler import compute_run_diff, extract_metrics
 
     m1 = extract_metrics("Max Leverage: 4.0x\nTotal Leverage: 4.5x\nNet Leverage: 4.0x\nNew Metric: 0")
     m2 = extract_metrics("Max Leverage: 4.8x\nTotal Leverage: 5.25x\nNet Leverage: 3.5x\nNew Metric: 5")
@@ -429,7 +429,7 @@ def test_leverage_regex_and_pin_diff_exclusions():
 
 def test_livehub_multitab_presence_expiry_and_no_memory_leak():
     """M9, M10, M11 regression checks for LiveHub."""
-    from session_svc.live import LiveHub
+    from session_svc.live.hub import LiveHub
 
     h = LiveHub()
 

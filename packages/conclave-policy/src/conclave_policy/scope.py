@@ -15,7 +15,7 @@ from conclave_labels import (
     readable_by_audience,
 )
 
-from .catalog import load_catalog
+from conclave_policy.catalog import load_catalog
 
 
 def label_mode() -> Mode:

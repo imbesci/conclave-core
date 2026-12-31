@@ -8,9 +8,9 @@ import math
 from pathlib import Path
 
 import pytest
-from session_svc.scenario_lang import FormulaError, parse
-from session_svc.scenario_model import ScenarioProblems, format_value, load, normalise
-from session_svc.scenario_words import describe
+from session_svc.calculators.formula_language import FormulaError, parse
+from session_svc.calculators.model import ScenarioProblems, format_value, load, normalise
+from session_svc.calculators.plain_words import describe
 
 CASES = json.loads((Path(__file__).parent / "scenario_cases.json").read_text())
 
@@ -275,7 +275,7 @@ def test_formulas_are_never_run_as_code():
 
 
 def test_xirr_rejects_same_day_and_offsetting_cash_flows():
-    from session_svc import scenario_lang
+    from session_svc.calculators import formula_language as scenario_lang
 
     def _run_xirr(cfs: list[float], dates: list[str]):
         doc = {
@@ -321,7 +321,7 @@ def test_xirr_rejects_same_day_and_offsetting_cash_flows():
 
 
 def test_solve_accepts_unique_root_at_grid_point():
-    from session_svc import scenario_lang
+    from session_svc.calculators import formula_language as scenario_lang
 
     for idx in (0, 100, 200, 300, len(scenario_lang._FACTORS) - 1):
         x0 = scenario_lang._FACTORS[idx]

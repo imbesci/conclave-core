@@ -26,7 +26,7 @@ from conftest import CoreFactory, ok
 from cryptography.hazmat.primitives.asymmetric import ec
 from mcp.server.auth.middleware.auth_context import auth_context_var
 from mcp.server.auth.middleware.bearer_auth import AuthenticatedUser
-from session_svc.content_guard import (
+from session_svc.governance.content_guard import (
     _HOMOGLYPH_TABLE,
     _SEPARATOR_EVASION_CHARS,
     _is_invisible_dlp_char,

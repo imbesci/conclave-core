@@ -85,7 +85,7 @@ class Maker(Desk):
     @contextmanager
     def off(self, feature: str, room: str):
         """A feature that is off in one room only."""
-        from session_svc.features import ensure_feature_catalog
+        from session_svc.features.features import ensure_feature_catalog
 
         with self.tx() as conn:
             ensure_feature_catalog(conn)
@@ -124,7 +124,7 @@ class Maker(Desk):
 
     def told(self, approval: str) -> set[str]:
         """Who is notified that an approval waits."""
-        from session_svc.notify_events import deciders, load_approval
+        from session_svc.notifications.event_notices import deciders, load_approval
 
         with self.tx() as conn:
             return set(deciders(conn, load_approval(conn, approval)))
@@ -472,7 +472,7 @@ def test_what_the_run_has_read_and_what_must_be_checked_first_stop_a_post(m):
         deal,
     )
     with m.tx() as conn:
-        from session_svc.send_gate import room_modes
+        from session_svc.verification.send_gate import room_modes
 
         assert room_modes(conn, deal)["effective"] == "required"
     out = m.ask(task, POST, args)
@@ -507,7 +507,7 @@ def test_others_here_learn_nothing_and_limits_and_switches_hold(m):
         m.f.sql("update feature_flag set default_enabled = false where feature_key = %s", key)
         try:
             with m.tx() as conn:
-                from session_svc.features import ensure_feature_catalog
+                from session_svc.features.features import ensure_feature_catalog
 
                 ensure_feature_catalog(conn)
             m.f.sql("update feature_flag set default_enabled = false where feature_key = %s", key)
@@ -1010,7 +1010,8 @@ def test_one_call_makes_one_thing(m):
     ],
 )
 def test_making_one_by_hand_scans_it_before_looking_at_access(m, monkeypatch, path, doc):
-    from session_svc import diagrams_api, scenarios_api
+    from session_svc.calculators import scenarios_api
+    from session_svc.diagrams import diagrams_api
 
     api = scenarios_api if path == "scenarios" else diagrams_api
     monkeypatch.setattr(api, "_division_upload_labels", lambda _conn, _space: [m.label])

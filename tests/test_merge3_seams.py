@@ -221,7 +221,7 @@ def test_share_of_thread_reply_carries_thread_root_labels_and_verification_mode(
 
     with _db().tx() as conn:
         conn.execute("update message set label_ids = '{}' where message_id = %s", (reply_id,))
-    from session_svc.jobs import run_job
+    from session_svc.automation.jobs import run_job
 
     _ok(s.post(f"/v1/messages/{reply_id}/verification", json={"principal_id": w["ada"]}))
     run_job(_db(), "verify-run")
@@ -476,7 +476,7 @@ def test_scenario_workbook_download_respects_thread_labels_removal_and_audit_red
 
 def test_mention_already_read_before_event_drain_does_not_resurrect_unread(apps):
     """If a user marks a room read before notification-events drains a mention, it stays read."""
-    from session_svc.jobs import run_job
+    from session_svc.automation.jobs import run_job
 
     w = _setup_world(apps)
     s = w["s"]

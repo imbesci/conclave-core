@@ -78,7 +78,7 @@ def test_launch_queue_preserves_originating_trace_across_poll_claim(apps, cf):
     from conclave_db import set_tx_trace_context
     from conclave_telemetry import with_extracted_context
     from session_svc.app import db
-    from session_svc.launches import enqueue_run
+    from session_svc.tasks.launches import enqueue_run
 
     s = apps["session"]
 
@@ -128,7 +128,7 @@ def test_launch_queue_preserves_originating_trace_across_poll_claim(apps, cf):
 
 def test_idle_periodic_job_and_poll_endpoints_emit_zero_spans(apps):
     from session_svc.app import db
-    from session_svc.jobs import periodic, run_job
+    from session_svc.automation.jobs import periodic, run_job
 
     @periodic("obs-idle-test-job", seconds=60)
     def _noop(conn):

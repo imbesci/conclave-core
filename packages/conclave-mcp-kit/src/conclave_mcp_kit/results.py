@@ -6,8 +6,8 @@ from typing import Any
 from conclave_contracts import CONCLAVE_META_KEY, ToolResultMeta
 from mcp.types import CallToolResult, TextContent
 
-from .core_client import CoreClient
-from .guard import Call
+from conclave_mcp_kit.core_client import CoreClient
+from conclave_mcp_kit.guard import Call
 
 
 async def labeled_result(

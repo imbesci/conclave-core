@@ -42,7 +42,7 @@ from opentelemetry.sdk.trace.sampling import ALWAYS_ON, ParentBased, Sampler, Tr
 from opentelemetry.trace import SpanKind, Status, StatusCode
 from opentelemetry.trace.propagation.tracecontext import TraceContextTextMapPropagator
 
-from .logging import (
+from conclave_telemetry.logging import (
     SAFE_DOMAIN_KEYS,
     configure_logging,
     domain_context,

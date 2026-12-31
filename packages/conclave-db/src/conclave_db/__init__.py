@@ -1,6 +1,6 @@
-from .db import Database, after_commit, connect_url, set_tx_trace_context
-from .migrate import apply_migrations
-from .service_auth import ServiceAuth, ServiceIdentity
+from conclave_db.db import Database, after_commit, connect_url, set_tx_trace_context
+from conclave_db.migrate import apply_migrations
+from conclave_db.service_auth import ServiceAuth, ServiceIdentity
 
 __all__ = [
     "Database",

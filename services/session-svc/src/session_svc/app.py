@@ -15,62 +15,12 @@ from conclave_db.db import IamConnection
 from conclave_service import create_app
 from fastapi.responses import JSONResponse
 
-from .access_watch import watch
-from .agent_tools_api import build_agent_tools_router
-from .approvals_api import _decide_approval_in_tx, build_approvals_router
-from .artifacts_api import build_artifacts_router
-from .audit import build_audit_router
-from .bridge import build_bridge_router
-from .calculator_library_api import build_calculator_library_router
-from .citations_api import build_citations_router
-from .compliance import build_compliance_router
-from .config_api import build_config_router
-from .diagrams_api import build_diagrams_router
-from .diffs import build_diffs_router
-from .digest_api import build_digest_router
-from .event_bus import build_event_bus_router
-from .events import build_events_router
-from .features_api import build_features_router
-from .file_sources_api import build_file_sources_router
-from .file_text import build_file_text_router
-from .grids_api import build_grids_router
-from .helpers import _ensure_personal_space, _rescope_principal_spaces, _space
-from .jobs import JobLoop
-from .launches import build_launches_router
-from .live import hub
-from .memory_api import build_memory_router
-from .memory_history_api import build_memory_history_router
-from .messages_api import build_messages_router
-from .monitors_api import build_monitors_router
-from .notifications_api import build_notifications_router
-from .page_items import build_page_items_router
-from .pages_api import build_pages_router
-from .platform_actions import build_platform_actions_router
-from .platform_making import build_platform_making_router
-from .platform_read_tools import build_platform_read_tools_router
-from .platform_tools import build_platform_tools_router
-from .preferences_api import build_preferences_router
-from .principals_api import build_principals_router
-from .promote_api import build_promote_router
-from .questions_api import build_questions_router
-from .realtime_api import build_realtime_router
-from .reviews_api import build_reviews_router
-from .room_closing import build_room_closing_router
-from .room_files import build_room_files_router
-from .runs_api import build_runs_router
-from .sandbox_api import build_sandbox_router
-from .scenarios_api import build_scenarios_router
-from .scheduler import build_scheduler_router
-from .scim import build_scim_router
-from .search_api import build_search_router
-from .skills import build_skills_router
-from .slide_packs_api import build_slide_packs_router
-from .spaces_api import build_spaces_router
-from .spend import build_spend_router
-from .supervised import build_supervised_router
-from .tasks_api import _create_task_in_tx, _post_task_message_in_tx, build_tasks_router
-from .team_boards import build_team_boards_router
-from .tool_approvals import (
+from session_svc.access.live_access_watch import watch
+from session_svc.agents.agent_tools_api import build_agent_tools_router
+from session_svc.agents.skills import build_skills_router
+from session_svc.agents.tool_catalog import build_tool_catalog_router
+from session_svc.approvals.approvals_api import _decide_approval_in_tx, build_approvals_router
+from session_svc.approvals.tool_approvals import (
     CURRENT_APPROVAL_ID,
     CURRENT_CALL_ID,
     CURRENT_CONSUMED_APPROVALS,
@@ -79,13 +29,63 @@ from .tool_approvals import (
     CURRENT_REQUEST_SCOPE,
     build_tool_approvals_router,
 )
-from .tool_catalog import build_tool_catalog_router
-from .uploads import build_uploads_router
-from .verification_api import build_verification_router
-from .widget_making import build_widget_making_router
-from .widget_shares import build_widget_shares_router
-from .widgets_api import build_widgets_router
-from .workflows_api import build_workflows_router
+from session_svc.automation.event_bus import build_event_bus_router
+from session_svc.automation.events import build_events_router
+from session_svc.automation.jobs import JobLoop
+from session_svc.automation.scheduler import build_scheduler_router
+from session_svc.automation.workflows_api import build_workflows_router
+from session_svc.calculators.library_api import build_calculator_library_router
+from session_svc.calculators.scenarios_api import build_scenarios_router
+from session_svc.config.config_api import build_config_router
+from session_svc.diagrams.diagrams_api import build_diagrams_router
+from session_svc.documents.artifacts_api import build_artifacts_router
+from session_svc.documents.diffs import build_diffs_router
+from session_svc.documents.reviews_api import build_reviews_router
+from session_svc.documents.slide_packs_api import build_slide_packs_router
+from session_svc.features.features_api import build_features_router
+from session_svc.files.file_sources_api import build_file_sources_router
+from session_svc.files.file_text import build_file_text_router
+from session_svc.files.room_files import build_room_files_router
+from session_svc.files.uploads import build_uploads_router
+from session_svc.governance.audit import build_audit_router
+from session_svc.governance.compliance import build_compliance_router
+from session_svc.grids.grids_api import build_grids_router
+from session_svc.identity.preferences_api import build_preferences_router
+from session_svc.identity.principals_api import build_principals_router
+from session_svc.identity.scim import build_scim_router
+from session_svc.live.hub import hub
+from session_svc.live.realtime_api import build_realtime_router
+from session_svc.memory.memory_api import build_memory_router
+from session_svc.messages.history_api import build_memory_history_router
+from session_svc.messages.messages_api import build_messages_router
+from session_svc.monitors.monitors_api import build_monitors_router
+from session_svc.notifications.digest_api import build_digest_router
+from session_svc.notifications.notifications_api import build_notifications_router
+from session_svc.pages.pages_api import build_pages_router
+from session_svc.pages.saved_items import build_page_items_router
+from session_svc.platform_tools.actions import build_platform_actions_router
+from session_svc.platform_tools.making import build_platform_making_router
+from session_svc.platform_tools.reading import build_platform_read_tools_router
+from session_svc.platform_tools.task_access import build_platform_tools_router
+from session_svc.questions.questions_api import build_questions_router
+from session_svc.search.search_api import build_search_router
+from session_svc.spaces.membership import _ensure_personal_space, _rescope_principal_spaces, _space
+from session_svc.spaces.promote_api import build_promote_router
+from session_svc.spaces.room_closing import build_room_closing_router
+from session_svc.spaces.spaces_api import build_spaces_router
+from session_svc.tasks.launches import build_launches_router
+from session_svc.tasks.runs_api import build_runs_router
+from session_svc.tasks.sandbox_api import build_sandbox_router
+from session_svc.tasks.spend import build_spend_router
+from session_svc.tasks.supervised import build_supervised_router
+from session_svc.tasks.tasks_api import _create_task_in_tx, _post_task_message_in_tx, build_tasks_router
+from session_svc.teams.bridge import build_bridge_router
+from session_svc.verification.citations_api import build_citations_router
+from session_svc.verification.verification_api import build_verification_router
+from session_svc.widgets.making import build_widget_making_router
+from session_svc.widgets.sharing import build_widget_shares_router
+from session_svc.widgets.team_boards import build_team_boards_router
+from session_svc.widgets.widgets_api import build_widgets_router
 
 
 @asynccontextmanager

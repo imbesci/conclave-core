@@ -123,7 +123,7 @@ def test_a_workflow_is_saved_turned_off_and_its_schedule_does_nothing(m):
         "update workflow_trigger set next_run_at = now() - interval '1 minute' where workflow_id = %s",
         item(made),
     )
-    from session_svc.event_bus import dispatch_event_bus
+    from session_svc.automation.event_bus import dispatch_event_bus
 
     with m.tx() as conn:
         dispatch_event_bus(conn)
@@ -157,7 +157,7 @@ def test_a_draft_that_is_edited_is_still_a_draft_until_it_is_turned_on(m):
 
 
 def test_each_run_gets_a_new_session_named_after_the_workflow(m):
-    from session_svc.event_bus import dispatch_event_bus
+    from session_svc.automation.event_bus import dispatch_event_bus
 
     task = m.run()
     flow = item(m.save(task, FLOW))
@@ -211,7 +211,7 @@ def test_each_run_gets_a_new_session_named_after_the_workflow(m):
 
 
 def test_another_workflow_of_theirs_still_hears_that_a_run_finished(m):
-    from session_svc.event_bus import _pass_over_events, dispatch_event_bus
+    from session_svc.automation.event_bus import _pass_over_events, dispatch_event_bus
 
     ivy = m.id("ivy")
     make = lambda name, triggers: ok(
@@ -488,7 +488,7 @@ def test_who_may_no_longer_read_the_source_no_longer_has_the_draft(m):
         m.f.sql("update task set scope = array['skills.load'] where task_id = %s", run)
         ok(m.s.post(f"/v1/tasks/{run}/skills/load", json={"skill_id": skill}), 404)
         m.done(run)
-        from session_svc.event_bus import dispatch_event_bus
+        from session_svc.automation.event_bus import dispatch_event_bus
 
         m.f.sql(
             "update workflow_trigger set next_run_at = now() - interval '1 minute' where workflow_id = %s",

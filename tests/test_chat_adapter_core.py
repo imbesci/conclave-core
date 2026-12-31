@@ -613,8 +613,8 @@ def test_outside_decisions_fail_closed_without_opted_in_policy_and_on_legacy_bri
     """Outside-app approval decisions require channel enabled, allow_decisions=true, and every governing policy opted in, on both chat and legacy bridge routes."""
     import time
 
-    from session_svc.bridge import sign_bridge_payload
-    from session_svc.chat_api import load_approval, outside_block
+    from session_svc.teams.bridge import sign_bridge_payload
+    from session_svc.teams.chat_api import load_approval, outside_block
 
     admin = c.admin()
     with c.tx() as conn:

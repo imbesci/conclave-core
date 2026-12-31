@@ -7,7 +7,7 @@ import json
 
 import pytest
 from conftest import CoreFactory, ok
-from session_svc import diagram_model as dm
+from session_svc.diagrams import model as dm
 
 
 def test_compile_semantic_spec_auto_layout_magnetic_arrows_frames_and_indices():
@@ -262,8 +262,8 @@ def test_reconcile_elements_excalidraw_tie_break_order_independence_version_clam
 
 def test_reserved_connector_id_and_pointer_sanitization_c3_m16(apps):
     """M16: 'diagrams' is reserved; C3: malformed pointers never raise in sanitize_pointer or DiagramLiveHub."""
-    from session_svc import config_common
-    from session_svc.diagram_live import DiagramLiveHub, sanitize_pointer
+    from session_svc.config import common as config_common
+    from session_svc.diagrams.live_editing import DiagramLiveHub, sanitize_pointer
 
     assert "diagrams" in config_common._RESERVED_CONNECTOR_IDS
     for bad_ptr in (
@@ -358,7 +358,7 @@ def _read_first_sse(client, url: str, params: dict) -> dict:
 
 def test_diagram_live_stream_delivers_out_of_order_events_n4(apps, world):
     """N4: Out-of-order cross-pod events (`seq+2` arriving before `seq+1`) must both be delivered, never dropped."""
-    from session_svc.diagram_live import DiagramLiveHub, diagram_hub
+    from session_svc.diagrams.live_editing import DiagramLiveHub, diagram_hub
 
     s = apps["session"]
     v1 = s.post(
@@ -686,7 +686,7 @@ def test_c1_c2_m3_m6_l7_l11_live_isolation_laundering_prevention_and_opaque_conf
 
 def test_agent_tools_shared_pg_live_merge_m1_list_taint_and_m6_series_resolution(cf, world):
     """Verifies H3 (shared PG live state survives pod/hub wipe), M1 (diagrams.list taint), M6 (series_id resolves to latest)."""
-    from session_svc.diagram_live import diagram_hub
+    from session_svc.diagrams.live_editing import diagram_hub
 
     s = cf.s
     task1_id = cf.task(world["solo"], world["ana"], role=world["role"])["task_id"]

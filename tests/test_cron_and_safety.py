@@ -38,7 +38,7 @@ import pytest
     ],
 )
 def test_cron_edge_cases(expr: str, tz: str, after: datetime, expected: datetime):
-    from session_svc.cron import next_cron_time, validate_cron
+    from session_svc.automation.cron import next_cron_time, validate_cron
 
     validate_cron(expr)
     got = next_cron_time(expr, tz, after=after)

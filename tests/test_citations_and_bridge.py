@@ -188,7 +188,7 @@ def test_click_to_verify_citation_drawer_live_recheck_and_epoch_gates(apps, f5_w
 
 
 def test_teams_channel_bridge_cards_hmac_and_multistage_approvals(apps, f5_world):
-    from session_svc.bridge import sign_bridge_payload
+    from session_svc.teams.bridge import sign_bridge_payload
 
     f, s = f5_world["f"], apps["session"]
     div, priv, cr_lbl = f5_world["div_space"], f5_world["priv_space"], f5_world["cr_lbl"]

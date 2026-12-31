@@ -4,7 +4,7 @@ JSON Schemas generated from these models live in ``schemas/`` so the TypeScript 
 validate the same shapes. Regenerate with ``uv run python packages/conclave-contracts/scripts/export_schemas.py``.
 """
 
-from .models import (
+from conclave_contracts.models import (
     CHILD_DENIED_TOOLS,
     AgentDefinition,
     ArtifactRecord,

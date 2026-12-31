@@ -41,7 +41,7 @@ from conclave_service import AppCaller, create_app
 from conclave_telemetry import bind_log_context, log_event
 from fastapi import HTTPException
 
-from .signer import make_signer
+from broker_svc.signer import make_signer
 
 log = logging.getLogger("conclave.broker")
 app = create_app("broker-svc", ready=lambda: db.check())

@@ -19,7 +19,7 @@ def connect(**kw):
 
 @pytest.fixture()
 def world(cf):
-    from session_svc.access_watch import AccessWatch
+    from session_svc.access.live_access_watch import AccessWatch
 
     group = cf.group("team")
     ann, bob = (
@@ -128,7 +128,7 @@ def test_a_change_that_is_saved_after_a_later_one_was_read_is_not_missed(world):
 
 
 def test_streams_ask_for_themselves_when_nobody_tells_them(world, monkeypatch):
-    from session_svc import access_watch
+    from session_svc.access import live_access_watch as access_watch
 
     watch, now = world["watch"], time.monotonic()
     monkeypatch.setattr(access_watch, "FRESH_SECONDS", -1)
@@ -142,8 +142,8 @@ def test_streams_ask_for_themselves_when_nobody_tells_them(world, monkeypatch):
 @pytest.fixture()
 def running(cf):
     """The watcher and the listener of a running service."""
-    from session_svc.access_watch import watch
-    from session_svc.live import hub
+    from session_svc.access.live_access_watch import watch
+    from session_svc.live.hub import hub
 
     was = hub._pg_stop
     watch.start(lambda: connect(autocommit=True))
@@ -188,7 +188,7 @@ def listen(build, path, act, until, seconds=8.0, **kw):
 def test_an_open_room_closes_within_two_seconds_of_losing_access_and_asks_nothing_before(
     world, running, monkeypatch
 ):
-    from session_svc import realtime_api
+    from session_svc.live import realtime_api
 
     looks, real = [], realtime_api.room_scope
     monkeypatch.setattr(
@@ -213,7 +213,7 @@ def test_an_open_room_closes_within_two_seconds_of_losing_access_and_asks_nothin
 
 
 def test_an_open_room_is_loaded_again_when_its_viewer_may_see_more_of_it(world, running):
-    from session_svc import realtime_api
+    from session_svc.live import realtime_api
 
     cf = world["cf"]
     more = cf.group("more")
@@ -230,7 +230,7 @@ def test_an_open_room_is_loaded_again_when_its_viewer_may_see_more_of_it(world, 
 
 
 def test_something_with_a_label_newer_than_the_last_check_is_held_back_only_for_a_moment(world, running):
-    from session_svc import realtime_api
+    from session_svc.live import realtime_api
 
     cf = world["cf"]
 
@@ -258,7 +258,7 @@ def test_something_with_a_label_newer_than_the_last_check_is_held_back_only_for_
 
 
 def test_the_list_of_rooms_is_told_when_a_run_starts_and_ends(world, running):
-    from session_svc.notifications_api import build_notifications_router
+    from session_svc.notifications.notifications_api import build_notifications_router
 
     cf, path = world["cf"], "/v1/me/live-stream"
     task = {}
@@ -280,7 +280,7 @@ def test_the_list_of_rooms_is_told_when_a_run_starts_and_ends(world, running):
 
 
 def test_an_approval_that_ran_out_is_told_as_something_pending(world, running):
-    from session_svc.notifications_api import build_notifications_router
+    from session_svc.notifications.notifications_api import build_notifications_router
 
     cf = world["cf"]
     task = cf.task(world["room"], world["ann"])["task_id"]
@@ -306,7 +306,7 @@ def test_a_run_in_a_thread_somebody_may_not_see_is_not_told(world, running):
     cf.sql("insert into principal_group values (%s, %s)", world["ann"], secret)
     root = cf.message(world["room"], world["ann"], "root")["message_id"]
     cf.sql("update message set label_ids = %s where message_id = %s", [cf.label(all_of=[secret])], root)
-    from session_svc.notifications_api import build_notifications_router
+    from session_svc.notifications.notifications_api import build_notifications_router
 
     with pytest.raises(TimeoutError):
         listen(
@@ -336,7 +336,7 @@ def notify_run(cf, world, root) -> None:
 
 
 def test_a_page_that_reports_less_often_is_shown_as_present_for_longer(world):
-    from session_svc.live import hub
+    from session_svc.live.hub import hub
 
     s, room, t = world["cf"].s, world["room"], time.monotonic()
     path = f"/v1/spaces/{room}/presence"
@@ -348,7 +348,7 @@ def test_a_page_that_reports_less_often_is_shown_as_present_for_longer(world):
 
 
 def test_old_rows_are_cleared(world):
-    from session_svc.access_watch import _prune
+    from session_svc.access.live_access_watch import _prune
 
     world["cf"].sql(
         "insert into access_change (principal_id, created_at) values ('old', now() - interval '2 hours')"

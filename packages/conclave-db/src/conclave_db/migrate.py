@@ -8,7 +8,7 @@ from urllib.parse import urlparse
 import psycopg
 from psycopg import sql
 
-from .db import IamConnection
+from conclave_db.db import IamConnection
 
 _DB_NAME_RE = re.compile(r"^[a-zA-Z_][a-zA-Z0-9_-]{0,62}$")
 

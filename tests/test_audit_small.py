@@ -24,14 +24,14 @@ import pytest
     ],
 )
 def test_file_names_keep_their_letters(apps, given, kept):
-    from session_svc.stored_files import clean_name
+    from session_svc.files.stored_files import clean_name
 
     assert clean_name(given) == kept
 
 
 @pytest.mark.parametrize("letter", ["a", "ü", "契"])
 def test_a_long_name_keeps_its_extension(apps, letter):
-    from session_svc.stored_files import MAX_NAME_BYTES, MAX_NAME_CHARS, clean_name
+    from session_svc.files.stored_files import MAX_NAME_BYTES, MAX_NAME_CHARS, clean_name
 
     name = clean_name(letter * 400 + ".xlsx")
     assert name.endswith(f"{letter}.xlsx")
@@ -199,7 +199,7 @@ def test_an_approval_waiting_for_someone_is_never_hidden_by_other_peoples(apps):
 
 
 def test_old_notifications_go_even_when_nobody_read_them(apps):
-    from session_svc.notify_delivery import prune
+    from session_svc.notifications.delivery import prune
 
     s = apps["session"]
     ann = _person(s, "Ann")
@@ -219,7 +219,7 @@ def test_old_notifications_go_even_when_nobody_read_them(apps):
 
 @pytest.mark.parametrize("purpose", ["chat", "unstarted"])
 def test_a_queued_run_needs_a_purpose_of_its_own(apps, purpose):
-    from session_svc.launches import enqueue_run
+    from session_svc.tasks.launches import enqueue_run
 
     with _tx() as conn, pytest.raises(ValueError, match="purpose"):
         enqueue_run(

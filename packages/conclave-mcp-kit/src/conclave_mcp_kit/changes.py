@@ -14,8 +14,8 @@ from typing import Any
 from conclave_telemetry import start_span, suppress_tracing
 from psycopg import sql
 
-from .core_client import CoreClient
-from .stores import connect
+from conclave_mcp_kit.core_client import CoreClient
+from conclave_mcp_kit.stores import connect
 
 PRUNE_SECONDS = 3600.0
 

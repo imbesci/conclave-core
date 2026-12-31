@@ -800,7 +800,7 @@ def test_calculators_saved_with_whole_percent_table_keys_can_still_be_used_but_n
     assert not checked["valid"] and "write 0.15 for 15%" in checked["problems"][0]
 
     with monkeypatch.context() as before:
-        before.setattr("session_svc.scenario_model._table_keys", lambda *_: None)
+        before.setattr("session_svc.calculators.model._table_keys", lambda *_: None)
         cid = ok(_create_calc(s, "ana", "tiered-carry", doc), 201)["calc_id"]
     room = ok(
         s.post(

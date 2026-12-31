@@ -50,7 +50,7 @@ class World:
 
     def job(self, name: str):
         from session_svc.app import db
-        from session_svc.jobs import run_job
+        from session_svc.automation.jobs import run_job
 
         return run_job(db, name)
 
@@ -117,7 +117,7 @@ def test_mentions_reach_only_people_who_can_open_the_message(w):
 
 
 def test_names_are_matched_as_whole_words_and_the_longest_wins():
-    from session_svc.notify_events import mentioned
+    from session_svc.notifications.event_notices import mentioned
 
     people = [
         {"principal_id": "ben", "display_name": "Ben"},
@@ -263,7 +263,7 @@ def test_an_approval_tells_who_can_decide_it_and_settles_for_everyone_else(w):
 
 
 def test_chat_completions_use_room_unread_dots_and_only_unwatched_failures_notify(w):
-    from session_svc.live import hub
+    from session_svc.live.hub import hub
 
     def finish(answer: str = "Done", thread_root_id: str | None = None, **kw) -> str:
         t = w.task(w.ada, thread_root_id=thread_root_id)
@@ -319,7 +319,7 @@ def test_chat_completions_use_room_unread_dots_and_only_unwatched_failures_notif
 
 
 def test_one_bad_event_does_not_stop_the_rest(w, monkeypatch):
-    from session_svc import notify_events
+    from session_svc.notifications import event_notices as notify_events
 
     real = notify_events._HANDLERS["message.posted"]
     bad = w.say(w.ada, f"@{w.ben} one")
@@ -406,14 +406,14 @@ def test_counting_two_hundred_rooms_is_one_quick_query(w):
             (w.ada, rooms),
         )
         conn.execute("analyze message")
-    from session_svc.read_state import CAP
+    from session_svc.spaces.read_state import CAP
 
     out = ok(w.s.get("/v1/unread", params={"principal_id": w.ben}))
     assert [r["unread"] for r in out["rooms"] if r["space_id"] in rooms] == [CAP] * 25
 
 
 def test_the_list_pages_filters_clears_and_marks_all(w):
-    from session_svc.notify import notify
+    from session_svc.notifications.notify import notify
 
     with w.tx() as conn:
         for i in range(7):
@@ -444,7 +444,7 @@ def test_the_list_pages_filters_clears_and_marks_all(w):
 
 
 def test_quiet_hours_cross_midnight_and_follow_the_persons_clock():
-    from session_svc.notify_prefs import quiet_until
+    from session_svc.notifications.preferences import quiet_until
 
     pref = {
         "quiet_enabled": True,
@@ -463,7 +463,7 @@ def test_quiet_hours_cross_midnight_and_follow_the_persons_clock():
 
 
 def test_the_brief_keeps_its_wall_clock_time_across_clock_changes():
-    from session_svc.notify_prefs import next_brief
+    from session_svc.notifications.preferences import next_brief
 
     ny = ZoneInfo("America/New_York")
     pref = {
@@ -565,7 +565,7 @@ def push(w, monkeypatch):
 
         def go(self) -> list[dict]:
             """Everything due goes out; returns what the browser would show."""
-            from session_svc.notify_delivery import wait_for_sends
+            from session_svc.notifications.delivery import wait_for_sends
 
             self.seen.clear()
             w.settle()
@@ -600,7 +600,7 @@ def push(w, monkeypatch):
 
 
 def _alert(w, who: str, title: str = "Headroom fell", **kw) -> None:
-    from session_svc.notify import notify
+    from session_svc.notifications.notify import notify
 
     with w.tx() as conn:
         assert notify(
@@ -631,7 +631,7 @@ def test_push_is_encrypted_sent_once_and_carries_no_content(w, push):
     )
     assert push.go() == []
 
-    from session_svc.notify_delivery import claim
+    from session_svc.notifications.delivery import claim
 
     for i in range(3):
         _alert(w, w.ben, title=f"a{i}")
@@ -666,7 +666,7 @@ def test_push_retries_with_back_off_and_forgets_dead_browsers(w, push):
 
 
 def test_a_sender_that_died_is_taken_over_and_its_late_answer_ignored(w, push):
-    from session_svc.notify_delivery import claim, record_result
+    from session_svc.notifications.delivery import claim, record_result
 
     ok(push.subscribe(w.ben))
     _alert(w, w.ben)
@@ -762,7 +762,7 @@ def test_quiet_hours_hold_back_and_then_gather(w, push):
         "time_zone": "UTC",
     }
     w.prefs(w.ben, channels={"other": {"push": True}}, **window)
-    from session_svc.notify import notify
+    from session_svc.notifications.notify import notify
 
     with w.tx() as conn:
         for i in range(5):
@@ -777,7 +777,7 @@ def test_quiet_hours_hold_back_and_then_gather(w, push):
 
 
 def test_push_addresses_are_limited_to_real_push_services():
-    from session_svc.webpush import endpoint_ok
+    from session_svc.notifications.webpush import endpoint_ok
 
     assert endpoint_ok("https://fcm.googleapis.com/fcm/send/abc") and endpoint_ok(
         "https://web.push.apple.com/abc"
@@ -797,7 +797,7 @@ def test_push_addresses_are_limited_to_real_push_services():
 def test_encryption_matches_the_published_example():
     """RFC 8291, appendix A."""
     from cryptography.hazmat.primitives.asymmetric import ec
-    from session_svc.webpush import _unb64, encrypt
+    from session_svc.notifications.webpush import _unb64, encrypt
 
     key = ec.derive_private_key(
         int.from_bytes(_unb64("yfWPiYE-n46HLnH0KqZOF1fJJU3MYrct3AELtAQ-oRw"), "big"), ec.SECP256R1()
@@ -817,7 +817,7 @@ def test_encryption_matches_the_published_example():
 
 @pytest.fixture()
 def mailbox(monkeypatch):
-    from session_svc import mailer
+    from session_svc.notifications import mailer
 
     sent: list = []
 
@@ -848,7 +848,7 @@ def mailbox(monkeypatch):
 
 
 def _mail(w, mailbox) -> list:
-    from session_svc.notify_delivery import wait_for_sends
+    from session_svc.notifications.delivery import wait_for_sends
 
     mailbox.clear()
     w.settle()
@@ -876,7 +876,7 @@ def test_email_has_both_parts_working_links_and_one_click_unsubscribe(w, mailbox
 
 
 def test_mail_goes_only_to_the_firms_own_domain(monkeypatch):
-    from session_svc.mailer import address_of
+    from session_svc.notifications.mailer import address_of
 
     monkeypatch.setenv("CONCLAVE_EMAIL_DOMAIN", "firm.example")
     assert address_of({"principal_id": "ben", "upn": None}) == "ben@firm.example"
@@ -920,7 +920,7 @@ def test_the_brief_shows_only_what_the_person_can_open_now(w):
 
 def test_the_brief_lists_schedules_and_monitors(w):
     from conclave_policy import viewer_permitted
-    from session_svc.brief import _SECTIONS, Reader, cron_times
+    from session_svc.notifications.morning_brief import _SECTIONS, Reader, cron_times
 
     ny = ZoneInfo("America/New_York")
     day = datetime(2026, 3, 9, 0, 0, tzinfo=ny)
@@ -1018,7 +1018,7 @@ def test_the_personal_stream_says_what_changed_and_never_what_it_says(w):
     import asyncio
 
     from session_svc.app import db
-    from session_svc.notifications_api import build_notifications_router
+    from session_svc.notifications.notifications_api import build_notifications_router
 
     endpoint = next(
         r.endpoint
@@ -1049,9 +1049,9 @@ def test_the_personal_stream_says_what_changed_and_never_what_it_says(w):
 
 def test_notifications_always_enforce_labels_and_hide_revoked_approval_deciders(w):
     """Access H8: labels are enforced regardless of safe_title, and approval.waiting is hidden & not sent once the person can no longer decide it."""
-    from session_svc import notify_delivery as nd
-    from session_svc import notify_events as ne
-    from session_svc.notify import notify
+    from session_svc.notifications import delivery as nd
+    from session_svc.notifications import event_notices as ne
+    from session_svc.notifications.notify import notify
 
     comp = w.f.principal("comp", "ExComp", is_compliance=True)
     w.f.role(comp, "compliance_admin")
@@ -1131,9 +1131,9 @@ def test_notifications_always_enforce_labels_and_hide_revoked_approval_deciders(
 
 def test_brief_hides_restricted_grid_columns_personal_titles_and_inactive_users(w):
     """Access H5.4, M2, L2: brief._grids enforces grid_column & artifact labels, personal workspace auto-titles never leave the app, and send_briefs skips inactive users."""
-    from session_svc.brief import build_brief, outside_brief
-    from session_svc.notify import notify
-    from session_svc.notify_delivery import outside_message
+    from session_svc.notifications.delivery import outside_message
+    from session_svc.notifications.morning_brief import build_brief, outside_brief
+    from session_svc.notifications.notify import notify
 
     art_pub = w.f.upload(w.room, w.ada, f"gp_{w.tag}.txt", kind="text", text="Public")
     grid_id = ok(
@@ -1231,8 +1231,8 @@ def test_brief_hides_restricted_grid_columns_personal_titles_and_inactive_users(
 
 def test_grouped_alerts_never_swallow_second_breach_or_overwrite_first(w, mailbox):
     """Correctness 4: distinct alerts stay readable and reach external channels; non-alert grouping never swallows updates after fan-out."""
-    from session_svc import notify as notify_mod
-    from session_svc import notify_delivery
+    from session_svc.notifications import delivery as notify_delivery
+    from session_svc.notifications import notify as notify_mod
 
     w.prefs(w.ada, channels={"alerts": {"email": True}, "replies": {"email": True}})
     group_key = f"monitor-alert:mon_{w.tag}"
@@ -1292,8 +1292,8 @@ def test_grouped_alerts_never_swallow_second_breach_or_overwrite_first(w, mailbo
 
 def test_outbox_gather_recovers_after_failure_or_crash_checks_siblings_and_keeps_approval_buttons(w, mailbox):
     """Correctness 5: gathered siblings survive transient failures and worker crashes without duplicates, pass all per-notification checks, and never fold approvals."""
-    from session_svc import notify as notify_mod
-    from session_svc import notify_delivery
+    from session_svc.notifications import delivery as notify_delivery
+    from session_svc.notifications import notify as notify_mod
 
     w.prefs(w.ada, channels={"mentions": {"email": True}, "approvals": {"email": True}})
     due_for = lambda conn, who: conn.execute(
@@ -1453,7 +1453,7 @@ def test_actioning_tool_approval_marks_notification_read_synchronously(w):
 
 def test_actioning_feature_approval_marks_notifications_read_and_clears_indicators(w):
     """Feature approval requests settle & mark read on approve, stage-advance, decline, cancel, expire, and hide stale/revoked rows."""
-    from session_svc import notify_delivery as nd
+    from session_svc.notifications import delivery as nd
 
     sup = w.f.principal("fsup", "Feature Super")
     owner1 = w.f.principal("fown1", "Owner One")
@@ -1647,7 +1647,7 @@ def test_actioning_feature_approval_marks_notifications_read_and_clears_indicato
 
 def test_actioning_calculator_promotion_marks_notifications_read_and_clears_indicators(w):
     """Calculator promotion approvals settle & mark read on stage-advance, approve, decline, cancel, expire, and self-approve."""
-    from session_svc import notify_delivery as nd
+    from session_svc.notifications import delivery as nd
 
     plat = w.f.principal("cplat", "Calc Plat")
     apr1 = w.f.principal("capr1", "Calc Approver 1")
@@ -1896,7 +1896,7 @@ def test_actioning_calculator_promotion_marks_notifications_read_and_clears_indi
 
 def test_resuming_or_deleting_monitor_settles_attention_notification(w):
     """Resuming or deleting a paused monitor marks its monitor.attention notification read & settled immediately."""
-    from session_svc import monitor_checks
+    from session_svc.monitors import checks as monitor_checks
 
     mon = ok(
         w.s.post(
@@ -1938,8 +1938,8 @@ def test_resuming_or_deleting_monitor_settles_attention_notification(w):
 
 def test_monitor_attention_settles_on_pause_edit_recovery_and_never_merges_settled_group(w):
     """M1 + L3: attention state settles on user pause, edit, and clean recovery; settled rows never absorb new failures."""
-    from session_svc import monitor_checks
-    from session_svc.monitor_checks import Outcome
+    from session_svc.monitors import checks as monitor_checks
+    from session_svc.monitors.checks import Outcome
 
     def make_mon(name: str) -> str:
         return ok(
@@ -2091,7 +2091,7 @@ def test_monitor_attention_settles_on_pause_edit_recovery_and_never_merges_settl
 
 def test_reopened_approval_notifies_approver_again_and_counts_approval_notifications(w):
     """M2 + M4: reopening an approved outbound approval re-notifies the approver; /v1/unread splits approval_notifications."""
-    from session_svc import send_gate
+    from session_svc.verification import send_gate
 
     task_id = w.task(w.ada)
     aid = _approval(w, task_id, key=f"reopen-{w.tag}")

@@ -52,7 +52,7 @@ def _perms(s, who):
 
 
 def test_catalog_and_built_in_roles_agree(core):
-    from session_svc.permissions import BY_ID
+    from session_svc.access.permissions import BY_ID
 
     roles = {r["role_id"]: r for r in _sql("select * from access_role where built_in")}
     assert set(roles) == {"super_admin", "platform_admin", "compliance_admin", "division_admin"}
@@ -209,7 +209,7 @@ def test_the_list_says_what_the_viewer_can_do(core):
 
 
 def test_the_first_super_admin_is_named_by_the_operator(core, monkeypatch):
-    from session_svc.access_roles_api import give_first_super_admin
+    from session_svc.access.roles_api import give_first_super_admin
 
     def run():
         with psycopg.connect(

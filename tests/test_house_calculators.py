@@ -6,8 +6,8 @@ import time
 
 import pytest
 from conftest import CoreFactory, ok
-from session_svc import house_calculators as house
-from session_svc import scenario_model as sm
+from session_svc.calculators import house_calculators as house
+from session_svc.calculators import model as sm
 
 P = "hc_"
 

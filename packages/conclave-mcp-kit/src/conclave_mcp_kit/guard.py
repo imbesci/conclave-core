@@ -12,8 +12,8 @@ import httpx
 from conclave_contracts import EpochInfo, TaskTokenClaims, tool_matches
 from conclave_telemetry import bind_log_context
 
-from .auth import current_claims
-from .core_client import CoreClient
+from conclave_mcp_kit.auth import current_claims
+from conclave_mcp_kit.core_client import CoreClient
 
 
 def _mcp_args_digest(obj: dict[str, Any]) -> str:
@@ -75,7 +75,7 @@ class Guard:
             raise PermissionError(f"this token does not allow {full}")
 
         if claims.args_digest:
-            from .server import CURRENT_MCP_TOOL_ARGS
+            from conclave_mcp_kit.server import CURRENT_MCP_TOOL_ARGS
 
             raw_args = args if args is not None else CURRENT_MCP_TOOL_ARGS.get()
             if not isinstance(raw_args, dict):

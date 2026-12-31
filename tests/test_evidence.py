@@ -6,7 +6,7 @@ from decimal import Decimal
 
 import pytest
 from conclave_contracts import EvidenceRef
-from session_svc.evidence import (
+from session_svc.claims.evidence import (
     check_evidence,
     date_supported,
     dates_in,
@@ -315,7 +315,7 @@ def test_parenthetical_prose_vs_accounting_losses():
 def test_unified_table_reader_headers_whole_word_safety_and_cell_context():
     """W-2 / W-5: common SEC scale headers work, ordinary words ending in mn/bn never scale, and
     table_context_for / table_cell_context propagate table scale, currency, column headers, and row labels."""
-    from session_svc.evidence import header_context, table_cell_context, table_context_for
+    from session_svc.claims.evidence import header_context, table_cell_context, table_context_for
 
     for hdr in ("($ in '000s)", "Amounts in $000s", "($ in '000)", "Amounts in $'000s", "In thousands"):
         hc = header_context(hdr)

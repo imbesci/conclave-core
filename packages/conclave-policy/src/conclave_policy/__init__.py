@@ -1,5 +1,5 @@
-from .catalog import intern_label, load_catalog
-from .cedar import (
+from conclave_policy.catalog import intern_label, load_catalog
+from conclave_policy.cedar import (
     AdmissionDecision,
     authorize_join,
     authorize_tool,
@@ -7,7 +7,7 @@ from .cedar import (
     has_barrier_conflict,
     tool_writes,
 )
-from .scope import (
+from conclave_policy.scope import (
     EpochScope,
     compute_scope,
     effective_label_mode,
@@ -19,7 +19,7 @@ from .scope import (
     viewer_permitted,
     who_cannot_read,
 )
-from .walls import (
+from conclave_policy.walls import (
     barrier_conflicts,
     barriers_of,
     check_platform_connector_policy,

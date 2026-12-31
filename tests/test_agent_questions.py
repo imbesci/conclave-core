@@ -94,7 +94,7 @@ class Desk:
 
     def job(self, name: str):
         from session_svc.app import db
-        from session_svc.jobs import run_job
+        from session_svc.automation.jobs import run_job
 
         return run_job(db, name)
 
@@ -306,7 +306,7 @@ def test_runs_without_a_person_in_the_conversation_can_not_ask(d):
 
 def test_background_launches_are_created_without_the_right_to_ask(d):
     from session_svc.app import db
-    from session_svc.tasks_api import _create_task_in_tx
+    from session_svc.tasks.tasks_api import _create_task_in_tx
 
     with db.tx() as conn:
         task = _create_task_in_tx(
@@ -435,7 +435,7 @@ def test_the_requester_is_told_and_others_see_the_room_wait(d):
 
 
 def test_the_live_stream_tells_others_only_that_something_changed(d, monkeypatch):
-    from session_svc import questions_api
+    from session_svc.questions import questions_api
 
     seen = []
     monkeypatch.setattr(questions_api.hub, "publish_space_event", lambda *a, **kw: seen.append((a, kw)))
@@ -515,7 +515,7 @@ def test_the_record_of_the_run_and_the_audit_trail(d):
             "select op from audit_event where stream = 'agent_question' and record_id = %s order by seq", q
         )
     ]
-    from session_svc.audit import _sanitize_audit_record
+    from session_svc.governance.audit import _sanitize_audit_record
 
     [row] = d.sql(
         "select record from audit_event where stream = 'agent_question' and record_id = %s order by seq desc limit 1",

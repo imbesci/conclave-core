@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import pytest
-from session_svc.questions import (
+from session_svc.questions.questions import (
     BadAnswer,
     BadQuestion,
     answer_words,

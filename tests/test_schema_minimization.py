@@ -35,7 +35,7 @@ class World:
 
     def job(self, name: str):
         from session_svc.app import db
-        from session_svc.jobs import run_job
+        from session_svc.automation.jobs import run_job
 
         return run_job(db, name)
 
@@ -267,7 +267,7 @@ def test_every_role_is_given_in_one_table_and_compliance_is_a_role(w):
 
 
 def test_briefs_start_one_person_at_a_time_and_cover_everything_since_the_one_before(w, monkeypatch):
-    from session_svc import brief
+    from session_svc.notifications import morning_brief as brief
 
     woken: list[str] = []
     monkeypatch.setattr(brief, "wake_job", woken.append)
@@ -343,8 +343,8 @@ def test_briefs_start_one_person_at_a_time_and_cover_everything_since_the_one_be
 
 
 def test_a_briefs_deliveries_hang_on_its_notification(w, monkeypatch):
-    from session_svc import notify_delivery
-    from session_svc.notify import notify_one
+    from session_svc.notifications import delivery as notify_delivery
+    from session_svc.notifications.notify import notify_one
 
     usable = {
         ch: {"usable": ch == "email", "enabled": True, "allow_body": False}
@@ -422,7 +422,7 @@ def test_a_closed_room_keeps_the_verification_setting_it_was_closed_with(w):
 
 
 def test_events_waiting_on_a_trigger_are_its_own_and_not_shown(w):
-    from session_svc import event_bus
+    from session_svc.automation import event_bus
 
     wf = ok(
         w.s.post(
@@ -587,7 +587,7 @@ def test_keeping_period_caps_and_policy_are_platform_settings_with_their_own_doo
 
 
 def test_what_was_seen_counts_as_new_again_once_it_has_run_out(w):
-    from session_svc.helpers import first_time
+    from session_svc.spaces.membership import first_time
 
     scope, key = f"chat:{w.tag}", "Ev1"
     with w.f.tx() as conn:
@@ -661,9 +661,9 @@ def test_a_sign_in_that_comes_back_finds_its_source_still_usable_or_fails(w):
 
 
 def test_the_service_puts_a_misread_fraction_right_and_can_change_nothing_else_of_a_reading(w):
-    from session_svc.monitor_checks import _correct_fractions
-    from session_svc.monitor_readings import Found
-    from session_svc.monitor_rules import clean_condition
+    from session_svc.monitors.checks import _correct_fractions
+    from session_svc.monitors.readings import Found
+    from session_svc.monitors.rules import clean_condition
 
     room = w.f.space(w.ann, name=f"Desk {w.tag}")
     mon, check, reading, ref = (f"{n}_{w.tag}" for n in ("mon", "mck", "mrd", "query:exposure"))
@@ -743,7 +743,7 @@ def test_the_service_puts_a_misread_fraction_right_and_can_change_nothing_else_o
 
 
 def test_the_service_names_a_stored_event_and_can_rewrite_nothing_of_it(w):
-    from session_svc import event_bus, events
+    from session_svc.automation import event_bus, events
 
     with undone() as conn:
         conn.execute("set local role conclave_core")
@@ -846,7 +846,7 @@ def test_an_email_already_reported_for_one_approval_changes_nothing_for_another(
 
 
 def test_an_event_the_dispatcher_gave_up_on_is_not_shown_as_dispatched(w):
-    from session_svc import event_bus, events
+    from session_svc.automation import event_bus, events
 
     room = w.f.space(w.ann, name=f"Feed {w.tag}")
     epoch = w.one(
@@ -896,7 +896,7 @@ def test_an_event_the_dispatcher_gave_up_on_is_not_shown_as_dispatched(w):
 
 
 def test_a_page_of_events_is_read_as_each_alone_would_be_and_in_six_queries(w):
-    from session_svc import event_bus
+    from session_svc.automation import event_bus
 
     room = w.f.space(w.ann, [w.bob], name=f"Flow {w.tag}")
     label = w.f.label()
@@ -1064,8 +1064,8 @@ def test_a_page_of_events_is_read_as_each_alone_would_be_and_in_six_queries(w):
 
 
 def test_a_brief_whose_notification_is_gone_is_still_named_when_it_is_sent(w, monkeypatch):
-    from session_svc import notify_delivery
-    from session_svc.notify import notify_one
+    from session_svc.notifications import delivery as notify_delivery
+    from session_svc.notifications.notify import notify_one
 
     firm = {
         ch: {"usable": ch == "email", "enabled": True, "allow_body": False}

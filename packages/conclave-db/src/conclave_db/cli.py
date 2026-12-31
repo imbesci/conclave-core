@@ -4,8 +4,8 @@ from urllib.parse import urlparse
 
 from conclave_telemetry import log_event, setup_telemetry, shutdown_telemetry, start_span
 
-from .db import connect_url
-from .migrate import apply_migrations, ensure_database
+from conclave_db.db import connect_url
+from conclave_db.migrate import apply_migrations, ensure_database
 
 log = logging.getLogger("conclave.db.migrate")
 

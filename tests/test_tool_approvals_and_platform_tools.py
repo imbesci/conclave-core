@@ -1118,8 +1118,8 @@ def test_pass2_audit_regressions(apps):
     ok(s.put("/v1/tool-approvals/actions.email_send", json={"actor": admin, "mode": "none"}))
     t_m3 = f.task(alice_ps, alice, role=role)
     m3_args = {"to": [bob], "subject": "M3 Check", "body": "Testing M3"}
-    from session_svc.approval_engine import _args_digest
-    from session_svc.config_common import canonical_tool_args
+    from session_svc.approvals.approval_engine import _args_digest
+    from session_svc.config.common import canonical_tool_args
 
     m3_digest = _args_digest(canonical_tool_args("actions.email_send", m3_args))
     try:
@@ -1152,8 +1152,8 @@ def test_pass2_audit_regressions(apps):
     assert re_apr["stages"] and re_apr["stages"][0]["status"] == "pending"
 
     from conclave_contracts import tool_matches
-    from session_svc.agent_tools_api import AGENT_TOOLS_MANIFEST
-    from session_svc.features import FEATURE_CATALOG
+    from session_svc.agents.agent_tools_api import AGENT_TOOLS_MANIFEST
+    from session_svc.features.features import FEATURE_CATALOG
 
     mapped_patterns = [p for spec in FEATURE_CATALOG for p in spec.tool_patterns]
     always_on_prefixes = (

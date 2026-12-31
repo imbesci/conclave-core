@@ -50,8 +50,8 @@ def _add_member(s, room, who, by):
 
 def _make(s, room, who, content=NOTE, mode="markdown", title="Q4 memo"):
     from session_svc.app import db
-    from session_svc.artifacts_api import _sanitize_content
-    from session_svc.stored_files import StoredFile, save_artifact
+    from session_svc.documents.artifacts_api import _sanitize_content
+    from session_svc.files.stored_files import StoredFile, save_artifact
 
     with db.tx() as conn:
         space = conn.execute("select * from space where space_id = %s", (room,)).fetchone()
@@ -62,7 +62,7 @@ def _make(s, room, who, content=NOTE, mode="markdown", title="Q4 memo"):
 
 def _stored(s, room, who, name, kind, labels=()):
     from session_svc.app import db
-    from session_svc.stored_files import StoredFile, save_artifact
+    from session_svc.files.stored_files import StoredFile, save_artifact
 
     with db.tx() as conn:
         space = conn.execute("select * from space where space_id = %s", (room,)).fetchone()
@@ -272,7 +272,7 @@ def test_apply_comments_to_markdown_end_to_end(apps, world):
             {"comment": 3, "edits": [{"ref": "L5", "old": "Coverage was strong", "new": "Coverage is thin"}]},
         ],
     )
-    from session_svc.reviews_api import READ_TOOLS
+    from session_svc.documents.reviews_api import READ_TOOLS
 
     assert set(s.get(f"/v1/tasks/{run['task_id']}").json()["scope"]) <= set(READ_TOOLS)
     assert "Keep it short" in run["prompt"] and "Leverage was 4.2x at close." in run["prompt"]
@@ -518,7 +518,7 @@ def test_who_may_apply_and_what_the_result_carries(apps, world):
 
 def test_failed_cancelled_and_forbidden_edits_end_clearly(apps, world):
     from session_svc.app import db
-    from session_svc.jobs import run_job
+    from session_svc.automation.jobs import run_job
 
     s = apps["session"]
     room = _room(s, world, "ada", "bo")
@@ -805,7 +805,7 @@ def test_chart_edits_go_through_the_chart_checks(apps, world):
 
 
 def test_chart_and_text_edits_refuse_non_finite_numbers_and_bad_edits():
-    from session_svc.text_edits import apply_chart_edits, apply_text_edits
+    from session_svc.documents.text_edits import apply_chart_edits, apply_text_edits
 
     updated, outcomes = apply_chart_edits(
         json.dumps(CHART),
@@ -1062,7 +1062,7 @@ def test_threads_follow_the_message_they_hang_from(apps, world):
 
 
 def test_typing_in_a_thread_names_the_thread(apps, world):
-    from session_svc.live import hub
+    from session_svc.live.hub import hub
 
     s, f = apps["session"], world["f"]
     room = _room(s, world, "ada", "bo")
@@ -1116,7 +1116,7 @@ def test_who_a_message_is_for_is_decided_here(apps, world):
 def test_stored_html_and_office_reviews_run_full_document_dlp(apps, world):
     """Applying edits to stored HTML/text files and Office files runs full-document DLP on the finished text."""
     from session_svc.app import db
-    from session_svc.stored_files import StoredFile, save_artifact
+    from session_svc.files.stored_files import StoredFile, save_artifact
 
     s = apps["session"]
     room = _room(s, world, "ada")
@@ -1210,8 +1210,8 @@ def test_private_room_new_versions_preserve_base_epoch_across_edits_uploads_and_
     """Leftover #13: after someone joins a private room, existing members can keep editing and uploading new versions
     of older files, keeping the base epoch on the version, message, notifications, search, unread, activity, and conflicts."""
     from session_svc.app import db
-    from session_svc.brief import build_brief
-    from session_svc.jobs import run_job
+    from session_svc.automation.jobs import run_job
+    from session_svc.notifications.morning_brief import build_brief
 
     s, f, tag = apps["session"], world["f"], world["tag"]
     room = _room(s, world, "ada", "bo")

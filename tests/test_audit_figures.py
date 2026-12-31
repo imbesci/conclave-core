@@ -4,11 +4,11 @@ import json
 from decimal import Decimal
 
 import pytest
-from session_svc import scenario_model
-from session_svc.evidence import figures_in
-from session_svc.grid_questions import parse_answer
-from session_svc.monitor_rules import Verdict, headline, parse_value
-from session_svc.text_edits import apply_chart_edits, apply_text_edits
+from session_svc.calculators import model as scenario_model
+from session_svc.claims.evidence import figures_in
+from session_svc.documents.text_edits import apply_chart_edits, apply_text_edits
+from session_svc.grids.questions import parse_answer
+from session_svc.monitors.rules import Verdict, headline, parse_value
 
 
 def test_not_applicable_is_not_no():

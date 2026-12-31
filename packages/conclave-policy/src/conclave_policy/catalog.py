@@ -24,7 +24,7 @@ def intern_label(conn: psycopg.Connection, label: Label) -> int:
     label_id = int(row["label_id"] if isinstance(row, dict) else row[0])
     inserted = bool(row["inserted"] if isinstance(row, dict) else row[1])
     if inserted:
-        from .scope import extend_open_epochs
+        from conclave_policy.scope import extend_open_epochs
 
         extend_open_epochs(conn, label_id, label)
     return label_id

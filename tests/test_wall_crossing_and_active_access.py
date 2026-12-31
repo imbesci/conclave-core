@@ -81,7 +81,7 @@ def _seed_wall_crossed_room(s, t: str) -> dict:
         f"/v1/spaces/{room}/messages",
         json={"author": "lead", "kind": "agent", "body": {"text": f"WC_MSG_{t}"}},
     ).json()["message_id"]
-    from session_svc.notify import notify
+    from session_svc.notifications.notify import notify
 
     with _tx() as conn:
         notify(
@@ -189,7 +189,7 @@ def test_expired_wall_crossing_refused_immediately_on_every_endpoint(apps):
             )
         ),
     )
-    from session_svc import notify_delivery as nd
+    from session_svc.notifications import delivery as nd
 
     def _check_delivery_visible(e, t):
         with _tx() as conn:
@@ -234,7 +234,7 @@ def test_expired_wall_crossing_refused_immediately_on_every_endpoint(apps):
 def test_periodic_backstop_job_expires_wall_crossings(apps):
     """The registered ``expire-wall-crossings`` periodic job removes overdue members without any HTTP call."""
     from session_svc.app import db
-    from session_svc.jobs import run_job
+    from session_svc.automation.jobs import run_job
 
     s = apps["session"]
     env = _seed_wall_crossed_room(s, _tag())

@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 import pytest
-from session_svc.grid_checks import FileText, cell_of, check_answer, find_quote
-from session_svc.grid_questions import (
+from session_svc.grids.checks import FileText, cell_of, check_answer, find_quote
+from session_svc.grids.questions import (
     STARTER_SETS,
     Question,
     dates_in,
@@ -219,7 +219,8 @@ def test_questions_must_make_sense():
 
 
 def test_bps_table_quotes_and_fractional_year_month_conversions_confirm_while_wrong_answers_flag():
-    from session_svc import evidence, grid_questions
+    from session_svc.claims import evidence
+    from session_svc.grids import questions as grid_questions
 
     bps_claims = grid_questions.number_claims(350, "bps")
     assert any(

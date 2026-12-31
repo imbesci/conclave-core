@@ -27,8 +27,8 @@ from opentelemetry import trace
 from opentelemetry.context import _SUPPRESS_INSTRUMENTATION_KEY, Context
 from opentelemetry.trace import SpanKind, StatusCode
 
-from .logging import domain_context, log_event, normalize_path
-from .tracing import (
+from conclave_telemetry.logging import domain_context, log_event, normalize_path
+from conclave_telemetry.tracing import (
     current_trace_headers,
     current_trace_id,
     extract_trace_context,

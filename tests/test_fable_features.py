@@ -35,8 +35,8 @@ def room(apps, world):
 
 
 def test_a_transaction_left_open_in_another_database_holds_nothing_up(apps, world, room, tx):
-    from session_svc import events
     from session_svc.app import db
+    from session_svc.automation import events
 
     name = f"other_{uuid.uuid4().hex[:8]}"
     server = os.environ["CONCLAVE_APP_DB_URL"].rsplit("/", 1)[0]
@@ -76,7 +76,7 @@ def test_a_transaction_left_open_in_another_database_holds_nothing_up(apps, worl
 
 def test_lost_background_runs_end_and_free_their_place(apps, world, room, tx, monkeypatch):
     from session_svc.app import db
-    from session_svc.jobs import run_job
+    from session_svc.automation.jobs import run_job
 
     s = apps["session"]
     monkeypatch.setenv("CONCLAVE_BACKGROUND_MAX_RUNS", "2")
@@ -102,7 +102,7 @@ def test_lost_background_runs_end_and_free_their_place(apps, world, room, tx, mo
 
 def test_a_chat_run_waiting_for_an_approval_is_not_taken_for_lost(apps, world, room, tx):
     from session_svc.app import db
-    from session_svc.jobs import run_job
+    from session_svc.automation.jobs import run_job
 
     s = apps["session"]
     s.post(
@@ -172,7 +172,7 @@ def test_an_answer_to_the_old_wording_is_dropped_and_the_new_one_is_asked(apps, 
 
 
 def test_a_decimal_comma_is_refused_not_cut():
-    from session_svc.grid_questions import parse_answer
+    from session_svc.grids.questions import parse_answer
 
     with pytest.raises(ValueError, match="decimal point"):
         parse_answer("4,50x", "number", "x", lenient=True)
@@ -181,7 +181,7 @@ def test_a_decimal_comma_is_refused_not_cut():
 
 
 def test_a_quote_that_turns_the_sentence_round_is_not_in_the_source():
-    from session_svc.evidence import match_quote, source_words
+    from session_svc.claims.evidence import match_quote, source_words
 
     text = "Terms. The Borrower shall not permit Liquidity to be less than $25,000,000 at any time. Other terms follow."
     assert match_quote("The Borrower shall not permit Liquidity to be less than $25,000,000", text) == "exact"
@@ -280,7 +280,7 @@ def test_a_quote_that_turns_the_sentence_round_is_not_in_the_source():
     ],
 )
 def test_a_reading_must_be_about_the_watched_name(apps, world, room, tx, subject, text, quote, value, status):
-    from session_svc.monitor_readings import confirm
+    from session_svc.monitors.readings import confirm
 
     s = apps["session"]
     s.post(

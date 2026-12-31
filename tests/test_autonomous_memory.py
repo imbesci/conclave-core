@@ -146,7 +146,7 @@ def test_phase0_steer_persistence_taint_inversion_and_history_protection(mem_wor
     assert any(h.get("trusted_requester") is True and "USD millions" in h["text"] for h in steer_turns)
     assert any(not h.get("trusted_requester") and "covenant notes" in h["text"] for h in steer_turns)
 
-    from session_svc.epochs import start_new_epoch
+    from session_svc.spaces.epochs import start_new_epoch
 
     pspace = "personal_alice_m"
     _create_message(s, pspace, "alice_m", "Before soft bump: keep decimals to 1 place.")
@@ -788,7 +788,7 @@ def test_phase3_hybrid_fts_trgm_vector_recall_and_zero_turn0_taint_escalation(me
         )
     )
 
-    from session_svc.memory_engine import eligible_memories_for_context, rank_memories_hybrid
+    from session_svc.memory.engine import eligible_memories_for_context, rank_memories_hybrid
 
     with psycopg.connect(db_url, row_factory=psycopg.rows.dict_row) as conn:
         sp = conn.execute("select * from space where space_id = %s", (pspace,)).fetchone()
@@ -1062,7 +1062,7 @@ def test_phase4_sharing_reacceptance_room_4eyes_division_publish_reclassificatio
         ).fetchone()[0]
     assert snap_body == "", "declined request snapshot body must be redacted"
 
-    from session_svc.content_guard import reclassify_artifact_content
+    from session_svc.governance.content_guard import reclassify_artifact_content
 
     ok(
         s.post(
@@ -1133,7 +1133,7 @@ def test_phase4_sharing_reacceptance_room_4eyes_division_publish_reclassificatio
         "retroactive relabelling must automatically revoke shared_room_opt_in"
     )
 
-    from session_svc.memory_engine import run_memory_hygiene
+    from session_svc.memory.engine import run_memory_hygiene
 
     idle_room = f.space("alice_m", [], name="Idle Hygiene Room", kind="private")
     old_ts = datetime.now(UTC) - timedelta(days=35)
@@ -1168,7 +1168,7 @@ def test_round1_audit_adversarial_regressions(mem_world, db_url):
     """Explicit adversarial regression coverage for EVERY Claude Fable 5.2 Round 1 audit finding
     (C1-C3, H1-H8, M1-M15, L1-L12)."""
     import psycopg
-    from session_svc.memory_engine import run_memory_hygiene
+    from session_svc.memory.engine import run_memory_hygiene
 
     f, s = mem_world, mem_world.s
     dealx = f.label(["mem-dealx"])
@@ -2112,13 +2112,13 @@ def test_round3_audit_adversarial_regressions(mem_world, db_url):
     Low 7 (curly apostrophe & wider negation/attribution), Low 5 (updated_at-only convergence),
     dedupe-squat, /sourced accepted-share version parity, and scope-aware decline reasons."""
     import psycopg
-    from session_svc.epochs import start_new_epoch
-    from session_svc.memory_embedder import (
+    from session_svc.memory.embedder import (
         MemoryEmbedder,
         _select_pending_rows,
         embedding_content_hash,
         upsert_memory_embedding,
     )
+    from session_svc.spaces.epochs import start_new_epoch
 
     f, s = mem_world, mem_world.s
     pspace = "personal_alice_m"
@@ -2576,7 +2576,7 @@ def test_round4_audit_adversarial_regressions(mem_world, db_url):
     destroy newer or pre-join directives), same-task untrusted dedupe-squat replacement, negation guard
     refinements, and muted-share /sourced parity."""
     import psycopg
-    from session_svc.epochs import start_new_epoch
+    from session_svc.spaces.epochs import start_new_epoch
 
     f, s = mem_world, mem_world.s
     dealx = f.label(["mem-dealx"])
@@ -2908,7 +2908,7 @@ def test_round5_audit_adversarial_regressions(mem_world, db_url):
     and private room member_left mid-run + steer), plus non-blocking #1 (unreadable personal twin),
     #2 (first-person attribution phrasing), #3 (undoable cross-epoch replacement), and #4 (atomic deferred retires)."""
     import psycopg
-    from session_svc.epochs import start_new_epoch
+    from session_svc.spaces.epochs import start_new_epoch
 
     f, s = mem_world, mem_world.s
     pspace = "personal_alice_m"
@@ -3680,7 +3680,7 @@ def test_removal_command_never_supersedes_and_routes_to_inbox_approval(mem_world
 
     import time
 
-    from session_svc.memory_engine import is_memory_removal_command
+    from session_svc.memory.engine import is_memory_removal_command
 
     for adversarial, expected in (
         ("Remove the rule about " + ("a" * 80) + "@x", False),
