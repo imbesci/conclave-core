@@ -7,7 +7,7 @@ from conclave_service import EdgeOrCoreCaller, ServiceCaller
 from fastapi import APIRouter
 
 from session_svc.spaces.membership.task_context import _task
-from session_svc.verification.citations.evidence import _load_citation_evidence
+from session_svc.verification.citations.evidence import load_citation_evidence
 from session_svc.verification.citations.task_sources import _task_sources
 
 
@@ -30,7 +30,7 @@ def build_citations_router(db: Database) -> APIRouter:
         _=EdgeOrCoreCaller,
     ) -> dict:
         """Query-parameter citation lookup (C1: immune to URL path-traversal/normalization)."""
-        return _load_citation_evidence(db, server, object_ref, viewer, message_id=message_id, task_id=task_id)
+        return load_citation_evidence(db, server, object_ref, viewer, message_id=message_id, task_id=task_id)
 
     @router.get("/v1/citations/{server}/{object_ref:path}")
     def get_citation_evidence(
@@ -41,6 +41,6 @@ def build_citations_router(db: Database) -> APIRouter:
         task_id: str | None = None,
         _=EdgeOrCoreCaller,
     ) -> dict:
-        return _load_citation_evidence(db, server, object_ref, viewer, message_id=message_id, task_id=task_id)
+        return load_citation_evidence(db, server, object_ref, viewer, message_id=message_id, task_id=task_id)
 
     return router

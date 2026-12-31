@@ -20,7 +20,7 @@ from fastapi import APIRouter, HTTPException
 from session_svc.files.room_files import log_reads
 from session_svc.platform_tools.task_access import is_alone
 from session_svc.spaces.membership.acting_for import act_as
-from session_svc.verification.citations.evidence import _load_citation_evidence
+from session_svc.verification.citations.evidence import load_citation_evidence
 from session_svc.verification.citations.task_sources import _task_sources
 from session_svc.widgets.board import _own, widgets_of
 from session_svc.widgets.making.acting import (
@@ -64,7 +64,7 @@ def build_widget_making_router(db: Database) -> APIRouter:
             if len(out) == MAX_DRAFTS:
                 break
             try:
-                source = _load_citation_evidence(
+                source = load_citation_evidence(
                     db, "store1", ref, body.viewer, message_id=body.message_id, task_id=body.task_id
                 )
             except HTTPException:
