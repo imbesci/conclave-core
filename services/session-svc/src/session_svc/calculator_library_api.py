@@ -22,6 +22,7 @@ from . import scenario_model as sm
 from . import scenario_words as words
 from .calculator_library import require_active_human
 from .config_api import check_tool_policy_allowed
+from .epochs import epoch_info
 from .features import is_feature_enabled
 from .helpers import _principal
 from .notify import notify
@@ -1517,8 +1518,6 @@ def build_calculator_library_router(db: Database) -> APIRouter:
             if not label_set_readable(lids, mine):
                 raise HTTPException(403, "you can't create a calculator in this space with your current access")
             if calc_labels:
-                from .helpers import epoch_info
-
                 ep = epoch_info(conn, space["space_id"], int(space["current_epoch"]))
                 ep_permitted = set((ep or {}).get("permitted_label_ids") or [])
                 if not set(calc_labels).issubset(ep_permitted):
