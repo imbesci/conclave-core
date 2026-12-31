@@ -27,7 +27,10 @@ from session_svc.access.permissions import can, can_any, require_permission
 from session_svc.config.common import _require_active
 from session_svc.features.features import GLOBAL_FEATURES_CHANNEL
 from session_svc.live.hub import hub
-from session_svc.notifications import webpush
+from session_svc.notifications import (
+    event_notices,  # noqa: F401
+    webpush,
+)
 from session_svc.notifications.delivery import approval_notification_visible, use_database
 from session_svc.notifications.event_notices import load_approval, settle_approval
 from session_svc.notifications.morning_brief import build_brief

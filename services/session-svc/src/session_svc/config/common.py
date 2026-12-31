@@ -567,8 +567,6 @@ def _validate_arg_rules(arg_rules: dict[str, Any]) -> None:
         _validate_regex(v, "arg_rules.subject_regex", max_len=200)
 
 
-
-
 def can_view_playbook(conn, pb: dict, viewer: str) -> bool:
     person = conn.execute("select * from principal where principal_id = %s", (viewer,)).fetchone()
     if not person or not person.get("active", True):
