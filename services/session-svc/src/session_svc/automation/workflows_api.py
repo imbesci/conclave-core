@@ -20,12 +20,12 @@ from session_svc.access.permissions import can, can_any, require_permission
 from session_svc.access.viewer_access import require_active_principal, room_scope
 from session_svc.agents.model_pool import require_enabled_model
 from session_svc.agents.skills import may_read_draft
+from session_svc.automation.cron import validate_cron as _validate_cron
+from session_svc.automation.cron import validate_timezone as _validate_timezone
 from session_svc.automation.event_bus import CLEAR_BATCH, MAX_CHAIN_DEPTH, bus_events_by_id, next_cron_time
 from session_svc.automation.scheduler import ensure_scheduler_principal
 from session_svc.config.common import (
     _SLUG_RE,
-    _validate_cron,
-    _validate_timezone,
     latest_platform_config,
     workflow_for_task,
 )
