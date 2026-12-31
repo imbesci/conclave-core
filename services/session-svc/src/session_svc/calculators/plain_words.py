@@ -5,8 +5,9 @@ from __future__ import annotations
 from collections.abc import Iterable
 from typing import Any
 
-from session_svc.calculators import formula_language as lang
-from session_svc.calculators.model import Model, format_input, format_value
+from session_svc.calculators.formula import grammar
+from session_svc.calculators.model.document import Model
+from session_svc.calculators.model.formats import format_input, format_value
 
 Part = str | dict[str, str]
 
@@ -34,7 +35,7 @@ _LOANS = {
 }
 
 
-def in_words(tree: lang.Node) -> list[Part]:
+def in_words(tree: grammar.Node) -> list[Part]:
     out: list[Part] = []
 
     def say(*parts: Any) -> None:
@@ -46,13 +47,13 @@ def in_words(tree: lang.Node) -> list[Part]:
             else:
                 out.append(p)
 
-    def listed(args: Iterable[lang.Node]) -> None:
+    def listed(args: Iterable[grammar.Node]) -> None:
         say("(")
         for k, a in enumerate(args):
             say(", " if k else "", a)
         say(")")
 
-    def walk(node: lang.Node, outside: int) -> None:
+    def walk(node: grammar.Node, outside: int) -> None:
         kind = node[0]
         if kind == "num":
             say(node[2])
@@ -80,7 +81,7 @@ def in_words(tree: lang.Node) -> list[Part]:
         else:
             call(node[1], node[2], outside)
 
-    def call(fn: str, args: tuple[lang.Node, ...], outside: int) -> None:
+    def call(fn: str, args: tuple[grammar.Node, ...], outside: int) -> None:
         if fn in ("and", "or"):
             level = 2 if fn == "and" else 1
             say("(" if level < outside else "")

@@ -258,7 +258,7 @@ def test_something_with_a_label_newer_than_the_last_check_is_held_back_only_for_
 
 
 def test_the_list_of_rooms_is_told_when_a_run_starts_and_ends(world, running):
-    from session_svc.notifications.notifications_api import build_notifications_router
+    from session_svc.notifications.router import build_notifications_router
 
     cf, path = world["cf"], "/v1/me/live-stream"
     task = {}
@@ -280,7 +280,7 @@ def test_the_list_of_rooms_is_told_when_a_run_starts_and_ends(world, running):
 
 
 def test_an_approval_that_ran_out_is_told_as_something_pending(world, running):
-    from session_svc.notifications.notifications_api import build_notifications_router
+    from session_svc.notifications.router import build_notifications_router
 
     cf = world["cf"]
     task = cf.task(world["room"], world["ann"])["task_id"]
@@ -306,7 +306,7 @@ def test_a_run_in_a_thread_somebody_may_not_see_is_not_told(world, running):
     cf.sql("insert into principal_group values (%s, %s)", world["ann"], secret)
     root = cf.message(world["room"], world["ann"], "root")["message_id"]
     cf.sql("update message set label_ids = %s where message_id = %s", [cf.label(all_of=[secret])], root)
-    from session_svc.notifications.notifications_api import build_notifications_router
+    from session_svc.notifications.router import build_notifications_router
 
     with pytest.raises(TimeoutError):
         listen(

@@ -124,7 +124,7 @@ def test_whoever_checks_a_page_is_told_that_people_can_save_on_it(w):
 
 
 def test_saving_can_be_turned_off_on_its_own(w, db_sql):
-    from session_svc.features.features import disabled_tools_for_task, globally_disabled_feature_tools
+    from session_svc.features.evaluation import disabled_tools_for_task, globally_disabled_feature_tools
 
     html = "<script>conclave.store.list()</script>"
     page = ok(w.s.post(f"/v1/spaces/{w.room}/pages", json={"actor": w.ana, "title": "T", "html": html}), 201)[

@@ -16,8 +16,12 @@ from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
 
 from session_svc.access.permissions import can, permission_scopes, require_permission
-from session_svc.access.viewer_access import require_active_principal
-from session_svc.config.common import append_platform_config, latest_platform_config, lock_platform_config
+from session_svc.access.viewer_access.rooms import require_active_principal
+from session_svc.config.platform_settings import (
+    append_platform_config,
+    latest_platform_config,
+    lock_platform_config,
+)
 
 
 def _usd(usage: str) -> str:

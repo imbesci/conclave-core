@@ -19,24 +19,24 @@ from conclave_service import EdgeOrCoreCaller, new_id
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field, field_validator
 
-from session_svc.access.viewer_access import require_active_principal
-from session_svc.documents.artifacts_api import _scan_inline_dlp
-from session_svc.governance.compliance import expire_wall_crossings
-from session_svc.governance.content_guard import check_text_dlp_global
-from session_svc.memory.engine import share_barriers_compatible
-from session_svc.notifications.event_notices import principal_name
-from session_svc.pages.pages_api import ShareIn, _target_names, viewer_targets
-from session_svc.spaces.membership import act_as
-from session_svc.widgets.sharing import APPROVE_STAGE, ActorIn, _ask_approvers, _digest, _out, check_targets
-from session_svc.widgets.widgets_api import (
-    WidgetSpec,
-    _board,
-    _insert,
-    _one_at_a_time,
-    _require,
-    _title,
-    add_widget,
-)
+from session_svc.access.viewer_access.rooms import require_active_principal
+from session_svc.documents.artifacts.content_scan import _scan_inline_dlp
+from session_svc.governance.compliance.wall_crossings import expire_wall_crossings
+from session_svc.governance.content_guard.checking import check_text_dlp_global
+from session_svc.memory.sharing_barriers import share_barriers_compatible
+from session_svc.notifications.event_notices.common import principal_name
+from session_svc.pages.access import viewer_targets
+from session_svc.pages.schemas import ShareIn
+from session_svc.pages.sharing import _target_names
+from session_svc.spaces.membership.acting_for import act_as
+from session_svc.widgets.board import _board
+from session_svc.widgets.schemas import _title
+from session_svc.widgets.sharing.notices import _ask_approvers
+from session_svc.widgets.sharing.rules import _digest, check_targets
+from session_svc.widgets.sharing.schemas import APPROVE_STAGE, ActorIn
+from session_svc.widgets.sharing.shares import _out
+from session_svc.widgets.spec import WidgetSpec
+from session_svc.widgets.storage import _insert, _one_at_a_time, _require, add_widget
 
 MAX_ON_BOARD = 20
 MAX_BOARDS = 20

@@ -199,7 +199,7 @@ def test_an_approval_waiting_for_someone_is_never_hidden_by_other_peoples(apps):
 
 
 def test_old_notifications_go_even_when_nobody_read_them(apps):
-    from session_svc.notifications.delivery import prune
+    from session_svc.notifications.delivery.rendering import prune
 
     s = apps["session"]
     ann = _person(s, "Ann")
@@ -219,7 +219,7 @@ def test_old_notifications_go_even_when_nobody_read_them(apps):
 
 @pytest.mark.parametrize("purpose", ["chat", "unstarted"])
 def test_a_queued_run_needs_a_purpose_of_its_own(apps, purpose):
-    from session_svc.tasks.launches import enqueue_run
+    from session_svc.tasks.launches.queueing import enqueue_run
 
     with _tx() as conn, pytest.raises(ValueError, match="purpose"):
         enqueue_run(

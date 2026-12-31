@@ -19,7 +19,7 @@ from conclave_service import new_id
 from fastapi import HTTPException
 from pydantic import BaseModel, Field
 
-from session_svc.files.file_text import (
+from session_svc.files.text.storage import (
     MAX_FILE_BYTES,
     MAX_INLINE_SECTIONS,
     MAX_PAGES,
@@ -150,13 +150,10 @@ def save_artifact(
     ``{"feature": "grid", "ref": "grd_1"}``. ``inline_content`` is for text kept in the database instead of a stored file; the
     caller has already checked it. ``message`` posts the file to the room with that text; ``{version}`` in it becomes the version number.
     """
-    from session_svc.documents.artifacts_api import infer_mime_type, infer_render_mode
+    from session_svc.documents.artifacts.render_modes import infer_mime_type, infer_render_mode
     from session_svc.files.uploads import _division_upload_labels
-    from session_svc.governance.content_guard import (
-        chunk_texts_for_hash,
-        classify_and_check_room_content,
-        normalized_text_sha256,
-    )
+    from session_svc.governance.content_guard.checking import classify_and_check_room_content
+    from session_svc.governance.content_guard.normalizing import chunk_texts_for_hash, normalized_text_sha256
     from session_svc.spaces.epochs import epoch_info
 
     if space.get("archived_at") is not None:

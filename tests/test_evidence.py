@@ -6,14 +6,10 @@ from decimal import Decimal
 
 import pytest
 from conclave_contracts import EvidenceRef
-from session_svc.claims.evidence import (
-    check_evidence,
-    date_supported,
-    dates_in,
-    figure_supported,
-    figures_in,
-    match_quote,
-)
+from session_svc.claims.evidence.dates import date_supported, dates_in
+from session_svc.claims.evidence.figures import figure_supported, figures_in
+from session_svc.claims.evidence.quotes import match_quote
+from session_svc.claims.evidence.sources import check_evidence
 
 CALL = """Revenue for the full year was $1.18 billion, up 9.4%. Net leverage ended the quarter at 4.10x, and we
 expect to reach 3.50x by year-end 2027. Cold-chain margins were 18.2 percent. Free cash flow was ($12.5) million.
@@ -315,7 +311,8 @@ def test_parenthetical_prose_vs_accounting_losses():
 def test_unified_table_reader_headers_whole_word_safety_and_cell_context():
     """W-2 / W-5: common SEC scale headers work, ordinary words ending in mn/bn never scale, and
     table_context_for / table_cell_context propagate table scale, currency, column headers, and row labels."""
-    from session_svc.claims.evidence import header_context, table_cell_context, table_context_for
+    from session_svc.claims.evidence.headers import header_context
+    from session_svc.claims.evidence.tables import table_cell_context, table_context_for
 
     for hdr in ("($ in '000s)", "Amounts in $000s", "($ in '000)", "Amounts in $'000s", "In thousands"):
         hc = header_context(hdr)

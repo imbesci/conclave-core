@@ -2616,7 +2616,7 @@ def test_round3_audit_part1_barriers_citations_verification_promote_and_rooms(mp
         200,
     )
     chk_id = f"chk_r3_{tag}"
-    from session_svc.verification.verification import text_digest
+    from session_svc.verification.checks.settings import text_digest
 
     cf.sql(
         """insert into content_check (check_id, subject_kind, subject_id, space_id, epoch, root_task_id,
@@ -3461,7 +3461,7 @@ def test_round4_audit_barriers_reports_reconcile_re2_and_propagation(mp):
     ans_rep = ok(
         s.post(f"/v1/tasks/{t_rep['task_id']}/deliver", json={"body": {"text": "Answer figure is 99."}}), 200
     )
-    from session_svc.verification.verification import text_digest
+    from session_svc.verification.checks.settings import text_digest
 
     chk_rep = f"chk_r4_{tag}"
     cf.sql(

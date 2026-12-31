@@ -267,10 +267,10 @@ def test_every_role_is_given_in_one_table_and_compliance_is_a_role(w):
 
 
 def test_briefs_start_one_person_at_a_time_and_cover_everything_since_the_one_before(w, monkeypatch):
-    from session_svc.notifications import morning_brief as brief
+    from session_svc.notifications.morning_brief import building, sending
 
     woken: list[str] = []
-    monkeypatch.setattr(brief, "wake_job", woken.append)
+    monkeypatch.setattr(sending, "wake_job", woken.append)
     people = [w.ann, w.bob]
     for who in people:
         ok(
@@ -329,7 +329,7 @@ def test_briefs_start_one_person_at_a_time_and_cover_everything_since_the_one_be
                 "update user_preference set brief_last_sent_at = %s, brief_prev_sent_at = %s where principal_id = %s",
                 (now - last, now - prev if prev else None, w.ann),
             )
-            return brief.build_brief(conn, w.ann, now=now)["since"]
+            return building.build_brief(conn, w.ann, now=now)["since"]
 
         assert since(timedelta(minutes=5), timedelta(days=3)) == now - timedelta(days=3), (
             "Monday's covers the weekend"
@@ -343,16 +343,20 @@ def test_briefs_start_one_person_at_a_time_and_cover_everything_since_the_one_be
 
 
 def test_a_briefs_deliveries_hang_on_its_notification(w, monkeypatch):
-    from session_svc.notifications import delivery as notify_delivery
+    from session_svc.notifications.delivery import claiming, queueing
     from session_svc.notifications.notify import notify_one
 
     usable = {
         ch: {"usable": ch == "email", "enabled": True, "allow_body": False}
         for ch in ("push", "email", "teams")
     }
-    monkeypatch.setattr(notify_delivery, "firm_channels", lambda conn: usable)
+    monkeypatch.setattr(claiming, "firm_channels", lambda conn: usable)
+    monkeypatch.setattr(queueing, "firm_channels", lambda conn: usable)
     monkeypatch.setattr(
-        notify_delivery, "reachable", lambda conn, pid: {"push": False, "email": True, "teams": False}
+        claiming, "reachable", lambda conn, pid: {"push": False, "email": True, "teams": False}
+    )
+    monkeypatch.setattr(
+        queueing, "reachable", lambda conn, pid: {"push": False, "email": True, "teams": False}
     )
     with w.f.tx() as conn:
         first = notify_one(conn, w.ann, kind="brief", title="Your morning brief", dedupe_key=f"brief:{w.tag}")
@@ -361,8 +365,8 @@ def test_a_briefs_deliveries_hang_on_its_notification(w, monkeypatch):
             and notify_one(conn, w.ann, kind="brief", title="Again", dedupe_key=f"brief:{w.tag}") == first
         )
         assert notify_one(conn, f"nobody_{w.tag}", kind="brief", title="x") is None
-        notify_delivery.queue_brief(conn, first, w.ann, ["email", "teams", "slack"])
-        notify_delivery.queue_brief(conn, first, w.ann, ["email"])
+        queueing.queue_brief(conn, first, w.ann, ["email", "teams", "slack"])
+        queueing.queue_brief(conn, first, w.ann, ["email"])
     rows = w.sql(
         "select kind, channel, principal_id from notification_delivery where notification_id = %s", first
     )
@@ -422,7 +426,7 @@ def test_a_closed_room_keeps_the_verification_setting_it_was_closed_with(w):
 
 
 def test_events_waiting_on_a_trigger_are_its_own_and_not_shown(w):
-    from session_svc.automation import event_bus
+    from session_svc.automation.event_bus import launching
 
     wf = ok(
         w.s.post(
@@ -443,7 +447,7 @@ def test_events_waiting_on_a_trigger_are_its_own_and_not_shown(w):
         return w.one("select * from workflow_trigger where trigger_id = %s", trigger)
 
     with w.f.tx() as conn:
-        event_bus._enqueue_batch(conn, trigger, ["bev_b", "bev_a"], 1, False, 60)
+        launching._enqueue_batch(conn, trigger, ["bev_b", "bev_a"], 1, False, 60)
     first = batch()
     assert (
         first["batch_event_ids"],
@@ -452,7 +456,7 @@ def test_events_waiting_on_a_trigger_are_its_own_and_not_shown(w):
         first["batch_attempts"],
     ) == (["bev_b", "bev_a"], 1, False, 0)
     with w.f.tx() as conn:
-        event_bus._enqueue_batch(conn, trigger, ["bev_c", "bev_a"], 3, True, 600, attempts=2)
+        launching._enqueue_batch(conn, trigger, ["bev_c", "bev_a"], 3, True, 600, attempts=2)
     more = batch()
     assert (
         more["batch_event_ids"],
@@ -587,7 +591,7 @@ def test_keeping_period_caps_and_policy_are_platform_settings_with_their_own_doo
 
 
 def test_what_was_seen_counts_as_new_again_once_it_has_run_out(w):
-    from session_svc.spaces.membership import first_time
+    from session_svc.spaces.membership.task_context import first_time
 
     scope, key = f"chat:{w.tag}", "Ev1"
     with w.f.tx() as conn:
@@ -661,9 +665,9 @@ def test_a_sign_in_that_comes_back_finds_its_source_still_usable_or_fails(w):
 
 
 def test_the_service_puts_a_misread_fraction_right_and_can_change_nothing_else_of_a_reading(w):
-    from session_svc.monitors.checks import _correct_fractions
-    from session_svc.monitors.readings import Found
-    from session_svc.monitors.rules import clean_condition
+    from session_svc.monitors.checks.taking_readings import _correct_fractions
+    from session_svc.monitors.readings.subjects import Found
+    from session_svc.monitors.rules.conditions import clean_condition
 
     room = w.f.space(w.ann, name=f"Desk {w.tag}")
     mon, check, reading, ref = (f"{n}_{w.tag}" for n in ("mon", "mck", "mrd", "query:exposure"))
@@ -743,7 +747,8 @@ def test_the_service_puts_a_misread_fraction_right_and_can_change_nothing_else_o
 
 
 def test_the_service_names_a_stored_event_and_can_rewrite_nothing_of_it(w):
-    from session_svc.automation import event_bus, events
+    from session_svc.automation import events
+    from session_svc.automation.event_bus import launching
 
     with undone() as conn:
         conn.execute("set local role conclave_core")
@@ -752,8 +757,8 @@ def test_the_service_names_a_stored_event_and_can_rewrite_nothing_of_it(w):
         )
         row = conn.execute("select * from domain_event where event_id = %s", (event_id,)).fetchone()
         assert row["bus_event_id"] is None
-        named = event_bus._name_event(conn, row, {})
-        assert named and event_bus._name_event(conn, {**row, "bus_event_id": None}, {}) == named, (
+        named = launching._name_event(conn, row, {})
+        assert named and launching._name_event(conn, {**row, "bus_event_id": None}, {}) == named, (
             "and it is given once"
         )
         for change in (
@@ -846,7 +851,8 @@ def test_an_email_already_reported_for_one_approval_changes_nothing_for_another(
 
 
 def test_an_event_the_dispatcher_gave_up_on_is_not_shown_as_dispatched(w):
-    from session_svc.automation import event_bus, events
+    from session_svc.automation import events
+    from session_svc.automation.event_bus import bus_events, dispatching
 
     room = w.f.space(w.ann, name=f"Feed {w.tag}")
     epoch = w.one(
@@ -868,14 +874,14 @@ def test_an_event_the_dispatcher_gave_up_on_is_not_shown_as_dispatched(w):
     (done, done_id), (again, again_id), (dead, dead_id) = (arrived(n) for n in ("done", "again", "dead"))
     try:
         with w.f.tx() as conn:
-            event_bus._pass_over_events(conn)
-            assert events.record_failure(conn, event_bus.DISPATCHER, again, RuntimeError("busy")) == (
+            dispatching._pass_over_events(conn)
+            assert events.record_failure(conn, dispatching.DISPATCHER, again, RuntimeError("busy")) == (
                 1,
                 "retry",
             )
             for _ in range(events.MAX_EVENT_ATTEMPTS):
                 given_up = events.record_failure(
-                    conn, event_bus.DISPATCHER, dead, RuntimeError("cannot be read")
+                    conn, dispatching.DISPATCHER, dead, RuntimeError("cannot be read")
                 )
             assert given_up == (events.MAX_EVENT_ATTEMPTS, "failed")
         listed = {
@@ -888,7 +894,7 @@ def test_an_event_the_dispatcher_gave_up_on_is_not_shown_as_dispatched(w):
         with undone() as conn:
             by_id = {
                 e["bus_event_id"]: e["dispatched"]
-                for e in event_bus.bus_events_by_id(conn, [dead_id, again_id, done_id])
+                for e in bus_events.bus_events_by_id(conn, [dead_id, again_id, done_id])
             }
         assert by_id == {done_id: True, again_id: False, dead_id: False}
     finally:
@@ -896,7 +902,7 @@ def test_an_event_the_dispatcher_gave_up_on_is_not_shown_as_dispatched(w):
 
 
 def test_a_page_of_events_is_read_as_each_alone_would_be_and_in_six_queries(w):
-    from session_svc.automation import event_bus
+    from session_svc.automation.event_bus import bus_events
 
     room = w.f.space(w.ann, [w.bob], name=f"Flow {w.tag}")
     label = w.f.label()
@@ -1011,12 +1017,12 @@ def test_a_page_of_events_is_read_as_each_alone_would_be_and_in_six_queries(w):
             }
             expected |= written
             rows = x(
-                f"{event_bus._BUS_ROWS} where e.event_id = any(%s) order by e.event_id", (list(expected),)
+                f"{bus_events._BUS_ROWS} where e.event_id = any(%s) order by e.event_id", (list(expected),)
             ).fetchall()
             assert len(rows) == len(expected) == 11
 
-            together = event_bus.as_bus_events(conn, rows)
-            alone = [event_bus.as_bus_event(conn, row) for row in rows]
+            together = bus_events.as_bus_events(conn, rows)
+            alone = [bus_events.as_bus_event(conn, row) for row in rows]
             assert together == alone
             assert json.dumps(together, default=str) == json.dumps(alone, default=str), (
                 "to the letter, keys in the same order"
@@ -1047,16 +1053,16 @@ def test_a_page_of_events_is_read_as_each_alone_would_be_and_in_six_queries(w):
 
             def queries(some: list[dict]) -> int:
                 counted = Counted(conn)
-                assert len(event_bus.as_bus_events(counted, some)) == len(some)
+                assert len(bus_events.as_bus_events(counted, some)) == len(some)
                 return counted.queries
 
             assert queries(rows) == 6 and queries(rows * 10) == 6
             assert queries([r for r in rows if r["event_id"] in written]) == 0, (
                 "what was written whole needs nothing looked up"
             )
-            assert queries([]) == 0 and event_bus.as_bus_events(conn, []) == []
+            assert queries([]) == 0 and bus_events.as_bus_events(conn, []) == []
             one = Counted(conn)
-            event_bus.as_bus_event(one, next(r for r in rows if r["ref_id"] == by_run))
+            bus_events.as_bus_event(one, next(r for r in rows if r["ref_id"] == by_run))
             assert one.queries == 3, "its message, the run, and what the run read"
     finally:
         w.sql("update task set status = 'cancelled' where task_id = any(%s)", [read, outside, clean, lone])
@@ -1064,7 +1070,7 @@ def test_a_page_of_events_is_read_as_each_alone_would_be_and_in_six_queries(w):
 
 
 def test_a_brief_whose_notification_is_gone_is_still_named_when_it_is_sent(w, monkeypatch):
-    from session_svc.notifications import delivery as notify_delivery
+    from session_svc.notifications.delivery import claiming, queueing
     from session_svc.notifications.notify import notify_one
 
     firm = {
@@ -1072,7 +1078,10 @@ def test_a_brief_whose_notification_is_gone_is_still_named_when_it_is_sent(w, mo
         for ch in ("push", "email", "teams")
     }
     monkeypatch.setattr(
-        notify_delivery, "reachable", lambda conn, pid: {"push": False, "email": True, "teams": False}
+        claiming, "reachable", lambda conn, pid: {"push": False, "email": True, "teams": False}
+    )
+    monkeypatch.setattr(
+        queueing, "reachable", lambda conn, pid: {"push": False, "email": True, "teams": False}
     )
     with undone() as conn:
 
@@ -1084,10 +1093,10 @@ def test_a_brief_whose_notification_is_gone_is_still_named_when_it_is_sent(w, mo
             ).fetchone()
 
         orphan = queued(f"ndl_orphan_{w.tag}", None)
-        message, why = notify_delivery._prepare(conn, orphan, firm, set())
+        message, why = claiming._prepare(conn, orphan, firm, set())
         assert why == "" and message["id"] == orphan["delivery_id"] and "unsubscribe" in message["to"]
         brief = notify_one(
             conn, w.ann, kind="brief", title="Your morning brief", dedupe_key=f"brief:kept:{w.tag}"
         )
-        message, why = notify_delivery._prepare(conn, queued(f"ndl_kept_{w.tag}", brief), firm, set())
+        message, why = claiming._prepare(conn, queued(f"ndl_kept_{w.tag}", brief), firm, set())
         assert why == "" and message["id"] == brief

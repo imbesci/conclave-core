@@ -6,7 +6,10 @@ import json
 
 import pytest
 from conftest import ok
-from session_svc.monitors.rules import ValueProblem, clean_condition, evaluate, parse_value
+from session_svc.monitors.rules.conditions import clean_condition
+from session_svc.monitors.rules.evaluating import evaluate
+from session_svc.monitors.rules.units import ValueProblem
+from session_svc.monitors.rules.values import parse_value
 from test_monitors import (
     _act,
     _claim,

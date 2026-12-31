@@ -6,8 +6,8 @@ import time
 
 import pytest
 from conftest import CoreFactory, ok
-from session_svc.calculators import house_calculators as house
-from session_svc.calculators import model as sm
+from session_svc.calculators.house import answer_check, delivery, figures, numbers, stated
+from session_svc.calculators.model import formats, normalising, values
 
 P = "hc_"
 
@@ -73,14 +73,14 @@ GOLDEN = [
     ],
 )
 def test_finds_what_an_answer_states(text, want):
-    found = house.stated(text, ["Net IRR"], lambda _name, n, table: house._fits(n, {"percent"}, table=table))[
-        "Net IRR"
-    ]
+    found = stated.stated(
+        text, ["Net IRR"], lambda _name, n, table: numbers._fits(n, {"percent"}, table=table)
+    )["Net IRR"]
     assert [n.text for n, _table in found] == want
 
 
 def test_the_next_figures_name_is_not_a_yardstick():
-    found = house.stated(
+    found = stated.stated(
         "Net IRR is 14.2% and covenant headroom is $41.3m.", ["Net IRR", "Covenant headroom"]
     )
     assert [[n.text for n, _ in found[f]] for f in found] == [["14.2%"], ["$41.3m"]]
@@ -107,12 +107,12 @@ def test_the_next_figures_name_is_not_a_yardstick():
 )
 def test_no_text_takes_long_to_read(text):
     began = time.perf_counter()
-    house.stated(text, ["Net IRR", "DSCR"])
+    stated.stated(text, ["Net IRR", "DSCR"])
     assert time.perf_counter() - began < 2
 
 
 def test_longer_name_wins():
-    found = house.stated("Gross IRR is 18% and IRR is 14%.", ["IRR", "Gross IRR"])
+    found = stated.stated("Gross IRR is 18% and IRR is 14%.", ["IRR", "Gross IRR"])
     assert [n.text for n, _ in found["IRR"]] == ["14%"] and [n.text for n, _ in found["Gross IRR"]] == ["18%"]
 
 
@@ -138,28 +138,28 @@ def _r(value, fmt, text, unit=""):
     ],
 )
 def test_agrees_at_the_precision_written(said, result, want):
-    assert house.agrees(next(house.numbers(said)), result) is want
+    assert numbers.agrees(next(numbers.numbers(said)), result) is want
 
 
 def test_names_of_figures():
-    assert house.clean_figures([" Net  IRR ", "net-irr", "Covenant\nheadroom"]) == [
+    assert figures.clean_figures([" Net  IRR ", "net-irr", "Covenant\nheadroom"]) == [
         "Net IRR",
         "Covenant headroom",
     ]
     for bad in (["ab"], ["x" * 61], ["12345"], [f"Figure {c}{c}" for c in "abcdefghijk"]):
         with pytest.raises(Exception, match="figure"):
-            house.clean_figures(bad)
+            figures.clean_figures(bad)
 
 
 def test_only_a_limit_the_author_set_stops_a_run():
-    model = sm.load(sm.normalise(irr_doc())[0])
-    assert sm.suggested_ends(model.inputs["gross_irr"]) == {"min", "max"}
-    assert "max" not in sm.suggested_ends(model.inputs["fee_drag"])
+    model = normalising.load(normalising.normalise(irr_doc())[0])
+    assert values.suggested_ends(model.inputs["gross_irr"]) == {"min", "max"}
+    assert "max" not in values.suggested_ends(model.inputs["fee_drag"])
     out, warnings = model.read_values_freely({"gross_irr": 85, "fee_drag": 1})
     assert out == {"gross_irr": 85, "fee_drag": 1} and len(warnings) == 1 and "Gross IRR: 85%" in warnings[0]
-    with pytest.raises(sm.ScenarioProblems):
+    with pytest.raises(formats.ScenarioProblems):
         model.read_values_freely({"fee_drag": 9})
-    with pytest.raises(sm.ScenarioProblems):
+    with pytest.raises(formats.ScenarioProblems):
         model.read_values({"gross_irr": 85})
 
 
@@ -167,18 +167,20 @@ def test_whose_limit_it_is_survives_saving():
     def saved(**inp):
         doc = irr_doc()
         doc["inputs"][0].update(inp)
-        return sm.normalise(doc)[0]["inputs"][0]
+        return normalising.normalise(doc)[0]["inputs"][0]
 
     first = saved()
-    assert first["suggested"] == {"min": first["min"], "max": first["max"]} and sm.suggested_ends(first) == {
+    assert first["suggested"] == {"min": first["min"], "max": first["max"]} and values.suggested_ends(
+        first
+    ) == {
         "min",
         "max",
     }
     assert saved(**first) == first
-    assert sm.suggested_ends(saved(**{**first, "max": 40})) == {"min"}
-    assert sm.suggested_ends(saved(min=0, max=first["max"])) == set()
+    assert values.suggested_ends(saved(**{**first, "max": 40})) == {"min"}
+    assert values.suggested_ends(saved(min=0, max=first["max"])) == set()
     assert saved(**{**first, "default": 90})["max"] >= 90
-    assert sm.suggested_ends({k: v for k, v in first.items() if k != "suggested"}) == set()
+    assert values.suggested_ends({k: v for k, v in first.items() if k != "suggested"}) == set()
 
 
 @pytest.fixture(scope="module")
@@ -439,7 +441,7 @@ def test_paused_or_switched_off_means_no_rule(env):
 
 
 def test_a_failing_check_never_loses_the_answer(env, monkeypatch):
-    monkeypatch.setattr(house, "check_answer", lambda *a, **k: 1 / 0)
+    monkeypatch.setattr(delivery, "check_answer", lambda *a, **k: 1 / 0)
     assert deliver(env, task(env), "Net IRR is 14.2%.")["text"] == "Net IRR is 14.2%."
 
 
@@ -501,8 +503,8 @@ def test_the_note_goes_where_only_text_is_shown(env):
 
 
 def test_an_answer_that_leaves_the_room_leaves_the_calculator_behind():
-    out = house.without_the_room(
-        house.Checked(
+    out = delivery.without_the_room(
+        answer_check.Checked(
             runs=[{"run_id": "r", "title": "T", "slug": "s", "calc_id": "c", "inputs": []}],
             missing=[
                 {

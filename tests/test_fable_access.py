@@ -125,7 +125,7 @@ def w(apps):
             )
 
         def callback(self, binding: dict, secret: str, **payload):
-            from session_svc.teams.bridge import sign_bridge_payload
+            from session_svc.teams.bridge.schemas import sign_bridge_payload
 
             raw, ts = json.dumps({"binding_id": binding["binding_id"], **payload}), str(int(time.time()))
             return s.post(
@@ -246,19 +246,25 @@ def test_a_join_that_overlaps_a_removal_ends_with_the_smaller_scope(apps, w, mon
 
 
 def test_an_answer_and_a_revocation_in_one_room_do_not_deadlock(apps, w, monkeypatch):
-    from session_svc.tasks import tasks_api
+    from session_svc.tasks import creation
+    from session_svc.tasks.routes import creating, delivery, lifecycle, reading, reads
 
     s, deal = apps["session"], w.group("deal")
     bob, cat = w.person("bob", deal), w.person("cat", deal)
     t = w.task(w.room(bob, cat), bob)
-    real, started = tasks_api._task, threading.Event()
+    real, started = creation._task, threading.Event()
 
     def slow(conn, task_id, *a, **k):
         started.set()
         time.sleep(0.5)
         return real(conn, task_id, *a, **k)
 
-    monkeypatch.setattr(tasks_api, "_task", slow)
+    monkeypatch.setattr(creation, "_task", slow)
+    monkeypatch.setattr(creating, "_task", slow)
+    monkeypatch.setattr(delivery, "_task", slow)
+    monkeypatch.setattr(lifecycle, "_task", slow)
+    monkeypatch.setattr(reading, "_task", slow)
+    monkeypatch.setattr(reads, "_task", slow)
     codes = []
     d = threading.Thread(
         target=lambda: codes.append(
@@ -333,7 +339,7 @@ def test_an_expired_crossing_keeps_people_who_never_needed_it(apps, w):
 
 
 def test_rooms_post_only_to_addresses_the_installation_allows(apps, w, monkeypatch):
-    from session_svc.teams.bridge import webhook_allowed
+    from session_svc.teams.bridge.webhook_hosts import webhook_allowed
 
     fay = w.person("fay")
     room = w.room(fay)
@@ -358,7 +364,7 @@ def test_rooms_post_only_to_addresses_the_installation_allows(apps, w, monkeypat
 
 def _posts(monkeypatch, *outcomes):
     """Stand in for Teams: each post is recorded and answered with the next outcome, then with success."""
-    from session_svc.teams import bridge
+    from session_svc.teams.bridge import outbound
 
     sent, answers = [], list(outcomes)
 
@@ -367,16 +373,16 @@ def _posts(monkeypatch, *outcomes):
         if answers:
             raise answers.pop(0)
 
-    monkeypatch.setattr(bridge, "post_webhook", post)
+    monkeypatch.setattr(outbound, "post_webhook", post)
     return sent
 
 
 def _send_now(delivery_id: str) -> dict:
     """Run the sender for one room post, whenever it was due."""
     from session_svc.app import db
-    from session_svc.notifications import delivery as notify_delivery
+    from session_svc.notifications.delivery import sending
 
-    notify_delivery.use_database(db)
+    sending.use_database(db)
     with db.tx() as conn:
         conn.execute(
             "update notification_delivery set next_attempt_at = now() + interval '1 day' where status = 'queued'"
@@ -386,8 +392,8 @@ def _send_now(delivery_id: str) -> dict:
             (delivery_id,),
         )
     with db.tx() as conn:
-        notify_delivery.send_due(conn)
-    notify_delivery.wait_for_sends()
+        sending.send_due(conn)
+    sending.wait_for_sends()
     return db.one("select * from channel_delivery where delivery_id = %s", delivery_id)
 
 
@@ -422,7 +428,7 @@ def test_a_private_rooms_channel_learns_only_that_there_is_an_answer(apps, w, mo
 
 def test_a_channel_post_is_tried_again_and_checked_again(apps, w, monkeypatch):
     from session_svc.app import db
-    from session_svc.teams.bridge import WebhookGone
+    from session_svc.teams.bridge.outbound import WebhookGone
 
     monkeypatch.setenv("CONCLAVE_BRIDGE_WEBHOOK_HOSTS", "firm.webhook.office.com/webhookb2/T000/")
     s, base = apps["session"], w.group("base")
@@ -454,10 +460,10 @@ def test_a_channel_post_is_tried_again_and_checked_again(apps, w, monkeypatch):
     assert _send_now(d["delivery_id"])["status"] == "blocked" and sent == []
     w.ok(s.patch(f"/v1/channel-bindings/{b['binding_id']}", json={"actor": adm, "enabled": True}))
 
-    from session_svc.documents import artifacts_api
+    from session_svc.documents.artifacts import content_scan
 
     monkeypatch.setattr(
-        artifacts_api, "latest_platform_config", lambda conn: {"export_deny_regex": "project\\s+falcon"}
+        content_scan, "latest_platform_config", lambda conn: {"export_deny_regex": "project\\s+falcon"}
     )
     d = answer("Update on Project Falcon")
     assert d["status"] == "blocked" and d["card_payload"] == {}

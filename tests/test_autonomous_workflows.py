@@ -150,7 +150,7 @@ def wf_env(cf):
     for member in ("wf_admin", "wf_alice", "wf_bob", "wf_readonly"):
         s.post(f"/v1/spaces/{div_space_id}/members", json={"principal_id": member, "added_by": "wf_admin"})
     priv_space = cf.space("wf_alice", ["wf_bob"], name="Deal Alpha Private")
-    from session_svc.automation.event_bus import _pass_over_events
+    from session_svc.automation.event_bus.dispatching import _pass_over_events
 
     with cf.tx() as conn:
         _pass_over_events(conn)
@@ -361,7 +361,7 @@ def test_tier1_auto_internal_blocked_on_untrusted_taint_and_read_only_enforced(w
 
 
 def test_event_bus_webhook_hmac_dedup_scope_debounce_and_chain_cap(wf_env):
-    from session_svc.automation.event_bus import dispatch_event_bus
+    from session_svc.automation.event_bus.dispatching import dispatch_event_bus
 
     s, cf = wf_env["s"], wf_env["cf"]
     div_space_id, priv_space_id = wf_env["div_space_id"], wf_env["priv_space_id"]
@@ -634,7 +634,7 @@ def test_fable_h1_h2_taint_laundering_and_owner_only_execution(wf_env):
 
 
 def test_fable_h3_h4_event_and_epoch_isolation(wf_env):
-    from session_svc.automation.event_bus import dispatch_event_bus
+    from session_svc.automation.event_bus.dispatching import dispatch_event_bus
 
     s, cf, priv_space_id = wf_env["s"], wf_env["cf"], wf_env["priv_space_id"]
 
@@ -705,7 +705,8 @@ def test_fable_h3_h4_event_and_epoch_isolation(wf_env):
 
 def test_fable_m1_through_m9_and_l2_hardening(wf_env):
     from session_svc.automation import events
-    from session_svc.automation.event_bus import _verify_webhook_auth, dispatch_event_bus
+    from session_svc.automation.event_bus.dispatching import dispatch_event_bus
+    from session_svc.automation.event_bus.matching import _verify_webhook_auth
 
     s, b, cf, div_space_id = wf_env["s"], wf_env["b"], wf_env["cf"], wf_env["div_space_id"]
 
@@ -892,7 +893,7 @@ def test_a_persons_own_workflow_fires_only_on_what_they_did_themselves(wf_env):
     """Events of the platform's own are read straight from `domain_event`: who did it is still worked out, so one
     person's workflow never runs on another's message or upload."""
     from session_svc.automation import events
-    from session_svc.automation.event_bus import dispatch_event_bus
+    from session_svc.automation.event_bus.dispatching import dispatch_event_bus
 
     s, cf, div_space_id = wf_env["s"], wf_env["cf"], wf_env["div_space_id"]
     trigger = {
@@ -952,10 +953,10 @@ def test_nothing_from_outside_reaches_the_readers_of_the_platforms_own_events(wf
     import psycopg
     from session_svc.app import db
     from session_svc.automation import events
-    from session_svc.automation.event_bus import dispatch_event_bus
+    from session_svc.automation.event_bus.dispatching import dispatch_event_bus
     from session_svc.automation.jobs import run_job
     from session_svc.monitors.event_triggers import _MONITOR_EVENT_KINDS
-    from session_svc.notifications.event_notices import KINDS as NOTIFY_KINDS
+    from session_svc.notifications.event_notices.common import KINDS as NOTIFY_KINDS
 
     s, cf, div_space_id = wf_env["s"], wf_env["cf"], wf_env["div_space_id"]
     readers = {

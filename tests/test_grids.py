@@ -930,7 +930,7 @@ def test_hidden_column_edits_do_not_change_columns_key_or_since_poll_and_future_
 
 
 def test_tending_a_grid_does_not_overwrite_newly_completed_run_and_advances_truly_stuck_runs(cf, world, room):
-    from session_svc.grids import runs as grid_runs
+    from session_svc.grids.runs import ending, lifecycle
 
     s, ann = cf.s, world["ann"]
     grid = make(s, room, ann, [upload(s, room, ann, "Race.pdf")], [LAW])
@@ -948,7 +948,7 @@ def test_tending_a_grid_does_not_overwrite_newly_completed_run_and_advances_trul
     )
 
     selected, proceed = threading.Event(), threading.Event()
-    orig_lock = grid_runs.lock_grid
+    orig_lock = lifecycle.lock_grid
 
     def _delayed_lock(conn, gid):
         if gid == grid:
@@ -956,12 +956,12 @@ def test_tending_a_grid_does_not_overwrite_newly_completed_run_and_advances_trul
             proceed.wait(timeout=5)
         return orig_lock(conn, gid)
 
-    grid_runs.lock_grid = _delayed_lock
+    lifecycle.lock_grid = _delayed_lock
     try:
 
         def _tend():
             with cf.tx() as c:
-                grid_runs.tend_grid(c, grid)
+                ending.tend_grid(c, grid)
 
         t = threading.Thread(target=_tend)
         t.start()
@@ -970,7 +970,7 @@ def test_tending_a_grid_does_not_overwrite_newly_completed_run_and_advances_trul
         proceed.set()
         t.join(timeout=5)
     finally:
-        grid_runs.lock_grid = orig_lock
+        lifecycle.lock_grid = orig_lock
 
     assert cf.sql("select state from grid_run where run_id = %s", run_id)[0]["state"] == "done"
 
@@ -992,7 +992,7 @@ def test_tending_a_grid_does_not_overwrite_newly_completed_run_and_advances_trul
                values (%s, %s, %s, %s, %s, %s, %s, 'started', null, '{9}')""",
             (stuck_id, grid, f"bat_{uuid.uuid4().hex[:8]}", row_id, room, [col_id], ann),
         )
-        assert grid_runs.tend_grid(conn, grid) == 60
+        assert ending.tend_grid(conn, grid) == 60
         st = conn.execute("select state from grid_run where run_id = %s", (stuck_id,)).fetchone()["state"]
         after_ts = conn.execute("select updated_at from grid where grid_id = %s", (grid,)).fetchone()[
             "updated_at"

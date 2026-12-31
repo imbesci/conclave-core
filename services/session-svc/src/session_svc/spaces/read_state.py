@@ -12,7 +12,7 @@ from typing import Any
 from conclave_policy import viewer_permitted
 from fastapi import HTTPException
 
-from session_svc.governance.compliance import expire_wall_crossings
+from session_svc.governance.compliance.wall_crossings import expire_wall_crossings
 from session_svc.live.hub import hub
 from session_svc.notifications.notify import user_channel
 
@@ -75,7 +75,10 @@ def room_counts(
 
 def summary(conn, principal_id: str) -> dict[str, Any]:
     """Everything the badges need: unread per room, and unread notifications."""
-    from session_svc.notifications.delivery import APPROVAL_REQUEST_KINDS, approval_notification_visible
+    from session_svc.notifications.delivery.visibility import (
+        APPROVAL_REQUEST_KINDS,
+        approval_notification_visible,
+    )
 
     expire_wall_crossings(conn, principal_id=principal_id)
     permitted = viewer_permitted(conn, principal_id)

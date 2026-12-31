@@ -6,7 +6,7 @@ from copy import deepcopy
 from functools import cache
 from typing import Any
 
-from session_svc.calculators.model import load, normalise
+from session_svc.calculators.model.normalising import load, normalise
 from session_svc.calculators.plain_words import headline
 
 _RAW_TEMPLATES: list[dict[str, Any]] = [

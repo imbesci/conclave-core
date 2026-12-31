@@ -19,12 +19,14 @@ from conclave_policy import barrier_conflicts
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
 
-from session_svc.config.common import check_tool_policy_allowed, workflow_for_task
+from session_svc.config.playbook_access import workflow_for_task
+from session_svc.config.tool_policy import check_tool_policy_allowed
 from session_svc.files.room_files import AgentsOrCoreCaller, active_task, log_reads
-from session_svc.notifications.morning_brief import MAX_LINES, brief_lines
+from session_svc.notifications.morning_brief.building import brief_lines
+from session_svc.notifications.morning_brief.sections import MAX_LINES
 from session_svc.search.query import MAX_QUERY_CHARS
 from session_svc.search.search_api import SearchIn, run_search
-from session_svc.search.sources import AGENT, Room, Viewer, load_viewer
+from session_svc.search.sources.viewer import AGENT, Room, Viewer, load_viewer
 
 SERVER = "conclave"
 FIND_WORK = f"{SERVER}.find_work"
@@ -157,8 +159,8 @@ def check_person(conn, task: dict, space: dict, tool: str) -> Viewer:
     blocked = check_tool_policy_allowed(conn, task, space, tool)
     if blocked is not None:
         raise HTTPException(403, blocked)
-    from session_svc.approvals.tool_approvals import require_promoted_tool_approval
-    from session_svc.platform_tools.making import MAKERS, ensure_actions_registered
+    from session_svc.approvals.tool_approvals.verification import require_promoted_tool_approval
+    from session_svc.platform_tools.making.makers import MAKERS, ensure_actions_registered
 
     ensure_actions_registered()
     if tool not in MAKERS:

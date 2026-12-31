@@ -9,16 +9,10 @@ from decimal import Decimal
 
 import pytest
 from conftest import CoreFactory, ok
-from session_svc.monitors.rules import (
-    ValueProblem,
-    clean_condition,
-    describe,
-    evaluate,
-    headline,
-    parse_date,
-    parse_value,
-    show,
-)
+from session_svc.monitors.rules.conditions import clean_condition, describe
+from session_svc.monitors.rules.evaluating import evaluate, headline
+from session_svc.monitors.rules.units import ValueProblem, parse_date
+from session_svc.monitors.rules.values import parse_value, show
 
 
 @pytest.mark.parametrize(
@@ -131,7 +125,7 @@ def test_unlike_values_are_refused_not_compared():
 
 
 def test_a9_monitor_parses_covenant_ratios_and_qualified_figures():
-    from session_svc.monitors.rules import differs
+    from session_svc.monitors.rules.comparing import differs
 
     forms = [parse_value(s) for s in ("6.50 to 1.00", "6.50:1.00", "6.50 : 1.0", "6.50x")]
     for v in forms:
@@ -416,8 +410,8 @@ def test_from_a_sentence_to_an_alert_told_once(w):
 
 
 def test_the_same_result_twice_changes_nothing(w, tx):
-    from session_svc.monitors.checks import _on_check
-    from session_svc.tasks.launches import Outcome
+    from session_svc.monitors.checks.finishing import _on_check
+    from session_svc.tasks.launches.outcomes import Outcome
 
     m = _create(w, _room(w))
     c = _check(w, m, 9.1)
@@ -1194,7 +1188,7 @@ def test_totals_are_read_from_the_group_they_name(w):
 
 
 def test_confirm_rejects_currency_mismatch_and_opposite_accounting_sign(w, tx):
-    from session_svc.monitors.readings import confirm
+    from session_svc.monitors.readings.confirming import confirm
 
     task = _lead(w, _room(w))
     quote = "Northwind net income was ($50M) and debt is ¥100M."
@@ -1224,7 +1218,7 @@ def test_confirm_rejects_currency_mismatch_and_opposite_accounting_sign(w, tx):
 def test_confirm_accepts_parenthetical_prose_and_table_scale_headers(w, tx):
     """W-1 / W-2: monitor_readings.confirm accepts positive parenthetical prose and propagates table scale headers
     when a reading quotes an isolated row from a '($ in millions)' table."""
-    from session_svc.monitors.readings import confirm
+    from session_svc.monitors.readings.confirming import confirm
 
     task = _lead(w, _room(w))
     prose = "Northwind maintains a Revolving Credit Facility ($150M) with covenant headroom (12.4%)."
@@ -1255,8 +1249,9 @@ def test_confirm_accepts_parenthetical_prose_and_table_scale_headers(w, tx):
 
 
 def test_restricted_prior_reading_never_leaks_into_suspicious_problems_alerts_or_brief(cf, tx):
-    from session_svc.monitors import checks as mc
-    from session_svc.notifications.morning_brief import build_brief
+    from session_svc.monitors.checks import alerts as checks_alerts
+    from session_svc.monitors.checks import taking_readings
+    from session_svc.notifications.morning_brief.building import build_brief
 
     s, t = cf.s, cf.tag
     g_sec = cf.group("sec")
@@ -1302,14 +1297,16 @@ def test_restricted_prior_reading_never_leaks_into_suspicious_problems_alerts_or
 
         c0, c1, c2, c2b, c2c, c3 = (f"mck{k}_{t}" for k in ("0", "1", "2", "2b", "2c", "3"))
         add_chk(c0, [], "ok", "3 hours")
-        r0 = mc.save_reading(conn, m, c0, 1, [], sid, fid, mc.Found("value", typed=parse_value("$10M")))
+        r0 = checks_alerts.save_reading(
+            conn, m, c0, 1, [], sid, fid, checks_alerts.Found("value", typed=parse_value("$10M"))
+        )
         conn.execute(
             "update monitor_reading set created_at = now() - interval '3 hours' where reading_id = %s",
             (r0["reading_id"],),
         )
 
         add_chk(c1, [lbl_sec], "ok", "2 hours")
-        r1 = mc.save_reading(
+        r1 = checks_alerts.save_reading(
             conn,
             m,
             c1,
@@ -1317,7 +1314,7 @@ def test_restricted_prior_reading_never_leaks_into_suspicious_problems_alerts_or
             [lbl_sec],
             sid,
             fid,
-            mc.Found(
+            checks_alerts.Found(
                 "value",
                 typed=parse_value("$12M"),
                 as_of=datetime(2026, 2, 1, tzinfo=UTC).date(),
@@ -1335,7 +1332,9 @@ def test_restricted_prior_reading_never_leaks_into_suspicious_problems_alerts_or
 
         def take_att(cid: str, ago: str, found, reading_ago: str | None = None):
             add_chk(cid, [], "attention", ago)
-            _, probs = mc.take_readings(conn, m, {(sid, fid): found}, check_id=cid, epoch=1, labels=[])
+            _, probs = taking_readings.take_readings(
+                conn, m, {(sid, fid): found}, check_id=cid, epoch=1, labels=[]
+            )
             conn.execute("update monitor_check set problem = %s where check_id = %s", ("; ".join(probs), cid))
             conn.execute(
                 f"update monitor_reading set created_at = now() - interval '{reading_ago or ago}' where check_id = %s",
@@ -1343,11 +1342,11 @@ def test_restricted_prior_reading_never_leaks_into_suspicious_problems_alerts_or
             )
             return probs
 
-        probs_a = take_att(c2, "1 hour", mc.Found("value", typed=parse_value("$12B")))
+        probs_a = take_att(c2, "1 hour", checks_alerts.Found("value", typed=parse_value("$12B")))
         probs_d = take_att(
             c2b,
             "50 minutes",
-            mc.Found(
+            checks_alerts.Found(
                 "value",
                 typed=parse_value("$15M"),
                 as_of=datetime(2026, 1, 1, tzinfo=UTC).date(),
@@ -1355,19 +1354,22 @@ def test_restricted_prior_reading_never_leaks_into_suspicious_problems_alerts_or
             ),
         )
         probs_c = take_att(
-            c2c, "40 minutes", mc.Found("value", typed=parse_value("€15M")), reading_ago="3 hours 30 minutes"
+            c2c,
+            "40 minutes",
+            checks_alerts.Found("value", typed=parse_value("€15M")),
+            reading_ago="3 hours 30 minutes",
         )
 
         add_chk(c3, [], "ok", "0 seconds")
-        alerts_b, _ = mc.take_readings(
+        alerts_b, _ = taking_readings.take_readings(
             conn,
             m,
-            {(sid, fid): mc.Found("value", typed=parse_value("$25M"))},
+            {(sid, fid): checks_alerts.Found("value", typed=parse_value("$25M"))},
             check_id=c3,
             epoch=1,
             labels=[],
         )
-        mc.raise_alerts(
+        checks_alerts.raise_alerts(
             conn,
             m,
             conn.execute("select * from space where space_id = %s", (room,)).fetchone(),
@@ -1423,7 +1425,8 @@ def test_restricted_prior_reading_never_leaks_into_suspicious_problems_alerts_or
 
 
 def test_multi_condition_limit_alert_does_not_leak_restricted_prior_reading(cf, tx):
-    from session_svc.monitors import checks as mc
+    from session_svc.monitors.checks import alerts as checks_alerts
+    from session_svc.monitors.checks import taking_readings
 
     tag = cf.tag
     g_open, g_deal = cf.group("open"), cf.group("deal")
@@ -1467,7 +1470,7 @@ def test_multi_condition_limit_alert_does_not_leak_restricted_prior_reading(cf, 
                 "insert into monitor_check (check_id, monitor_id, space_id, epoch, label_ids, trigger, status) values (%s,%s,%s,1,%s,'manual','ok')",
                 (cid, mon_id, ada_room, [lid]),
             )
-            mc.save_reading(
+            checks_alerts.save_reading(
                 conn,
                 {"monitor_id": mon_id, "space_id": ada_room},
                 cid,
@@ -1475,7 +1478,7 @@ def test_multi_condition_limit_alert_does_not_leak_restricted_prior_reading(cf, 
                 [lid],
                 "s1",
                 "f1",
-                mc.Found("value", typed=parse_value(val)),
+                checks_alerts.Found("value", typed=parse_value(val)),
             )
             conn.execute(
                 "update monitor_reading set created_at = %s where check_id = %s",
@@ -1486,10 +1489,10 @@ def test_multi_condition_limit_alert_does_not_leak_restricted_prior_reading(cf, 
             (chk3, mon_id, ada_room, [pub_lid]),
         )
         mon = conn.execute("select * from monitor where monitor_id = %s", (mon_id,)).fetchone()
-        alerts, _ = mc.take_readings(
+        alerts, _ = taking_readings.take_readings(
             conn,
             mon,
-            {("s1", "f1"): mc.Found("value", typed=parse_value("8.0%"))},
+            {("s1", "f1"): checks_alerts.Found("value", typed=parse_value("8.0%"))},
             check_id=chk3,
             epoch=1,
             labels=[pub_lid],
@@ -1556,9 +1559,10 @@ def test_inherited_unit_from_restricted_prior_reading_taints_new_reading(w):
 
 
 def test_personal_session_auto_title_stays_out_of_monitor_safe_titles(w, tx):
-    from session_svc.monitors import checks as mc
-    from session_svc.notifications.delivery import outside_message
-    from session_svc.notifications.morning_brief import build_brief, outside_brief
+    from session_svc.monitors.checks import alerts as checks_alerts
+    from session_svc.monitors.checks import lifecycle
+    from session_svc.notifications.delivery.composing import outside_message
+    from session_svc.notifications.morning_brief.building import build_brief, outside_brief
 
     secret_prompt = f"Acquisition bid for Project Zeus {uuid.uuid4().hex[:6]}"
     ps = w["f"].space(w["ada"], name="New chat", kind="personal")
@@ -1570,7 +1574,7 @@ def test_personal_session_auto_title_stays_out_of_monitor_safe_titles(w, tx):
         mon = conn.execute("select * from monitor where monitor_id = %s", (mid,)).fetchone()
         sp = conn.execute("select * from space where space_id = %s", (ps,)).fetchone()
         assert "Project Zeus" in sp["name"]
-        mc.raise_alerts(
+        checks_alerts.raise_alerts(
             conn,
             mon,
             sp,
@@ -1586,7 +1590,7 @@ def test_personal_session_auto_title_stays_out_of_monitor_safe_titles(w, tx):
             ],
             epoch=1,
         )
-        mc.pause(conn, mon, "paused for test")
+        lifecycle.pause(conn, mon, "paused for test")
         notifs = conn.execute(
             "select * from notification where principal_id = %s and space_id = %s", (w["ada"], ps)
         ).fetchall()
@@ -1627,7 +1631,7 @@ def test_prejoin_null_epoch_check_stays_hidden_after_share(w):
 
 
 def test_store1_query_totals_confirm_exact_names_and_reject_mismatches_or_ambiguity(w, tx):
-    from session_svc.monitors import readings as monitor_readings
+    from session_svc.monitors.readings import confirming
 
     task_id = _lead(w, _room(w))
 
@@ -1642,7 +1646,7 @@ def test_store1_query_totals_confirm_exact_names_and_reject_mismatches_or_ambigu
         )
 
     def chk(conn, subj: str, src: str, grp: str, val: str = "182000000", **kw):
-        return monitor_readings.confirm(
+        return confirming.confirm(
             conn,
             task_id,
             subj,
@@ -1933,7 +1937,7 @@ def test_new_events_wake_monitor_during_retry_backoff_while_respecting_burst_and
     """W-11: A monitor in retry backoff still wakes for due event_due_at (news ends the wait),
     while scheduled ticks remain held back, event bursts stay coalesced, and daily_limit caps repeated failures."""
     from session_svc.automation import events
-    from session_svc.monitors import checks as monitor_checks
+    from session_svc.monitors.checks import scheduling
 
     room = _room(w)
     m = _create(w, room, on_changes=["files", "documents", "data"])
@@ -1946,7 +1950,7 @@ def test_new_events_wake_monitor_during_retry_backoff_while_respecting_burst_and
             "next_check_at = now() - interval '5 minutes', event_due_at = null, daily_limit = 2 where monitor_id = %s",
             (mid,),
         )
-        assert monitor_checks._tick(conn) == 0
+        assert scheduling._tick(conn) == 0
 
     _job("monitor-events")
     with tx() as conn:
@@ -1956,7 +1960,7 @@ def test_new_events_wake_monitor_during_retry_backoff_while_respecting_burst_and
     first_due = _due(w, mid)
     assert first_due is not None
     with tx() as conn:
-        assert monitor_checks._tick(conn) == 0
+        assert scheduling._tick(conn) == 0
         events.emit(conn, "document.added", ref_id="doc_burst_extra", label_ids=[w["label"]])
     _job("monitor-events")
     assert _due(w, mid) == first_due
@@ -1966,7 +1970,7 @@ def test_new_events_wake_monitor_during_retry_backoff_while_respecting_burst_and
             "update monitor set event_due_at = now() - interval '1 minute', retry_at = now() + interval '24 hours' where monitor_id = %s",
             (mid,),
         )
-        assert monitor_checks._tick(conn) >= 1
+        assert scheduling._tick(conn) >= 1
         row = conn.execute(
             "select retry_at, event_due_at from monitor where monitor_id = %s", (mid,)
         ).fetchone()
@@ -1993,7 +1997,7 @@ def test_new_events_wake_monitor_during_retry_backoff_while_respecting_burst_and
             "update monitor set retry_at = now() + interval '24 hours', event_due_at = now() - interval '1 minute' where monitor_id = %s",
             (mid,),
         )
-        assert monitor_checks._tick(conn) == 0
+        assert scheduling._tick(conn) == 0
         after = conn.execute(
             "select event_due_at, now() as ts from monitor where monitor_id = %s", (mid,)
         ).fetchone()
@@ -2002,7 +2006,7 @@ def test_new_events_wake_monitor_during_retry_backoff_while_respecting_burst_and
 
 def test_sentence_split_preserves_entity_abbreviations_in_peer_check():
     """F16: Single-letter-dot entity abbreviations like S.A., L.P., and U.S. do not split an entity from its figure."""
-    from session_svc.monitors.readings import _CLAUSE_RE
+    from session_svc.monitors.readings.confirming import _CLAUSE_RE
 
     for text in (
         "Acme S.A. leverage was 3.2x.",

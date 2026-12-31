@@ -27,12 +27,14 @@ from opentelemetry import trace
 from opentelemetry.context import _SUPPRESS_INSTRUMENTATION_KEY, Context
 from opentelemetry.trace import SpanKind, StatusCode
 
-from conclave_telemetry.logging import domain_context, log_event, normalize_path
-from conclave_telemetry.tracing import (
+from conclave_telemetry.log_context import domain_context
+from conclave_telemetry.logging import log_event
+from conclave_telemetry.paths import normalize_path
+from conclave_telemetry.spans import record_scrubbed_exception
+from conclave_telemetry.trace_headers import (
     current_trace_headers,
     current_trace_id,
     extract_trace_context,
-    record_scrubbed_exception,
     traceparent_for_span,
 )
 

@@ -21,20 +21,9 @@ from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
 
 from session_svc.search.query import MAX_QUERY_CHARS, Query, days, parse
-from session_svc.search.sources import (
-    AGENT,
-    SOURCES,
-    Ask,
-    Found,
-    Hit,
-    Key,
-    Source,
-    Viewer,
-    load_viewer,
-    past_authors,
-    people_called,
-    rooms_called,
-)
+from session_svc.search.sources.results import SOURCES, Ask, Found, Hit, Source
+from session_svc.search.sources.rooms_and_people import past_authors, people_called, rooms_called
+from session_svc.search.sources.viewer import AGENT, Key, Viewer, load_viewer
 
 log = logging.getLogger("conclave.search")
 
@@ -284,7 +273,7 @@ def run_search(conn, who: Viewer, body: SearchIn) -> Results:
     groups: list[tuple[Source, Found]] = []
     incomplete = False
     wanted = [] if filters.nothing or not (query or ask.filtered or filters.kinds) else SOURCES.values()
-    from session_svc.features.features import evaluate_features
+    from session_svc.features.evaluation import evaluate_features
 
     _SOURCE_FEATURES = {
         "grid": "data_rooms",

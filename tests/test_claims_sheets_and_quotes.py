@@ -6,8 +6,11 @@ from __future__ import annotations
 import time
 
 import pytest
-from session_svc.claims.claims import check_by_rule, ready, split_claims
-from session_svc.claims.evidence import Source, match_quote
+from session_svc.claims.evidence.quotes import match_quote
+from session_svc.claims.evidence.sources import Source
+from session_svc.claims.ready_source import ready
+from session_svc.claims.rule_check import check_by_rule
+from session_svc.claims.splitting import split_claims
 
 REVENUE = "Northwind's revenue was $250M in FY2024."
 

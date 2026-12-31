@@ -19,14 +19,16 @@ from pydantic import ValidationError
 
 from session_svc.automation.jobs import periodic
 from session_svc.files.stored_files import can_save_to_room
-from session_svc.monitors.checks import fenced
+from session_svc.monitors.checks.watcher_run import fenced
 from session_svc.monitors.definition import clean_definition, parse_definition
-from session_svc.monitors.readings import READING_SCHEMA, Found, confirm
-from session_svc.monitors.rules import Typed
+from session_svc.monitors.readings.confirming import confirm
+from session_svc.monitors.readings.subjects import READING_SCHEMA, Found
+from session_svc.monitors.rules.values import Typed
 from session_svc.monitors.schedule import ScheduleIn, clean_schedule
 from session_svc.monitors.store import Viewer
 from session_svc.spaces.epochs import epoch_info
-from session_svc.tasks.launches import Outcome, enqueue_run, on_result
+from session_svc.tasks.launches.outcomes import Outcome, on_result
+from session_svc.tasks.launches.queueing import enqueue_run
 
 MAX_WORKING = 5
 MAX_SOURCE_CHARS = 12_000
@@ -134,7 +136,7 @@ def _prompt(request: str, answer: str) -> str:
 
 def source_message(conn, space: dict, scope: Viewer, message_id: str) -> dict:
     """The answer a monitor is made from, or 404 when this person can't see it."""
-    from session_svc.access.viewer_access import visible_message
+    from session_svc.access.viewer_access.messages import visible_message
 
     msg, _space, _mine = visible_message(conn, message_id, scope.principal_id, space_id=space["space_id"])
     return msg
@@ -156,7 +158,7 @@ def start_draft(conn, *, space: dict, scope: Viewer, request: str, message_id: s
     draft_epoch = int(space["current_epoch"])
     answer = ""
     if message_id:
-        from session_svc.access.viewer_access import effective_thread_visibility
+        from session_svc.access.viewer_access.threads import effective_thread_visibility
 
         msg = source_message(conn, space, scope, message_id)
         eff_epoch, eff_labels, _rid = effective_thread_visibility(

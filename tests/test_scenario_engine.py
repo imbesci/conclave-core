@@ -8,8 +8,10 @@ import math
 from pathlib import Path
 
 import pytest
-from session_svc.calculators.formula_language import FormulaError, parse
-from session_svc.calculators.model import ScenarioProblems, format_value, load, normalise
+from session_svc.calculators.formula.grammar import FormulaError
+from session_svc.calculators.formula.parser import parse
+from session_svc.calculators.model.formats import ScenarioProblems, format_value
+from session_svc.calculators.model.normalising import load, normalise
 from session_svc.calculators.plain_words import describe
 
 CASES = json.loads((Path(__file__).parent / "scenario_cases.json").read_text())
@@ -275,7 +277,7 @@ def test_formulas_are_never_run_as_code():
 
 
 def test_xirr_rejects_same_day_and_offsetting_cash_flows():
-    from session_svc.calculators import formula_language as scenario_lang
+    from session_svc.calculators.formula import finance, grammar
 
     def _run_xirr(cfs: list[float], dates: list[str]):
         doc = {
@@ -306,7 +308,7 @@ def test_xirr_rejects_same_day_and_offsetting_cash_flows():
         ([-100, 120], ["2025-01-01", "2025-01-01"]),
     ]:
         got = _run_xirr(cfs, dates)
-        assert isinstance(got, scenario_lang.Failure), (cfs, dates, got)
+        assert isinstance(got, grammar.Failure), (cfs, dates, got)
 
     assert math.isclose(
         _run_xirr([-100, 50, -50, 121], ["2025-01-01", "2025-06-01", "2025-06-01", "2026-01-01"]),
@@ -317,30 +319,30 @@ def test_xirr_rejects_same_day_and_offsetting_cash_flows():
         _run_xirr([0, -100, 121], ["2025-01-01", "2026-01-01", "2027-01-01"]), 0.21, rel_tol=1e-9
     )
     assert math.isclose(_run_xirr([-100, 1], ["2025-01-01", "2026-01-01"]), -0.99, rel_tol=1e-9)
-    assert math.isclose(scenario_lang.xirr([-100.0, 121.0], [45658.9, 46023.1]), 0.21, rel_tol=1e-9)
+    assert math.isclose(finance.xirr([-100.0, 121.0], [45658.9, 46023.1]), 0.21, rel_tol=1e-9)
 
 
 def test_solve_accepts_unique_root_at_grid_point():
-    from session_svc.calculators import formula_language as scenario_lang
+    from session_svc.calculators.formula import finance
 
-    for idx in (0, 100, 200, 300, len(scenario_lang._FACTORS) - 1):
-        x0 = scenario_lang._FACTORS[idx]
+    for idx in (0, 100, 200, 300, len(finance._FACTORS) - 1):
+        x0 = finance._FACTORS[idx]
         cfs = [-x0 * 1000.0, 1000.0, -x0 * 1000.0, 1000.0]
         val = 0.0
         for v in cfs[::-1]:
             val = val * x0 + v
         cfs[0] -= val
         expected_rate = 1.0 / x0 - 1.0
-        got_rate = scenario_lang.irr(cfs)
+        got_rate = finance.irr(cfs)
         assert math.isclose(got_rate, expected_rate, rel_tol=1e-9), (idx, got_rate, expected_rate)
 
-    u0 = scenario_lang._LOG_RATES[200]
+    u0 = finance._LOG_RATES[200]
     days = [45658.0, 46023.0, 46388.0, 46753.0]
     cfs_x = [-1000.0, 1000.0 * math.exp(u0), -1000.0, 1000.0 * math.exp(u0)]
     origin = 3.0 if u0 < 0 else 0.0
     val_x = sum(v * math.exp(-u0 * (k - origin)) for k, v in enumerate(cfs_x))
     cfs_x[0] -= val_x * math.exp(-u0 * origin)
-    assert math.isclose(scenario_lang.xirr(cfs_x, days), math.exp(u0) - 1.0, rel_tol=1e-9)
+    assert math.isclose(finance.xirr(cfs_x, days), math.exp(u0) - 1.0, rel_tol=1e-9)
 
 
 def _grid(keys: list, key: str = "ltv", *, formulas: tuple[dict, ...] = (), **ltv) -> dict:

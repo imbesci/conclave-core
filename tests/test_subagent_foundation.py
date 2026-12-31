@@ -78,7 +78,7 @@ def ask(cf, task):
 def background(cf, w, **extra):
     """A run that a feature started, which ends with a result."""
     from session_svc.app import db
-    from session_svc.tasks.tasks_api import _create_task_in_tx
+    from session_svc.tasks.creation import _create_task_in_tx
 
     with db.tx() as conn:
         return _create_task_in_tx(
@@ -464,7 +464,7 @@ def test_other_replicas_hear_of_a_subagents_steps_and_its_end(cf, world):
 
 
 def test_busy_subagents_never_push_out_each_others_steps():
-    from session_svc.live.hub import MAX_ACTIVITIES_PER_AGENT, MAX_TOTAL_ACTIVITIES, TaskStreamDraft
+    from session_svc.live.drafts import MAX_ACTIVITIES_PER_AGENT, MAX_TOTAL_ACTIVITIES, TaskStreamDraft
 
     live = TaskStreamDraft(task_id="root", space_id="s", epoch=1, role="lead")
 
@@ -708,7 +708,7 @@ def test_files_of_a_subagent_that_did_not_finish_are_only_in_the_lineage(cf, wor
 
 
 def test_a_file_a_subagent_made_counts_when_judging_a_short_answer(cf, world):
-    from session_svc.verification.verification import _is_trivial_confirmation
+    from session_svc.verification.checks.recipients import _is_trivial_confirmation
 
     root = lead(cf, world)
     kid = child(cf, world, root)
@@ -725,7 +725,7 @@ def test_a_file_a_subagent_made_counts_when_judging_a_short_answer(cf, world):
 
 @pytest.mark.parametrize("ended", ["failed", "cancelled"])
 def test_a_file_of_a_subagent_that_did_not_finish_does_not_count(cf, world, ended):
-    from session_svc.verification.verification import _is_trivial_confirmation
+    from session_svc.verification.checks.recipients import _is_trivial_confirmation
 
     root = lead(cf, world)
     bad, good = child(cf, world, root), child(cf, world, root)
@@ -746,7 +746,7 @@ def test_a_file_of_a_subagent_that_did_not_finish_does_not_count(cf, world, ende
 
 @pytest.mark.parametrize("ended", ["failed", "cancelled"])
 def test_search_offers_no_file_of_a_subagent_that_did_not_finish(cf, world, ended):
-    from session_svc.search.sources import SOURCES
+    from session_svc.search.sources.results import SOURCES
 
     room, word = world["room"], cf.uid("zebra")
     root = lead(cf, world)
@@ -853,7 +853,7 @@ def test_allowed_tools_only_ever_narrow_a_subagent(cf, world):
 
 
 def test_a_subagent_may_never_reset_or_release_a_sandbox(cf, world):
-    from session_svc.config.common import check_tool_policy_allowed
+    from session_svc.config.tool_policy import check_tool_policy_allowed
 
     root = lead(cf, world)
     kid = child(cf, world, root)
@@ -875,7 +875,7 @@ def test_a_subagent_may_never_reset_or_release_a_sandbox(cf, world):
 
 
 def test_a_subagent_gets_nothing_once_its_run_is_over(cf, world):
-    from session_svc.config.common import check_tool_policy_allowed
+    from session_svc.config.tool_policy import check_tool_policy_allowed
 
     root = lead(cf, world)
     kid = child(cf, world, root)
@@ -919,12 +919,12 @@ async def test_a_token_minted_before_the_run_ended_is_refused_after(cf, world, m
 
 @pytest.fixture()
 def handled():
-    from session_svc.tasks import launches
+    from session_svc.tasks.launches import outcomes
 
     seen: list = []
-    launches.on_result("subagent_test")(lambda conn, o: seen.append(o))
+    outcomes.on_result("subagent_test")(lambda conn, o: seen.append(o))
     yield seen
-    launches._HANDLERS.pop("subagent_test", None)
+    outcomes._HANDLERS.pop("subagent_test", None)
 
 
 @pytest.mark.parametrize("body", [{"result": {"value": 1}}, {"error": "gave up"}], ids=["result", "error"])
@@ -961,7 +961,7 @@ def meanwhile(cf, fn):
 
 @pytest.mark.parametrize("ended", ["done", "cancelled"])
 def test_a_subagent_started_while_its_run_ends_ends_with_it(cf, world, ended):
-    from session_svc.tasks.tasks_api import _create_task_in_tx
+    from session_svc.tasks.creation import _create_task_in_tx
 
     root = lead(cf, world)
     with cf.tx() as conn:
@@ -973,7 +973,7 @@ def test_a_subagent_started_while_its_run_ends_ends_with_it(cf, world, ended):
 
 
 def test_a_subagent_asked_for_while_its_run_ends_is_refused(cf, world):
-    from session_svc.tasks.tasks_api import end_run
+    from session_svc.tasks.ending import end_run
 
     root = lead(cf, world)
     body = {"agent_role": world["role"], "parent_task_id": root}
@@ -1041,7 +1041,7 @@ def test_every_way_an_answer_lands_ends_the_subagents_too(cf, world, how):
 
 
 def test_the_sweep_ends_subagents_whose_run_is_over(cf, world):
-    from session_svc.tasks.tasks_api import end_lost_runs
+    from session_svc.tasks.ending import end_lost_runs
 
     over, going, also_over = lead(cf, world), lead(cf, world), lead(cf, world)
     orphan, ended, fine = child(cf, world, over), child(cf, world, also_over), child(cf, world, going)

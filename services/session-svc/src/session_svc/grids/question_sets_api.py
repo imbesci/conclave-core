@@ -17,9 +17,10 @@ from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field, StringConstraints
 
 from session_svc.files.uploads import _division_upload_labels
-from session_svc.grids.questions import STARTER_SETS, Question
+from session_svc.grids.questions.rules import Question
+from session_svc.grids.questions.starter_sets import STARTER_SETS
 from session_svc.grids.reading import MAX_COLUMNS, Reader
-from session_svc.spaces.membership import _principal
+from session_svc.spaces.membership.lookups import _principal
 
 MAX_SETS_PER_PERSON = 200
 
@@ -52,11 +53,11 @@ def set_labels(conn, set_ids: list[str], reader: Reader) -> list[int]:
 
 def _where_kept(conn, body: SetIn) -> tuple[int | None, list[int]]:
     """The epoch and labels a set gets from the space it is shared with (plus DLP labels for personal sets)."""
-    from session_svc.governance.content_guard import (
+    from session_svc.governance.content_guard.checking import (
         classify_and_check_room_content,
         classify_text_to_label_ids,
-        extract_text_values,
     )
+    from session_svc.governance.content_guard.normalizing import extract_text_values
 
     if "\x00" in body.name + body.description:
         raise HTTPException(400, "Text can't contain NUL characters.")
@@ -80,7 +81,7 @@ def _where_kept(conn, body: SetIn) -> tuple[int | None, list[int]]:
         if dlp_lids and not label_set_readable(dlp_lids, viewer_permitted(conn, body.actor)):
             raise HTTPException(403, "This content is restricted and cannot be saved here.")
         return None, dlp_lids
-    from session_svc.access.viewer_access import room_scope
+    from session_svc.access.viewer_access.rooms import room_scope
 
     space, _min_epoch, _mine = room_scope(
         conn, body.space_id, body.actor, not_member_detail="You're not in that space."
@@ -119,8 +120,8 @@ def build_question_sets_router(db: Database) -> APIRouter:
     @router.get("/v1/question-sets")
     def list_sets(viewer: str, _=EdgeOrCoreCaller) -> list[dict]:
         with db.tx() as conn:
-            from session_svc.access.viewer_access import require_active_principal
-            from session_svc.governance.compliance import expire_wall_crossings
+            from session_svc.access.viewer_access.rooms import require_active_principal
+            from session_svc.governance.compliance.wall_crossings import expire_wall_crossings
 
             require_active_principal(conn, viewer)
             expire_wall_crossings(conn, principal_id=viewer)
@@ -154,7 +155,7 @@ def build_question_sets_router(db: Database) -> APIRouter:
         with db.tx() as conn:
             if not _principal(conn, body.actor).get("active", True):
                 raise HTTPException(403, "account is inactive")
-            from session_svc.features.features import is_feature_enabled
+            from session_svc.features.evaluation import is_feature_enabled
 
             if not is_feature_enabled(conn, "data_rooms", body.actor, space_id=body.space_id):
                 raise HTTPException(403, "Data rooms are disabled by feature flag policy.")
@@ -185,8 +186,8 @@ def build_question_sets_router(db: Database) -> APIRouter:
             return _shown(row, body.actor)
 
     def _own(conn, set_id: str, actor: str) -> dict:
-        from session_svc.access.viewer_access import require_active_principal
-        from session_svc.features.features import is_feature_enabled
+        from session_svc.access.viewer_access.rooms import require_active_principal
+        from session_svc.features.evaluation import is_feature_enabled
 
         require_active_principal(conn, actor)
         row = conn.execute("select * from question_set where set_id = %s for update", (set_id,)).fetchone()

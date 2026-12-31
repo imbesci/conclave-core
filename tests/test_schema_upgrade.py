@@ -55,13 +55,13 @@ def _utc(text: str) -> datetime:
 
 
 def _seal(tag: str, secret: str) -> tuple[bytes, bytes]:
-    from session_svc.config.secrets_crypto import _encrypt_provider_secret
+    from session_svc.config.secrets.encryption import _encrypt_provider_secret
 
     return _encrypt_provider_secret(tag, secret)
 
 
 def _open(tag: str, row: dict) -> str:
-    from session_svc.config.secrets_crypto import _decrypt_provider_secret
+    from session_svc.config.secrets.encryption import _decrypt_provider_secret
 
     return _decrypt_provider_secret(tag, row["ciphertext"], row["nonce"])
 
@@ -733,7 +733,7 @@ def test_the_adapters_report_is_on_the_channel_and_is_not_audited(upgraded):
 
 
 def test_every_bus_event_is_an_event_of_the_one_stream_and_reads_as_before(upgraded):
-    from session_svc.automation.event_bus import bus_events_by_id
+    from session_svc.automation.event_bus.bus_events import bus_events_by_id
 
     conn, _ = upgraded
     legacy = BUS["legacy"]
@@ -806,7 +806,8 @@ def test_every_bus_event_is_an_event_of_the_one_stream_and_reads_as_before(upgra
 
 def test_no_reader_of_events_is_given_anything_twice(upgraded):
     from session_svc.automation import events
-    from session_svc.automation.event_bus import _BUS_VISIBLE_KINDS, DISPATCHER
+    from session_svc.automation.event_bus.dispatching import DISPATCHER
+    from session_svc.automation.event_bus.matching import _BUS_VISIBLE_KINDS
 
     conn, _ = upgraded
     cursors = {
@@ -967,7 +968,7 @@ def test_a_fresh_database_gets_the_same_tables(apps):
     ("key", "on"), [("verification.answers", False), ("pages.store", True), ("pages.libraries", True)]
 )
 def test_how_a_part_of_a_feature_starts_and_the_catalogue_agrees_with_the_migration(upgraded, key, on):
-    from session_svc.features.features import CATALOG_BY_KEY
+    from session_svc.features.catalog import CATALOG_BY_KEY
 
     conn, _ = upgraded
     row = conn.execute("select * from feature_flag where feature_key = %s", (key,)).fetchone()

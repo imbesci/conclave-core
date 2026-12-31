@@ -12,25 +12,14 @@ import re
 from dataclasses import dataclass, field, replace
 from typing import Any
 
-from session_svc.claims.evidence import (
-    HeaderContext,
-    TableRowContext,
-    figure_supported,
-    figures_in,
-    match_quote,
-    matching_figures,
-    normalize,
-    split_table_cells,
-    table_context_for,
-)
-from session_svc.grids.questions import (
-    dates_in,
-    display_value,
-    number_claims,
-    parse_answer,
-    spell_out,
-    unit_currency,
-)
+from session_svc.claims.evidence.figures import figure_supported, figures_in, matching_figures
+from session_svc.claims.evidence.headers import HeaderContext, TableRowContext
+from session_svc.claims.evidence.quotes import match_quote
+from session_svc.claims.evidence.table_cells import split_table_cells
+from session_svc.claims.evidence.tables import normalize, table_context_for
+from session_svc.grids.questions.currencies import unit_currency
+from session_svc.grids.questions.dates import dates_in, display_value, parse_answer
+from session_svc.grids.questions.number_words import number_claims, spell_out
 
 NOT_FOUND = "Couldn't find this in the document"
 CELL_SEPARATOR = " | "

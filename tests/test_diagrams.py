@@ -7,11 +7,12 @@ import json
 
 import pytest
 from conftest import CoreFactory, ok
-from session_svc.diagrams import model as dm
+from session_svc.diagrams.model import compiling, describing, limits, merging, patching, sanitizing
+from session_svc.diagrams.model import indices as model_indices
 
 
 def test_compile_semantic_spec_auto_layout_magnetic_arrows_frames_and_indices():
-    doc = dm.compile_semantic_spec(
+    doc = compiling.compile_semantic_spec(
         title="Payment Architecture",
         description="Client to settlement ledger",
         layout="lr",
@@ -55,14 +56,14 @@ def test_compile_semantic_spec_auto_layout_magnetic_arrows_frames_and_indices():
     assert fr["x"] < by_id["api"]["x"]
     assert fr["x"] + fr["width"] > by_id["ledger"]["x"] + by_id["ledger"]["width"]
 
-    sem = dm.summarize_semantic(doc)
+    sem = describing.summarize_semantic(doc)
     assert (sem["frame_count"], sem["node_count"], sem["edge_count"]) == (1, 3, 2)
     assert any(e["from"] == "client" and e["to"] == "api" and e["label"] == "HTTPS" for e in sem["edges"])
 
 
 def test_compile_semantic_spec_cyclic_graph_does_not_crash():
     """M13: State machines with cycles (idle->running, idle->paused, running<->paused) must lay out cleanly."""
-    doc = dm.compile_semantic_spec(
+    doc = compiling.compile_semantic_spec(
         title="Task State Machine",
         layout="lr",
         nodes=[
@@ -77,13 +78,13 @@ def test_compile_semantic_spec_cyclic_graph_does_not_crash():
             {"from": "paused", "to": "running"},
         ],
     )
-    sem = dm.summarize_semantic(doc)
+    sem = describing.summarize_semantic(doc)
     assert (sem["node_count"], sem["edge_count"]) == (3, 4)
 
 
 def test_compile_semantic_spec_returns_actionable_problems():
-    with pytest.raises(dm.DiagramProblems) as exc_info:
-        dm.compile_semantic_spec(
+    with pytest.raises(limits.DiagramProblems) as exc_info:
+        compiling.compile_semantic_spec(
             title="Bad Diagram",
             nodes=[{"id": "a", "type": "rectangle", "label": "A", "frameId": "missing_frame"}],
             edges=[{"from": "a", "to": "missing_node"}],
@@ -93,7 +94,7 @@ def test_compile_semantic_spec_returns_actionable_problems():
 
 
 def test_apply_patch_preserves_human_freedraw_reroutes_arrows_and_fixes_m14():
-    v1 = dm.compile_semantic_spec(
+    v1 = compiling.compile_semantic_spec(
         title="Co-edit Canvas",
         nodes=[
             {"id": "z1", "type": "frame", "label": "Zone 1"},
@@ -136,7 +137,7 @@ def test_apply_patch_preserves_human_freedraw_reroutes_arrows_and_fixes_m14():
     )
     old_arrow_x = next(e["x"] for e in v1["elements"] if e["id"] == "e1")
 
-    v2 = dm.apply_patch(
+    v2 = patching.apply_patch(
         v1,
         update_nodes=[{"id": "b", "x": 650, "y": 240, "label": "Compliance Review"}],
         add_nodes=[
@@ -150,7 +151,7 @@ def test_apply_patch_preserves_human_freedraw_reroutes_arrows_and_fixes_m14():
     assert by_id["e1"]["x"] != old_arrow_x or by_id["e1"]["points"][-1][1] > 0
     assert by_id["z1"]["x"] + by_id["z1"]["width"] >= by_id["a2"]["x"] + by_id["a2"]["width"]
 
-    v3 = dm.apply_patch(
+    v3 = patching.apply_patch(
         v2,
         remove_ids=["c"],
         add_nodes=[{"id": "c", "type": "ellipse", "label": "Reborn Approved", "color": "blue"}],
@@ -168,8 +169,8 @@ def test_apply_patch_preserves_human_freedraw_reroutes_arrows_and_fixes_m14():
         ),
         ({"update_edges": [{"id": "e1", "bogus_field": 123}]}, "bogus_field"),
     ):
-        with pytest.raises(dm.DiagramProblems) as exc:
-            dm.apply_patch(v3, **kw)
+        with pytest.raises(limits.DiagramProblems) as exc:
+            patching.apply_patch(v3, **kw)
         assert expected in str(exc.value)
 
 
@@ -181,24 +182,24 @@ def test_reconcile_elements_excalidraw_tie_break_order_independence_version_clam
     """Verifies M5 (link policy), M8 (lower versionNonce wins ties), L2 (version clamping), and M12 (tombstones)."""
     el_a = _rect("n1", 10, 10, 100, 50, version=2, versionNonce=50)
     el_b = _rect("n1", 90, 40, 100, 50, version=2, versionNonce=10)
-    assert dm.reconcile_elements([el_a], [el_b])[0][0]["x"] == 90
-    assert dm.reconcile_elements([el_b], [el_a])[0][0]["x"] == 90
+    assert merging.reconcile_elements([el_a], [el_b])[0][0]["x"] == 90
+    assert merging.reconcile_elements([el_b], [el_a])[0][0]["x"] == 90
 
-    m_dup, ch_dup, sb_dup = dm.reconcile_elements_with_sync(
+    m_dup, ch_dup, sb_dup = merging.reconcile_elements_with_sync(
         [el_a], [_rect("dup_el", version=87, versionNonce=11)], clamp_version_jumps=True
     )
     assert len(ch_dup) == 1 and m_dup[-1]["version"] == 87 and sb_dup == []
 
-    m_poison, _, sb_poison = dm.reconcile_elements_with_sync(
+    m_poison, _, sb_poison = merging.reconcile_elements_with_sync(
         [el_a],
         [_rect("n1", 500, 500, 100, 50, version=2_000_000_000, versionNonce=1)],
         clamp_version_jumps=True,
     )
-    clamped = 2 + dm.MAX_VERSION_JUMP_EXISTING
+    clamped = 2 + limits.MAX_VERSION_JUMP_EXISTING
     assert m_poison[0]["version"] == clamped and len(sb_poison) == 1 and sb_poison[0]["version"] == clamped
 
     assert (
-        dm.reconcile_elements_with_sync(
+        merging.reconcile_elements_with_sync(
             [el_a], [{"id": "ghost_del", "type": "rectangle", "isDeleted": True}]
         )[1]
         == []
@@ -209,11 +210,11 @@ def test_reconcile_elements_excalidraw_tie_break_order_independence_version_clam
         {"id": "back", "type": "rectangle", "index": "a0"},
         {"id": "new_no_idx", "type": "rectangle"},
     ]
-    dm.assign_missing_indices(z_els)
+    model_indices.assign_missing_indices(z_els)
     assert [e["id"] for e in z_els] == ["back", "front", "new_no_idx"]
     assert z_els[0]["index"] < z_els[1]["index"] < z_els[2]["index"]
 
-    corpus = dm.dlp_scan_corpus(
+    corpus = describing.dlp_scan_corpus(
         elements=[
             {"id": "t1", "type": "text", "text": "AKIAIOSFOD"},
             {"id": "decoy", "type": "text", "text": "totally benign decoy box"},
@@ -229,12 +230,14 @@ def test_reconcile_elements_excalidraw_tie_break_order_independence_version_clam
         "/\\evil.example",
         "/\t/evil.example",
     ):
-        san = dm.sanitize_raw_element({"id": "lk", "type": "rectangle", "link": bad_link})
+        san = sanitizing.sanitize_raw_element({"id": "lk", "type": "rectangle", "link": bad_link})
         assert san is not None and san["link"] is None, f"failed to strip {bad_link!r}"
-    good = dm.sanitize_raw_element({"id": "lk", "type": "rectangle", "link": "/diagrams/art_123?tab=1"})
+    good = sanitizing.sanitize_raw_element(
+        {"id": "lk", "type": "rectangle", "link": "/diagrams/art_123?tab=1"}
+    )
     assert good is not None and good["link"] == "/diagrams/art_123?tab=1"
 
-    san_dirty = dm.sanitize_raw_element(
+    san_dirty = sanitizing.sanitize_raw_element(
         {
             "id": "x1",
             "type": "rectangle",
@@ -246,7 +249,7 @@ def test_reconcile_elements_excalidraw_tie_break_order_independence_version_clam
     assert san_dirty is not None and "customData" not in san_dirty and "unknownKey" not in san_dirty
     assert san_dirty["strokeColor"] == "#1e293b"
 
-    doc, warnings = dm.normalize_document(
+    doc, warnings = merging.normalize_document(
         {
             "title": "Clean",
             "elements": [
@@ -262,10 +265,11 @@ def test_reconcile_elements_excalidraw_tie_break_order_independence_version_clam
 
 def test_reserved_connector_id_and_pointer_sanitization_c3_m16(apps):
     """M16: 'diagrams' is reserved; C3: malformed pointers never raise in sanitize_pointer or DiagramLiveHub."""
-    from session_svc.config import common as config_common
-    from session_svc.diagrams.live_editing import DiagramLiveHub, sanitize_pointer
+    from session_svc.config import connector_ids
+    from session_svc.diagrams.live_editing.hub import DiagramLiveHub
+    from session_svc.diagrams.live_editing.pointers import sanitize_pointer
 
-    assert "diagrams" in config_common._RESERVED_CONNECTOR_IDS
+    assert "diagrams" in connector_ids._RESERVED_CONNECTOR_IDS
     for bad_ptr in (
         None,
         "abc",
@@ -358,7 +362,7 @@ def _read_first_sse(client, url: str, params: dict) -> dict:
 
 def test_diagram_live_stream_delivers_out_of_order_events_n4(apps, world):
     """N4: Out-of-order cross-pod events (`seq+2` arriving before `seq+1`) must both be delivered, never dropped."""
-    from session_svc.diagrams.live_editing import DiagramLiveHub, diagram_hub
+    from session_svc.diagrams.live_editing.hub import DiagramLiveHub, diagram_hub
 
     s = apps["session"]
     v1 = s.post(
@@ -686,7 +690,7 @@ def test_c1_c2_m3_m6_l7_l11_live_isolation_laundering_prevention_and_opaque_conf
 
 def test_agent_tools_shared_pg_live_merge_m1_list_taint_and_m6_series_resolution(cf, world):
     """Verifies H3 (shared PG live state survives pod/hub wipe), M1 (diagrams.list taint), M6 (series_id resolves to latest)."""
-    from session_svc.diagrams.live_editing import diagram_hub
+    from session_svc.diagrams.live_editing.hub import diagram_hub
 
     s = cf.s
     task1_id = cf.task(world["solo"], world["ana"], role=world["role"])["task_id"]

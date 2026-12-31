@@ -118,7 +118,7 @@ def _tell(
         if not person or not person["active"] or person["is_service"]:
             continue
         if space_id:
-            from session_svc.governance.compliance import expire_wall_crossings
+            from session_svc.governance.compliance.wall_crossings import expire_wall_crossings
 
             expire_wall_crossings(conn, space_id=space_id, principal_id=pid)
             member = conn.execute(

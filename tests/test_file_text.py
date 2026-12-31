@@ -311,7 +311,8 @@ def test_a_diverged_session_keeps_the_text(apps, world):
 
 def test_stale_timeout_clears_partial_chunks_and_notifies_live_hub(apps, world, monkeypatch):
     from session_svc.app import db
-    from session_svc.files import file_text as ft
+    from session_svc.files.text import storage
+    from session_svc.files.text.routes import reading_jobs
 
     s, room, ann = apps["session"], world["room"], world["ann"]
     aid = upload(s, room, ann, name="Broken.pdf", text_pending=True)["artifact_id"]
@@ -328,17 +329,17 @@ def test_stale_timeout_clears_partial_chunks_and_notifies_live_hub(apps, world, 
     with db.tx() as conn:
         conn.execute(
             "update file_text set attempts = %s, claimed_at = now() - make_interval(secs => %s) where artifact_id = %s",
-            (ft.MAX_ATTEMPTS, ft.STALE_SECONDS + 60, aid),
+            (storage.MAX_ATTEMPTS, storage.STALE_SECONDS + 60, aid),
         )
 
     published: list[tuple[str, str]] = []
-    orig_pub = ft.hub.publish_space_event
+    orig_pub = reading_jobs.hub.publish_space_event
 
     def _spy(space_id, event_type, **kw):
         published.append((space_id, event_type))
         return orig_pub(space_id, event_type, **kw)
 
-    monkeypatch.setattr(ft.hub, "publish_space_event", _spy)
+    monkeypatch.setattr(reading_jobs.hub, "publish_space_event", _spy)
     s.post("/v1/file-text/claim", json={}).raise_for_status()
 
     with db.tx() as conn:

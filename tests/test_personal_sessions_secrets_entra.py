@@ -502,7 +502,7 @@ def test_entra_acg_group_sync_revocation_oid_and_fail_closed(ext_world):
         )
         assert resp.status_code == 422 and raw_secret not in resp.text
 
-    from session_svc.config.config_api import _secret_encryption_key
+    from session_svc.config.secrets.encryption import _secret_encryption_key
 
     prev_enc = os.environ.get("CONCLAVE_SECRET_ENC_KEY")
     try:

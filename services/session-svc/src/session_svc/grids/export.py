@@ -22,7 +22,7 @@ from session_svc.files.stored_files import (
     save_artifact,
 )
 from session_svc.files.uploads import _room_file_min_epoch
-from session_svc.grids.questions import strip_control_chars
+from session_svc.grids.questions.rules import strip_control_chars
 from session_svc.grids.reading import (
     MAX_ROWS,
     VISIBLE_ROWS,

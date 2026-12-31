@@ -13,7 +13,7 @@ from conclave_db import Database
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
 
-from session_svc.config.config_api import check_tool_policy_allowed
+from session_svc.config.tool_policy import check_tool_policy_allowed
 from session_svc.files.room_files import AgentsOrCoreCaller, active_task, log_reads
 from session_svc.grids.reading import (
     MAX_COLUMNS,

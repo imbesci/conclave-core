@@ -13,37 +13,33 @@ from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
 
 from session_svc.access.permissions import can, require_permission
-from session_svc.access.viewer_access import (
-    check_calculators_readable,
-    hidden_thread_roots,
-    room_scope,
-    visible_artifact,
-    visible_message,
-)
+from session_svc.access.viewer_access.calculators import check_calculators_readable
+from session_svc.access.viewer_access.messages import visible_artifact, visible_message
+from session_svc.access.viewer_access.rooms import room_scope
+from session_svc.access.viewer_access.threads import hidden_thread_roots
 from session_svc.agents.model_quality import PERIODS, model_quality
-from session_svc.claims.claims import PASSING, split_claims
-from session_svc.verification.send_gate import accept_claim, check_again, gate_view
-from session_svc.verification.signoff_api import (
-    approvals_of,
-    build_signoff_router,
-    clean,
-    reports_of,
-    viewer_can_see_verification_sources,
-    why_not_approve,
-)
-from session_svc.verification.verification import (
-    answers_checked,
-    check_message,
-    check_summary,
-    claims_of,
+from session_svc.claims.model import PASSING
+from session_svc.claims.splitting import split_claims
+from session_svc.verification.checks.settings import (
     current_check,
     has_failed_batches,
-    message_run,
-    message_text,
     room_modes,
     text_digest,
+)
+from session_svc.verification.checks.starting import (
+    answers_checked,
+    check_message,
+    message_run,
+    message_text,
     wants_check,
 )
+from session_svc.verification.checks.summaries import check_summary, claims_of
+from session_svc.verification.send_gate.viewing import accept_claim, check_again, gate_view
+from session_svc.verification.signoff.approvals import approvals_of
+from session_svc.verification.signoff.eligibility import viewer_can_see_verification_sources, why_not_approve
+from session_svc.verification.signoff.reports import reports_of
+from session_svc.verification.signoff.router import build_signoff_router
+from session_svc.verification.signoff.schemas import clean
 
 Gated = Literal["approval", "release"]
 
@@ -114,7 +110,7 @@ def answer_state(
 ) -> dict:
     """``shown`` is whether claim checks are on here for the viewer. Off, an answer looks like one nobody has checked, and
     only its approvals and reports are left."""
-    from session_svc.features.features import is_feature_enabled
+    from session_svc.features.evaluation import is_feature_enabled
 
     verif_on = is_feature_enabled(conn, "verification", viewer, space_id=space["space_id"])
     signoff_on = is_feature_enabled(conn, "desk_signoff", viewer, space_id=space["space_id"])
@@ -245,7 +241,7 @@ def build_verification_router(db: Database) -> APIRouter:
         """Check this answer now, or again after it changed or a check failed. Asking twice starts one check."""
         with db.tx() as conn:
             msg, space, mine = visible_message(conn, message_id, body.principal_id)
-            from session_svc.features.features import is_feature_enabled
+            from session_svc.features.evaluation import is_feature_enabled
 
             if not is_feature_enabled(conn, "verification", body.principal_id, space_id=space["space_id"]):
                 raise HTTPException(403, "Answer verification is disabled by feature flag policy.")
@@ -283,7 +279,7 @@ def build_verification_router(db: Database) -> APIRouter:
     def set_setting(space_id: str, body: SettingIn, _=EdgeOrCoreCaller) -> dict:
         with db.tx() as conn:
             space, _, _ = room_scope(conn, space_id, body.principal_id)
-            from session_svc.features.features import is_feature_enabled
+            from session_svc.features.evaluation import is_feature_enabled
 
             if not is_feature_enabled(conn, "verification", body.principal_id, space_id=space_id):
                 raise HTTPException(403, "Answer verification is disabled by feature flag policy.")
@@ -324,7 +320,7 @@ def build_verification_router(db: Database) -> APIRouter:
     def get_workbook_check(artifact_id: str, viewer: str, _=EdgeOrCoreCaller) -> dict:
         with db.tx() as conn:
             art, _space, mine = visible_artifact(conn, artifact_id, viewer)
-            from session_svc.features.features import is_feature_enabled
+            from session_svc.features.evaluation import is_feature_enabled
 
             if not is_feature_enabled(conn, "verification", viewer, space_id=art["space_id"]):
                 raise HTTPException(403, "Answer verification is disabled by feature flag policy.")
@@ -347,7 +343,7 @@ def build_verification_router(db: Database) -> APIRouter:
             raise HTTPException(400, "text contains an invalid character")
         with db.tx() as conn:
             art, _, _ = visible_artifact(conn, artifact_id, body.principal_id)
-            from session_svc.features.features import is_feature_enabled
+            from session_svc.features.evaluation import is_feature_enabled
 
             if not is_feature_enabled(conn, "verification", body.principal_id, space_id=art["space_id"]):
                 raise HTTPException(403, "Answer verification is disabled by feature flag policy.")
@@ -380,7 +376,7 @@ def build_verification_router(db: Database) -> APIRouter:
             raise HTTPException(400, f"choose one of {', '.join(map(str, PERIODS))} days")
         with db.tx() as conn:
             require_permission(conn, viewer, "models.manage")
-            from session_svc.features.features import is_feature_enabled
+            from session_svc.features.evaluation import is_feature_enabled
 
             if not is_feature_enabled(conn, "verification", viewer):
                 raise HTTPException(403, "Answer verification is disabled by feature flag policy.")

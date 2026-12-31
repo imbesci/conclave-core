@@ -189,7 +189,7 @@ def test_expired_wall_crossing_refused_immediately_on_every_endpoint(apps):
             )
         ),
     )
-    from session_svc.notifications import delivery as nd
+    from session_svc.notifications.delivery import visibility
 
     def _check_delivery_visible(e, t):
         with _tx() as conn:
@@ -198,7 +198,7 @@ def test_expired_wall_crossing_refused_immediately_on_every_endpoint(apps):
                 (e["dana"], f"wc_n_{t}"),
             ).fetchone()
             assert row is not None
-            assert not nd.visible(conn, row)
+            assert not visibility.visible(conn, row)
 
     probe_first("notify_delivery_visible", _check_delivery_visible)
     probe_first(

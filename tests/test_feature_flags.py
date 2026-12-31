@@ -75,7 +75,7 @@ def core(apps):
                approval_policy = '{"enable_stages":[{"kind":"owner","label":"Feature owner"}],"disable_requires_approval":false,"allow_owner_self_approve":true,"reminder_hours":24,"ttl_hours":168}'::jsonb"""
     )
     with psycopg.connect(os.environ["CONCLAVE_APP_DB_URL"], autocommit=True, row_factory=dict_row) as conn:
-        from session_svc.config.common import append_platform_config, latest_platform_config
+        from session_svc.config.platform_settings import append_platform_config, latest_platform_config
 
         if latest_platform_config(conn)["feature_private_room_policy"] != "acting_user":
             append_platform_config(
@@ -676,7 +676,7 @@ def test_migration_0073_preserves_denies_pilots_kills_and_timed_requests():
 
     import psycopg
     from psycopg.rows import dict_row
-    from session_svc.features.features import evaluate_features
+    from session_svc.features.evaluation import evaluate_features
 
     base = os.environ.get("CONCLAVE_TEST_PG", "postgresql://postgres@localhost:5432")
     scratch_db = "conclave_core_test_0073_audit"
@@ -890,7 +890,7 @@ def test_audit_fixes_bridge_verification_signoff_tracked_changes_and_pilots(core
     ).json()
 
     try:
-        from session_svc.teams.bridge import _check_bridge_egress
+        from session_svc.teams.bridge.deliveries import _check_bridge_egress
 
         core.post(
             "/v1/features/microsoft_teams/kill", json={"actor": P + "plat", "killed": True}
@@ -914,7 +914,8 @@ def test_audit_fixes_bridge_verification_signoff_tracked_changes_and_pilots(core
         core.post(
             "/v1/features/verification/kill", json={"actor": P + "plat", "killed": True}
         ).raise_for_status()
-        from session_svc.verification.verification import room_modes, wants_check
+        from session_svc.verification.checks.settings import room_modes
+        from session_svc.verification.checks.starting import wants_check
 
         with psycopg.connect(os.environ["CONCLAVE_APP_DB_URL"], row_factory=dict_row) as conn:
             assert room_modes(conn, sp)["effective"] == "off"
@@ -1009,7 +1010,7 @@ def test_audit_fixes_bridge_verification_signoff_tracked_changes_and_pilots(core
                values ('ffr_deny_ana_verif', 'verification', 'user', %s, 'deny', 'admin')""",
             P + "ana",
         )
-        from session_svc.verification.send_gate import _required
+        from session_svc.verification.send_gate.requesting import _required
 
         with psycopg.connect(os.environ["CONCLAVE_APP_DB_URL"], row_factory=dict_row) as conn:
             assert _required(conn, "approval", "apr_fake", sp, principal_id=P + "ana") is False
@@ -1030,7 +1031,7 @@ def test_migration_0073_differential_zero_leaks_and_subfeature_escalations():
 
     import psycopg
     from psycopg.rows import dict_row
-    from session_svc.features.features import evaluate_features
+    from session_svc.features.evaluation import evaluate_features
 
     base = os.environ.get("CONCLAVE_TEST_PG", "postgresql://postgres@localhost:5432")
     tpl_db = "conclave_core_test_0073_diff_tpl"

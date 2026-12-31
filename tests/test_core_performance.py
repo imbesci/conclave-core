@@ -21,12 +21,12 @@ from conclave_mcp_kit.auth import TaskTokenVerifier, _ParsedAccessToken, current
 from conclave_mcp_kit.guard import Guard
 from conclave_mcp_kit.stores import close_pools, labeled_tx
 from conclave_service import _validate_json_tree
-from conclave_telemetry.logging import scrub_text
+from conclave_telemetry.scrubbing import scrub_text
 from conftest import CoreFactory, ok
 from cryptography.hazmat.primitives.asymmetric import ec
 from mcp.server.auth.middleware.auth_context import auth_context_var
 from mcp.server.auth.middleware.bearer_auth import AuthenticatedUser
-from session_svc.governance.content_guard import (
+from session_svc.governance.content_guard.normalizing import (
     _HOMOGLYPH_TABLE,
     _SEPARATOR_EVASION_CHARS,
     _is_invisible_dlp_char,

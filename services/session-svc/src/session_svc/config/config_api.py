@@ -15,23 +15,18 @@ from conclave_db import Database
 from fastapi import APIRouter
 
 from session_svc.access.roles_api import build_access_roles_router
-from session_svc.approvals.approval_engine import (
-    build_approval_policy_router,
-    can_decide_approval_stage,
-    ensure_approval_satisfies_stages,
-    evaluate_approval_policies,
-)
-from session_svc.config.common import (
-    _require_active,
-    can_view_playbook,
-    canonical_tool_args,
-    check_tool_policy_allowed,
-    latest_platform_config,
-    principal_roles,
-)
-from session_svc.config.platform_config_api import build_platform_config_router
-from session_svc.config.secrets_crypto import _secret_encryption_key, build_secrets_router
-from session_svc.spaces.divisions_api import build_divisions_playbooks_router
+from session_svc.approvals.policy_matching import evaluate_approval_policies
+from session_svc.approvals.policy_router import build_approval_policy_router
+from session_svc.approvals.stages import can_decide_approval_stage, ensure_approval_satisfies_stages
+from session_svc.config.platform.router import build_platform_config_router
+from session_svc.config.platform_settings import latest_platform_config
+from session_svc.config.playbook_access import can_view_playbook
+from session_svc.config.roles import _require_active, principal_roles
+from session_svc.config.secrets.encryption import _secret_encryption_key
+from session_svc.config.secrets.router import build_secrets_router
+from session_svc.config.tool_arguments import canonical_tool_args
+from session_svc.config.tool_policy import check_tool_policy_allowed
+from session_svc.spaces.divisions.router import build_divisions_playbooks_router
 
 __all__ = [
     "_require_active",

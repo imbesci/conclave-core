@@ -118,7 +118,7 @@ def test_prejoin_and_restricted_thread_replies_and_tasks_hidden_everywhere(apps)
 
     apr_id = f"apr_pj_{t}"
     from session_svc.live.hub import hub
-    from session_svc.verification.verification import text_digest
+    from session_svc.verification.checks.settings import text_digest
 
     with _tx() as conn:
         lbl_empty = conn.execute(

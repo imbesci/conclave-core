@@ -15,10 +15,10 @@ from conclave_labels import label_set_readable
 from conclave_service import new_id
 from fastapi import HTTPException
 
-from session_svc.access.viewer_access import own_rooms_scope
+from session_svc.access.viewer_access.rooms import own_rooms_scope
 from session_svc.files.stored_files import MAX_CHUNK_CHARS, clean_name
 from session_svc.live.hub import hub
-from session_svc.spaces.membership import act_as
+from session_svc.spaces.membership.acting_for import act_as
 
 
 def safe_artifact_filename(title: str, default_stem: str, extension: str) -> str:

@@ -15,20 +15,15 @@ from conclave_service import EdgeOrCoreCaller, new_id
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field, field_validator
 
-from session_svc.calculators.library import require_active_human
-from session_svc.documents.artifacts_api import _scan_inline_dlp
-from session_svc.governance.content_guard import check_text_dlp_global
-from session_svc.notifications.event_notices import principal_name
-from session_svc.pages.pages_api import (
-    NOT_FOUND,
-    _lock_share,
-    _page,
-    _require_enabled,
-    can_decide_page_share,
-    resolve_access,
-    store_enabled,
-)
-from session_svc.spaces.membership import act_as
+from session_svc.calculators.library.access import require_active_human
+from session_svc.documents.artifacts.content_scan import _scan_inline_dlp
+from session_svc.governance.content_guard.checking import check_text_dlp_global
+from session_svc.notifications.event_notices.common import principal_name
+from session_svc.pages.access import _page, _require_enabled, resolve_access
+from session_svc.pages.schemas import NOT_FOUND
+from session_svc.pages.sharing import can_decide_page_share
+from session_svc.pages.versions import _lock_share, store_enabled
+from session_svc.spaces.membership.acting_for import act_as
 
 MAX_VALUE_BYTES = 50_000
 MAX_PAGE_BYTES = 5_000_000

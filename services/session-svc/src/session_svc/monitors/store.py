@@ -9,8 +9,9 @@ from typing import Any
 from conclave_labels import label_set_readable
 from fastapi import HTTPException
 
-from session_svc.access.viewer_access import room_scope
-from session_svc.monitors import rules
+from session_svc.access.viewer_access.rooms import room_scope
+from session_svc.monitors.rules import comparing, conditions, evaluating, units
+from session_svc.monitors.rules import values as rules_values
 from session_svc.monitors.schedule import checks_per_month, describe_schedule
 
 CHART_POINTS = 400
@@ -57,7 +58,7 @@ def visible_monitor(conn, monitor_id: str, viewer: str, *, lock: bool = False) -
             raise missing
     if not scope.may_read(m):
         raise missing
-    from session_svc.features.features import is_feature_enabled
+    from session_svc.features.evaluation import is_feature_enabled
 
     if not is_feature_enabled(conn, "monitors", viewer, space_id=m["space_id"]):
         raise HTTPException(403, "Monitors & watchlists are disabled by feature flag policy.")
@@ -144,7 +145,7 @@ def applies(cond: dict, subject_id: str, figure_id: str) -> bool:
 
 def _breached(m: dict, subject_id: str, figure_id: str, now: dict | None, start: dict | None) -> list[str]:
     """Which conditions hold right now for this value, judged only from what the viewer can see."""
-    value = rules.from_row(now) if now else None
+    value = evaluating.from_row(now) if now else None
     if value is None:
         return []
     out = []
@@ -152,8 +153,10 @@ def _breached(m: dict, subject_id: str, figure_id: str, now: dict | None, start:
         if not applies(c, subject_id, figure_id):
             continue
         try:
-            verdict = rules.evaluate(c, value, last=None, baseline=rules.from_row(start) if start else None)
-        except rules.ValueProblem:
+            verdict = evaluating.evaluate(
+                c, value, last=None, baseline=evaluating.from_row(start) if start else None
+            )
+        except units.ValueProblem:
             continue
         if verdict.holds:
             out.append(c["id"])
@@ -173,18 +176,18 @@ def _check_out(c: dict) -> dict[str, Any]:
     return {k: c[k] for k in ("check_id", "trigger", "status", "problem", "created_at", "ended_at")}
 
 
-def _limits(m: dict, subject_id: str, figure_id: str, now: rules.Typed | None) -> list[dict[str, Any]]:
+def _limits(m: dict, subject_id: str, figure_id: str, now: rules_values.Typed | None) -> list[dict[str, Any]]:
     """Limits to draw as lines on a chart, in the units its values use."""
     out = []
     for c in m["conditions"]:
-        if c["type"] not in rules.LEVELS or not applies(c, subject_id, figure_id):
+        if c["type"] not in conditions.LEVELS or not applies(c, subject_id, figure_id):
             continue
         try:
-            limit = rules.parse_value(c["limit"])
-            limit = rules.adopt(limit, now) if now else limit
+            limit = rules_values.parse_value(c["limit"])
+            limit = comparing.adopt(limit, now) if now else limit
             if now:
-                rules.comparable(now, limit)
-        except rules.ValueProblem:
+                comparing.comparable(now, limit)
+        except units.ValueProblem:
             continue
         if limit.value is not None:
             out.append({"value": float(limit.value), "shown": c["limit"], "type": c["type"]})
@@ -278,7 +281,7 @@ def summaries(conn, monitors: list[dict], scopes: dict[str, Viewer]) -> list[dic
                 "conditions": [
                     {
                         **c,
-                        "text": rules.describe(c, figure_names.get(c.get("figure") or "", ""))
+                        "text": conditions.describe(c, figure_names.get(c.get("figure") or "", ""))
                         + (f" ({subject_names[c['subject']]})" if c.get("subject") in subject_names else ""),
                     }
                     for c in m["conditions"]
@@ -329,7 +332,7 @@ def detail(conn, m: dict, scope: Viewer) -> dict[str, Any]:
         {
             "subject": s["id"],
             "figure": f["id"],
-            "limits": _limits(m, s["id"], f["id"], rules.from_row(points[-1])),
+            "limits": _limits(m, s["id"], f["id"], evaluating.from_row(points[-1])),
             "points": [
                 {
                     "at": p["created_at"],

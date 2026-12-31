@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import pytest
-from session_svc.claims.claims import check_by_rule, ready, split_claims
-from session_svc.claims.evidence import Source, is_unscaled
+from session_svc.claims.evidence.number_patterns import is_unscaled
+from session_svc.claims.evidence.sources import Source
+from session_svc.claims.ready_source import ready
+from session_svc.claims.rule_check import check_by_rule
+from session_svc.claims.splitting import split_claims
 
 
 def found(answer: str, text: str) -> str | None:

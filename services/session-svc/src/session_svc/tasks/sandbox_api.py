@@ -29,12 +29,14 @@ from conclave_service import EdgeOrCoreCaller, new_id, require_caller_roles
 from fastapi import APIRouter, HTTPException
 from pydantic import AwareDatetime, BaseModel, Field, field_validator
 
-from session_svc.access.viewer_access import room_scope, visible_thread
+from session_svc.access.viewer_access.rooms import room_scope
+from session_svc.access.viewer_access.threads import visible_thread
 from session_svc.automation.events import emit
-from session_svc.governance.compliance import expire_wall_crossings
+from session_svc.governance.compliance.wall_crossings import expire_wall_crossings
 from session_svc.live.hub import hub
 from session_svc.spaces.epochs import epoch_info
-from session_svc.spaces.membership import _principal, _space, _task
+from session_svc.spaces.membership.lookups import _principal, _space
+from session_svc.spaces.membership.task_context import _task
 
 RESET_KIND = "sandbox.reset"
 MAX_AUDIT_DETAIL_BYTES = 4000
@@ -358,7 +360,7 @@ def build_sandbox_router(db: Database) -> APIRouter:
         if "\x00" in body.actor or (body.thread_root_id and "\x00" in body.thread_root_id):
             raise HTTPException(400, "NUL bytes are not permitted in text fields")
         with db.tx() as conn:
-            from session_svc.access.viewer_access import effective_thread_visibility
+            from session_svc.access.viewer_access.threads import effective_thread_visibility
 
             space, _min_epoch, _mine = room_scope(conn, space_id, body.actor)
             thread = None if space["kind"] == "personal" else body.thread_root_id

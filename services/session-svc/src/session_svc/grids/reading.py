@@ -51,7 +51,7 @@ VISIBLE_ROWS = """
 
 def reader_in(conn, space: dict, principal_id: str) -> Reader | None:
     """What ``principal_id`` may read in ``space``; ``None`` if they aren't a member."""
-    from session_svc.access.viewer_access import room_scope
+    from session_svc.access.viewer_access.rooms import room_scope
 
     try:
         _space, floor, mine = room_scope(conn, space["space_id"], principal_id)
@@ -85,7 +85,7 @@ def open_grid(conn, grid_id: str, viewer: str, *, lock: bool = False) -> tuple[d
         raise HTTPException(
             404, "This grid isn't available. It may have been deleted, or you may no longer have access."
         )
-    from session_svc.features.features import is_feature_enabled
+    from session_svc.features.evaluation import is_feature_enabled
 
     if not is_feature_enabled(conn, "data_rooms", viewer, space_id=space["space_id"]):
         raise HTTPException(403, "Data rooms are disabled by feature flag policy.")

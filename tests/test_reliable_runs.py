@@ -25,14 +25,14 @@ def env(wf_env):
 
 def pass_over(cf) -> None:
     """Whatever happened so far is behind the dispatcher, and nothing waits to be tried again."""
-    from session_svc.automation.event_bus import _pass_over_events
+    from session_svc.automation.event_bus.dispatching import _pass_over_events
 
     with cf.tx() as conn:
         _pass_over_events(conn)
 
 
 def dispatch(cf) -> int:
-    from session_svc.automation.event_bus import dispatch_event_bus
+    from session_svc.automation.event_bus.dispatching import dispatch_event_bus
 
     with cf.tx() as conn:
         return dispatch_event_bus(conn)
@@ -81,15 +81,16 @@ def waiting(cf) -> list[dict]:
 
 
 def broken_launch(monkeypatch, error: Exception):
-    from session_svc.automation import workflows_api as api
+    from session_svc.automation.workflows import runs as workflows_api_runs
+    from session_svc.automation.workflows.routes import running
 
-    real = api.launch_workflow_run
+    real = workflows_api_runs.launch_workflow_run
 
     def fail(*a, **kw):
         raise error
 
-    monkeypatch.setattr(api, "launch_workflow_run", fail)
-    return lambda: monkeypatch.setattr(api, "launch_workflow_run", real)
+    monkeypatch.setattr(running, "launch_workflow_run", fail)
+    return lambda: monkeypatch.setattr(running, "launch_workflow_run", real)
 
 
 def test_a_workflow_waits_for_its_place_in_a_busy_room(env):
@@ -201,13 +202,13 @@ def test_a_resumed_workflow_waits_for_its_next_time(env):
 def test_schedules_pass_while_workflows_are_switched_off(env, monkeypatch):
     from session_svc.app import db
     from session_svc.automation.jobs import run_job
-    from session_svc.features import features
+    from session_svc.features import evaluation
 
     s, cf, room = env
     wf_id = workflow(s, room, CRON)
     fire_cron(cf, wf_id)
     with monkeypatch.context() as m:
-        m.setattr(features, "is_firm_feature_enabled", lambda *a, **kw: False)
+        m.setattr(evaluation, "is_firm_feature_enabled", lambda *a, **kw: False)
         run_job(db, "event-bus-dispatch")
     run_job(db, "event-bus-dispatch")
     assert runs(s, wf_id) == []
@@ -215,9 +216,10 @@ def test_schedules_pass_while_workflows_are_switched_off(env, monkeypatch):
 
 def test_events_pass_while_workflows_are_switched_off(env, monkeypatch):
     from session_svc.app import db
-    from session_svc.automation import event_bus, events
+    from session_svc.automation import events
+    from session_svc.automation.event_bus import dispatching
     from session_svc.automation.jobs import run_job
-    from session_svc.features import features
+    from session_svc.features import evaluation
 
     s, cf, room = env
     wf_id = workflow(s, room, EVENT, {"kind": "event", "event_pattern": "data.changed"})
@@ -226,7 +228,7 @@ def test_events_pass_while_workflows_are_switched_off(env, monkeypatch):
     with cf.tx() as conn:
         ours = events.emit(conn, "data.changed", space_id=room, ref_id=f"off_{wf_id}")
         tried = events.emit(conn, "data.changed", space_id=room, ref_id=f"tried_{wf_id}")
-        events.record_failure(conn, event_bus.DISPATCHER, tried, RuntimeError("busy"))
+        events.record_failure(conn, dispatching.DISPATCHER, tried, RuntimeError("busy"))
         conn.execute("update domain_event_failure set next_try_at = now() where event_id = %s", (tried,))
     trigger = cf.sql("select trigger_id from workflow_trigger where workflow_id = %s", wf_id)[0]["trigger_id"]
     cf.sql(
@@ -235,7 +237,7 @@ def test_events_pass_while_workflows_are_switched_off(env, monkeypatch):
     )
     assert [w["event_id"] for w in waiting(cf)] == [tried]
     with monkeypatch.context() as m:
-        m.setattr(features, "is_firm_feature_enabled", lambda *a, **kw: False)
+        m.setattr(evaluation, "is_firm_feature_enabled", lambda *a, **kw: False)
         run_job(db, "event-bus-dispatch")
     assert cf.sql("select 1 from workflow_trigger where batch_due_at is not null") == []
     assert waiting(cf) == []
@@ -261,13 +263,13 @@ def test_events_pass_while_workflows_are_switched_off(env, monkeypatch):
 
 
 def test_an_event_that_failed_is_tried_again_and_holds_up_no_other(env, monkeypatch):
-    from session_svc.automation import event_bus
+    from session_svc.automation.event_bus import dispatching, launching
 
     s, cf, room = env
     wf_id = workflow(s, room, {**EVENT, "concurrency_mode": "queue"})
     emit(cf, room, f"bad_{wf_id}")
     emit(cf, room, f"good_{wf_id}")
-    real = event_bus._can_trigger_fire_for_event
+    real = launching._can_trigger_fire_for_event
 
     def fussy(conn, trig, wf, ev):
         if ev["bus_event_id"] == f"bev_bad_{wf_id}":
@@ -275,7 +277,7 @@ def test_an_event_that_failed_is_tried_again_and_holds_up_no_other(env, monkeypa
         return real(conn, trig, wf, ev)
 
     with monkeypatch.context() as m:
-        m.setattr(event_bus, "_can_trigger_fire_for_event", fussy)
+        m.setattr(dispatching, "_can_trigger_fire_for_event", fussy)
         assert dispatch(cf) == 1
     assert [r["event_ids"] for r in runs(s, wf_id)] == [[f"bev_good_{wf_id}"]]
     assert [w["status"] for w in waiting(cf)] == ["retry"]

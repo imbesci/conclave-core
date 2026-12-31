@@ -16,10 +16,10 @@ from conclave_service import require_caller_roles
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
 
-from session_svc.config.config_api import check_tool_policy_allowed
-from session_svc.files.file_text import MAX_PAGES, MAX_SECTIONS, text_status
+from session_svc.config.tool_policy import check_tool_policy_allowed
+from session_svc.files.text.storage import MAX_PAGES, MAX_SECTIONS, text_status
 from session_svc.files.uploads import _escape_ilike, _room_file_min_epoch
-from session_svc.governance.content_guard import _intern_label
+from session_svc.governance.content_guard.admission import _intern_label
 from session_svc.spaces.epochs import epoch_info
 
 AgentsOrCoreCaller = require_caller_roles(
@@ -116,7 +116,7 @@ def _passage(art: dict, chunk: dict) -> tuple[str, list[int], dict[str, Any]]:
 
 def active_task(conn, task_id: str) -> tuple[dict, dict, int, set[int]]:
     """The running task, its space, the oldest epoch it may read here, and the labels it may read. 409 if it is stale."""
-    from session_svc.governance.compliance import expire_wall_crossings
+    from session_svc.governance.compliance.wall_crossings import expire_wall_crossings
 
     task = conn.execute("select * from task where task_id = %s", (task_id,)).fetchone()
     if not task:
@@ -148,7 +148,7 @@ def build_room_files_router(db) -> APIRouter:
             blocked = check_tool_policy_allowed(conn, task, space, "room_files.search")
             if blocked is not None:
                 raise HTTPException(403, blocked)
-            from session_svc.features.features import is_feature_enabled
+            from session_svc.features.evaluation import is_feature_enabled
 
             allow_scenario_files = is_feature_enabled(
                 conn, "calculators", task["requested_by"], space_id=space["space_id"]
@@ -270,7 +270,7 @@ def build_room_files_router(db) -> APIRouter:
             ):
                 raise HTTPException(404, "no such file in room")
             if art["kind"] == "scenario":
-                from session_svc.features.features import is_feature_enabled
+                from session_svc.features.evaluation import is_feature_enabled
 
                 if not is_feature_enabled(
                     conn, "calculators", task["requested_by"], space_id=space["space_id"]

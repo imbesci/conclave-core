@@ -334,12 +334,13 @@ def test_search_covers_grids_monitors_and_scenarios_with_governance(cf: CoreFact
 
 def test_verification_gate_blocks_share_bridge_and_chat_approval(cf: CoreFactory):
     """In `required` verification mode, unverified answers cannot be shared or bridged, and email approvals cannot be decided outside."""
-    from session_svc.approvals.approval_engine import _args_digest
-    from session_svc.config.common import canonical_tool_args
-    from session_svc.notifications import event_notices as notify_events
-    from session_svc.teams import chat_api
-    from session_svc.teams.bridge import sign_bridge_payload
-    from session_svc.verification import send_gate, verification
+    from session_svc.approvals.policy_matching import _args_digest
+    from session_svc.config.tool_arguments import canonical_tool_args
+    from session_svc.notifications.event_notices import settling
+    from session_svc.teams.bridge.schemas import sign_bridge_payload
+    from session_svc.teams.chat import visibility
+    from session_svc.verification.checks import settings, starting
+    from session_svc.verification.send_gate import requesting
 
     s = cf.s
     alice = _person(cf, "alice", "Alice Verify")
@@ -400,14 +401,14 @@ def test_verification_gate_blocks_share_bridge_and_chat_approval(cf: CoreFactory
     )
 
     with cf.tx() as conn:
-        chk = verification.start_check(
+        chk = starting.start_check(
             conn,
             kind="message",
             subject_id=mid,
             space_id=sid1,
             epoch=1,
             label_ids=[],
-            sha=verification.text_digest("Revenue reached $999M in Q4 2026."),
+            sha=settings.text_digest("Revenue reached $999M in Q4 2026."),
             root_task_id=tid,
             requested_by=alice,
             required=True,
@@ -473,9 +474,9 @@ def test_verification_gate_blocks_share_bridge_and_chat_approval(cf: CoreFactory
         conn.execute(
             "update notification_channel set enabled = true, allow_decisions = true where channel = 'teams'"
         )
-        loaded = notify_events.load_approval(conn, aid)
-        assert send_gate.approval_requires_in_app_check(conn, loaded, sid1) is True
-        assert chat_api.outside_block(conn, "teams", loaded, in_channel=False) is True
+        loaded = settling.load_approval(conn, aid)
+        assert requesting.approval_requires_in_app_check(conn, loaded, sid1) is True
+        assert visibility.outside_block(conn, "teams", loaded, in_channel=False) is True
         card_row = conn.execute(
             "select card_payload from channel_delivery where binding_id = %s and reference_id = %s",
             (bid, aid),
@@ -485,9 +486,9 @@ def test_verification_gate_blocks_share_bridge_and_chat_approval(cf: CoreFactory
 
 def test_thread_read_state_persists_and_brief_includes_grids(cf: CoreFactory):
     """Thread read timestamps persist in `thread_read` and return on feeds; morning brief includes updated grids."""
-    from session_svc.notifications import delivery as notify_delivery
-    from session_svc.notifications import morning_brief as brief
     from session_svc.notifications import preferences as notify_prefs
+    from session_svc.notifications.delivery import composing
+    from session_svc.notifications.morning_brief import building
 
     s = cf.s
     alice, bob = _person(cf, "alice", "Alice Thread"), _person(cf, "bob", "Bob Thread")
@@ -524,16 +525,16 @@ def test_thread_read_state_persists_and_brief_includes_grids(cf: CoreFactory):
             (row_id,),
         )
         conn.execute("update grid set updated_at = now() where grid_id = %s", (gid,))
-        b = brief.build_brief(conn, alice)
+        b = building.build_brief(conn, alice)
     grid_sec = next((sec for sec in b["sections"] if sec["id"] == "grids"), None)
     assert grid_sec is not None
     assert any(
         "Brief Credit Grid" in ln["text"] and ln["link"] == f"/grids/{gid}" for ln in grid_sec["lines"]
     )
     with cf.tx() as conn:
-        out = brief.outside_brief(conn, b, allow_body=False)
+        out = building.outside_brief(conn, b, allow_body=False)
     assert "Brief Credit Grid" not in json.dumps(out)
-    assert callable(notify_delivery.outside_message)
+    assert callable(composing.outside_message)
 
 
 def test_append_only_suite_tables_revoke_delete_for_conclave_core(cf: CoreFactory):

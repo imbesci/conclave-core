@@ -8,8 +8,12 @@ from decimal import Decimal
 import pytest
 from conclave_contracts import EvidenceRef
 from session_svc.claims.arithmetic import BadFormula, evaluate
-from session_svc.claims.claims import check_by_rule, identities_from_calculator, ready, recheck, split_claims
-from session_svc.claims.evidence import Source
+from session_svc.claims.calculator_identities import identities_from_calculator
+from session_svc.claims.evidence.sources import Source
+from session_svc.claims.ready_source import ready
+from session_svc.claims.rechecking import recheck
+from session_svc.claims.rule_check import check_by_rule
+from session_svc.claims.splitting import split_claims
 
 _CREDIT_CALC = {
     "title": "Credit Ratios",
@@ -562,14 +566,14 @@ def test_finding_12_sandbox_dataflow_blocks_fabricated_prints_and_keeps_table_sc
 def test_w1_w2_w5_w6_parenthetical_prose_tables_headers_and_credit_terms():
     """W-1, W-2, W-5, W-6: positive parenthetical prose, table scale/column propagation in check_by_rule & recheck,
     whole-word header unit rules, multi-column tables, and ordinary credit terms."""
-    from session_svc.verification import verification
+    from session_svc.verification.checks import prompting
 
     memo = src(
         "The borrower maintains a Revolving Credit Facility ($150M) with a commitment fee (50 bps) "
         "and available liquidity ($85M), providing covenant headroom (12.4%).",
         ref="memo#0",
     )
-    loc_memo = verification._locator([memo])
+    loc_memo = prompting._locator([memo])
     for answer, quote in (
         ("The Revolving Credit Facility is $150M.", "Revolving Credit Facility ($150M)"),
         ("The commitment fee is 50 bps.", "commitment fee (50 bps)"),
@@ -583,7 +587,7 @@ def test_w1_w2_w5_w6_parenthetical_prose_tables_headers_and_credit_terms():
     plain = src("Available liquidity is $85M.", ref="liq#0")
     c_paren = split_claims("Available liquidity ($85M) exceeds the minimum threshold.")[0]
     assert (
-        recheck(c_paren, said("supported", [plain.text], ref="liq#0"), verification._locator([plain])).verdict
+        recheck(c_paren, said("supported", [plain.text], ref="liq#0"), prompting._locator([plain])).verdict
         == "supported"
     )
     assert verdict("Net income was $50M.", src("Net Income: ($50M).", ref="loss#0")) is None
@@ -598,7 +602,7 @@ def test_w1_w2_w5_w6_parenthetical_prose_tables_headers_and_credit_terms():
     assert verdict("FY2025 net leverage was 4.10x.", table_src).verdict == "supported"
     assert verdict("FY2024 revenue was $344.0M.", table_src) is None
 
-    loc_tbl = verification._locator([table_src])
+    loc_tbl = prompting._locator([table_src])
     rev_row, ebitda_row = "| Revenue | 310.0 | 344.0 | +11.0% |", "| Adjusted EBITDA | 74.5 | 84.0 | +12.8% |"
     f_direct = recheck(
         split_claims("FY2025 revenue was $344.0M.")[0], said("supported", [rev_row], ref="q4#0"), loc_tbl
@@ -634,14 +638,12 @@ def test_w1_w2_w5_w6_parenthetical_prose_tables_headers_and_credit_terms():
     src_true, src_big = src("Autumn is 50 units.", ref="u#0"), src("Autumn is 50 million.", ref="b#0")
     assert (
         recheck(
-            c_autumn, said("supported", [src_true.text], ref="u#0"), verification._locator([src_true])
+            c_autumn, said("supported", [src_true.text], ref="u#0"), prompting._locator([src_true])
         ).verdict
         == "supported"
     )
     assert (
-        recheck(
-            c_autumn, said("supported", [src_big.text], ref="b#0"), verification._locator([src_big])
-        ).verdict
+        recheck(c_autumn, said("supported", [src_big.text], ref="b#0"), prompting._locator([src_big])).verdict
         == "unsupported"
     )
 
@@ -968,7 +970,7 @@ def test_inline_arithmetic_proves_derived_figure_in_stage1():
 def test_conclave_helpers_loader_accepted_for_sandbox_provenance():
     """Sandbox cells computed via conclave_helpers.load_table pass deterministic provenance check,
     while 'parse' and shadowed helper functions are rejected (C6)."""
-    from session_svc.claims.claims import _sandbox_code_provenance_ok
+    from session_svc.claims.code_check.provenance import _sandbox_code_provenance_ok
 
     assert _sandbox_code_provenance_ok(
         "import conclave_helpers as ch\ndf = ch.load_table('sales.csv')\nprint(df.sum())", None
@@ -1059,7 +1061,7 @@ def test_conclave_helpers_loader_accepted_for_sandbox_provenance():
 def test_audit_regressions_c1_c2_c3_soundness():
     """Fable 5.2 audit regressions: C1 inline-math soundness & direction, C2 token-boundary citations,
     plain-date id protection, and C3 task_sources not flattened into evidence text."""
-    from session_svc.claims.evidence import _flatten
+    from session_svc.claims.evidence.sources import _flatten
 
     s_rev = src("Revenue was $344M in FY2024 and revenue was $300M in FY2025.", ref="doc-rev#0")
     for bogus in (
@@ -1404,7 +1406,7 @@ def test_audit_v4_inline_math_and_sandbox_hardening():
         got = verdicts(f"FY2023 revenue was $200M and FY2024 revenue was $250M, {ok_l2}.", s_rev)[0][1]
         assert got is not None and got.verdict == "calculated", ok_l2
 
-    from session_svc.claims.claims import _sandbox_code_provenance_ok as sb_ok
+    from session_svc.claims.code_check.provenance import _sandbox_code_provenance_ok as sb_ok
 
     pd_hdr = "import pandas as pd\nimport numpy as np\ndf = pd.read_csv('sales.csv')\n"
     j_hdr = "import json\nwith open('a.json') as f:\n    d = json.load(f)\n"
@@ -1445,7 +1447,7 @@ def test_audit_v5_gap_evidence_periods_tables_and_sandbox_hardening():
     """Opus v5 regressions: H-A intervening un-numbered metric gap, H-B Strategy B & Strategy A- evidence periods,
     M-B undated quarterly wording & headings, M-C cross-column/row entity/segment tables, M-A/M-D/M-E sandbox
     helpers/recursion/print-digits/loaders/mutators & legitimate idioms."""
-    from session_svc.claims.claims import _sandbox_code_provenance_ok as sb_ok
+    from session_svc.claims.code_check.provenance import _sandbox_code_provenance_ok as sb_ok
 
     s_rev = src("Revenue was $200M in FY2023 and revenue was $250M in FY2024.", ref="doc-v5#0")
     for bogus_ha in (
@@ -1559,7 +1561,7 @@ def test_v7_audit_regressions_percent_scaling_offsets_qualifiers_sources_guards_
     M3 (bracket qualifiers), M4 (sub-annual headings & multiple ratios), M5 (sandbox forgeries & stalls), L1-L4."""
     import time
 
-    from session_svc.claims.claims import _sandbox_code_provenance_ok as sb_ok
+    from session_svc.claims.code_check.provenance import _sandbox_code_provenance_ok as sb_ok
 
     base_src = src("Revenue was $200M in FY2023 and revenue was $250M in FY2024.", title="Acme 10-K")
 
@@ -1899,15 +1901,14 @@ def test_v8_scope_paths_subannual_sandbox_whitespace_recheck_and_lows():
     - L-1, L-2, L-4: `+25%` vs level, `A+` in source, `Higher revenue of $250M`, NumPy `full_like`/`maximum` constants."""
     import time
 
-    from session_svc.claims.claims import _sandbox_code_provenance_ok as sb_ok
-    from session_svc.claims.claims import (
-        check_by_rule,
-        identities_from_calculator,
-        ready,
-        recheck,
-        split_claims,
-    )
-    from session_svc.claims.evidence import EvidenceRef, figures_in
+    from conclave_contracts import EvidenceRef
+    from session_svc.claims.calculator_identities import identities_from_calculator
+    from session_svc.claims.code_check.provenance import _sandbox_code_provenance_ok as sb_ok
+    from session_svc.claims.evidence.figures import figures_in
+    from session_svc.claims.ready_source import ready
+    from session_svc.claims.rechecking import recheck
+    from session_svc.claims.rule_check import check_by_rule
+    from session_svc.claims.splitting import split_claims
 
     claim_growth = "Revenue was $200M in FY2023 and $250M in FY2024, up 25%."
     net_debt_ids = identities_from_calculator(
@@ -2144,8 +2145,9 @@ def test_v9_audit_linewrap_spaces_scope_subannual_perf_sandbox_and_pct_dimension
     import time
 
     from conclave_contracts import EvidenceRef
-    from session_svc.claims.claims import identities_from_calculator, recheck
-    from session_svc.claims.evidence import figures_in
+    from session_svc.claims.calculator_identities import identities_from_calculator
+    from session_svc.claims.evidence.figures import figures_in
+    from session_svc.claims.rechecking import recheck
 
     net_debt_calc = identities_from_calculator(
         {
@@ -2368,7 +2370,8 @@ def test_v9_audit_linewrap_spaces_scope_subannual_perf_sandbox_and_pct_dimension
 
 def test_v10_audit_fail_closed_scope_periods_sandbox_perf_and_sum_avg():
     """Regression suite for Opus v10 findings (H1-H4, M1-M5, L1-L2)."""
-    from session_svc.claims.claims import _build_heading_index, _plain
+    from session_svc.claims.hits.headings import _build_heading_index
+    from session_svc.claims.splitting import _plain
 
     net_debt_calc = identities_from_calculator(
         {
@@ -2882,8 +2885,8 @@ def test_v12_audit_whole_passage_periods_multidoc_wrap_sandbox_and_continued_she
 
 def test_v13_audit_sheet_spans_underscores_subannual_deadline_crossdoc_wraps_and_sandbox(monkeypatch) -> None:
     """Opus 5.6 v13 regressions (H-1..H-3, M-1..M-5, L-1..L-2), including real uploader `Sheet: P&L · rows N-M` chunks."""
-    from session_svc.claims import claims as claims_mod
-    from session_svc.claims.evidence import run_sources
+    from session_svc.claims import ready_source
+    from session_svc.claims.evidence.sources import run_sources
 
     net_debt_calc = identities_from_calculator(
         {
@@ -3026,7 +3029,7 @@ def test_v13_audit_sheet_spans_underscores_subannual_deadline_crossdoc_wraps_and
             _ticks["n"] += 1
             return 100.0 if _ticks["n"] < _fail_at else 200.0
 
-        monkeypatch.setattr(claims_mod.time, "monotonic", _fake_mono)
+        monkeypatch.setattr(ready_source.time, "monotonic", _fake_mono)
         res = check_by_rule(split_claims(growth_claim)[0], big_rs, deadline=150.0)
         assert res is None or res.verdict == "calculated"
         big_rs[0]._table_blk_idx = None
@@ -3656,10 +3659,12 @@ def test_v16_audit_sql_lexer_inverted_periods_table_notes_superscripts_and_frami
     - M-3: Cross-doc framing KV conflicts (`Entity 12,001/12,002`, `Section 4.1/4.2`, `Unit 5B/5K`, `Ownership 100%/60%`,
       `Facility $250M TLB/RCF`, `Case Base/Downside 5.0x`) rejected
     - Low 4: Italic stripping across quotes, em-dash, and apostrophe (`"*4.1x*"`, `*4.1x*—then`, `*4.1x*'s`)."""
-    from session_svc.claims import claims as claims_mod
-    from session_svc.claims import evidence
+    from session_svc.claims import splitting
+    from session_svc.claims.code_check import provenance
+    from session_svc.claims.evidence import figures
+    from session_svc.claims.periods import comparing
 
-    fig = evidence.figures_in("$344.2M")[0]
+    fig = figures.figures_in("$344.2M")[0]
 
     for label, code in (
         (
@@ -3735,7 +3740,7 @@ def test_v16_audit_sql_lexer_inverted_periods_table_notes_superscripts_and_frami
             "import csv\nn = len(list(csv.DictReader(open('a.csv'))))\nprint('34. million', n)",
         ),
     ):
-        assert not claims_mod._sandbox_code_provenance_ok(code, fig), f"v16 attack passed: {label}"
+        assert not provenance._sandbox_code_provenance_ok(code, fig), f"v16 attack passed: {label}"
 
     for label, code in (
         (
@@ -3828,7 +3833,7 @@ def test_v16_audit_sql_lexer_inverted_periods_table_notes_superscripts_and_frami
             "import pandas as pd\ndf = pd.read_csv('a.csv')\nprint('Pre-IFRS 16:', df['rev'].sum())",
         ),
     ):
-        assert claims_mod._sandbox_code_provenance_ok(code, fig), f"v16 legit script rejected: {label}"
+        assert provenance._sandbox_code_provenance_ok(code, fig), f"v16 legit script rejected: {label}"
 
     for bad_p in (
         "9M24A",
@@ -3863,7 +3868,7 @@ def test_v16_audit_sql_lexer_inverted_periods_table_notes_superscripts_and_frami
         "Septembre 2024",
         "¾ year",
     ):
-        assert claims_mod._text_has_non_annual_period(bad_p, is_scope_header=True), f"v16 H-2 missed: {bad_p}"
+        assert comparing._text_has_non_annual_period(bad_p, is_scope_header=True), f"v16 H-2 missed: {bad_p}"
     for ok_p in (
         "2024-12-31",
         "31/12/2024",
@@ -3874,7 +3879,7 @@ def test_v16_audit_sql_lexer_inverted_periods_table_notes_superscripts_and_frami
         "12M24",
         "Annual Report 2024",
     ):
-        assert not claims_mod._text_has_non_annual_period(ok_p, is_scope_header=True), (
+        assert not comparing._text_has_non_annual_period(ok_p, is_scope_header=True), (
             f"v16 Low 5 false pos: {ok_p}"
         )
 
@@ -3996,10 +4001,10 @@ def test_v16_audit_sql_lexer_inverted_periods_table_notes_superscripts_and_frami
         sb = src(f"Acme Corp\n| {k} | {v2} |\n| Cash | $100M |", ref="doc-b#0", title="Summary")
         assert check_by_rule(cl_nd_2doc, ready([sa, sb]), identities=nd_calc) is None, f"v16 M-3 leaked: {k}"
 
-    assert claims_mod._plain('"*4.1x*"') == '"4.1x"'
-    assert claims_mod._plain("*4.1x*—then") == "4.1x—then"
-    assert claims_mod._plain("*4.1x*'s") == "4.1x's"
-    assert claims_mod._plain("2*3") == "2*3"
+    assert splitting._plain('"*4.1x*"') == '"4.1x"'
+    assert splitting._plain("*4.1x*—then") == "4.1x—then"
+    assert splitting._plain("*4.1x*'s") == "4.1x's"
+    assert splitting._plain("2*3") == "2*3"
 
 
 def test_v17_audit_cte_scope_named_sql_params_ids_table_notes_comps_and_legit_scripts():
@@ -4017,12 +4022,12 @@ def test_v17_audit_cte_scope_named_sql_params_ids_table_notes_comps_and_legit_sc
       and `double(344.2)` / `char(51,52,52)` blocked
     - M-3: `SELECT * FROM t`, Polars `&`/`|`/`is_in`/`sort`, SQL `lag`/`substr`/`ratio - 1`/`EXISTS (SELECT 1 ...)`,
       `CAST(... AS DECIMAL(10, 2))`, and `with closing(sqlite3.connect(...))` all pass."""
-    from session_svc.claims import evidence
+    from session_svc.claims.evidence import sources as evidence_sources
 
     cl_sbx = split_claims("Revenue was $344.2M.")[0]
 
     def _sbx_ok(code: str) -> bool:
-        s = evidence.Source(
+        s = evidence_sources.Source(
             server="sandbox",
             object_ref="s#1",
             task_id="t1",
@@ -4272,12 +4277,12 @@ def test_v18_audit_onecell_crash_non_date_ids_from_setop_qident_and_short_table_
       headers (`FY2024 PF`, `FY2024E`, `FY2024*`) defer on net debt; `filter (where ...)`, `::decimal(10, 2)`,
       `rows between 2 preceding`, `quantile_cont(rev, 0.5)` and `Mars, Inc.`, `Mars Incorporated`, `3M Co`,
       `March Capital` pass cleanly."""
-    from session_svc.claims import evidence
+    from session_svc.claims.evidence import sources as evidence_sources
 
     cl_sbx = split_claims("Revenue was $344.2M.")[0]
 
     def _sbx_ok(code: str) -> bool:
-        s = evidence.Source(
+        s = evidence_sources.Source(
             server="sandbox",
             object_ref="s#1",
             task_id="t1",
@@ -4445,12 +4450,12 @@ def test_v19_audit_duckdb_prefix_alias_multicell_qualifiers_period_ids_and_decim
     - Low 1, 2, 4: >256 distinct caveat numeric rows fail closed; `±$100M`, `close to $100M`, `some $100M`, `ca $100M`,
       `$100M F`, `$100M LE`, `$100M (note 3)`, `$100M ¶`, `FY2024 F`, `FY2024 LE`, `FY2024 Flash`, `FY2024 Draft` defer;
       `filter (where yr in (2023, 2024))`, `percentile_cont(0.5) within group (order by rev)`, `sum("2024")` pass."""
-    from session_svc.claims import evidence
+    from session_svc.claims.evidence import sources as evidence_sources
 
     cl_sbx = split_claims("Revenue was $344.2M.")[0]
 
     def _sbx_ok(code: str) -> bool:
-        s = evidence.Source(
+        s = evidence_sources.Source(
             server="sandbox",
             object_ref="s#1",
             task_id="t1",
@@ -4616,12 +4621,12 @@ def test_v20_audit_from_prefix_alias_blankline_qualifiers_and_dotted_periods():
     - Low 1 & Low 2: `(Note 3)`, `[note 3]`, `(see note 3)`, `$100M¹⁾`, `≅$100M`, `FY2024 Provisional`/`Prelim`/`Fcst`/
       `Reforecast`/`AOP`, `Period: 9`, `Period nr. 9`, `Page 09-2024`, `Lines 09-2024`, `| Periods | 12 | 9 |`,
       `| Period length | 12 | 9 |`, and sheet name `Rows 2024-09` defer cleanly."""
-    from session_svc.claims import evidence
+    from session_svc.claims.evidence import sources as evidence_sources
 
     cl_sbx = split_claims("Revenue was $344.2M.")[0]
 
     def _sbx_ok(code: str) -> bool:
-        s = evidence.Source(
+        s = evidence_sources.Source(
             server="sandbox",
             object_ref="s#1",
             task_id="t1",
@@ -4779,12 +4784,12 @@ def test_v20_audit_from_prefix_alias_blankline_qualifiers_and_dotted_periods():
 
 def test_v21_audit_wide_row_no_crash_str_from_alias_nested_comments_cover_qualifiers_and_year_dots():
     """Regression suite for Opus v21 findings (H-1, H-2, M-1, M-2)."""
-    from session_svc.claims import evidence
+    from session_svc.claims.evidence import sources as evidence_sources
 
     cl_sbx = split_claims("Revenue was $344.2M.")[0]
 
     def _sbx_ok(code: str) -> bool:
-        s = evidence.Source(
+        s = evidence_sources.Source(
             server="sandbox",
             object_ref="s#1",
             task_id="t1",

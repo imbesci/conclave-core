@@ -16,13 +16,11 @@ from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
 
 from session_svc.access.permissions import require_permission
-from session_svc.access.viewer_access import (
-    compliance_may_see_space_item,
-    hidden_thread_roots,
-    own_rooms_scope,
-)
+from session_svc.access.viewer_access.approvals import compliance_may_see_space_item
+from session_svc.access.viewer_access.rooms import own_rooms_scope
+from session_svc.access.viewer_access.threads import hidden_thread_roots
 from session_svc.notifications.notify import notify
-from session_svc.tasks.tasks_api import end_run
+from session_svc.tasks.ending import end_run
 
 MAX_RUNS = 500
 MAX_PROMPT = 300

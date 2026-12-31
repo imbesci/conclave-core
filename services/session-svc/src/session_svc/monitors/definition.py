@@ -10,10 +10,11 @@ from conclave_service import new_id
 from fastapi import HTTPException
 from pydantic import BaseModel, Field, ValidationError
 
-from session_svc.claims.evidence import normalize
-from session_svc.monitors import rules
-from session_svc.monitors.checks import take_readings
-from session_svc.monitors.readings import Found
+from session_svc.claims.evidence.tables import normalize
+from session_svc.monitors.checks.taking_readings import take_readings
+from session_svc.monitors.readings.subjects import Found
+from session_svc.monitors.rules import conditions as rules_conditions
+from session_svc.monitors.rules import units
 from session_svc.monitors.schedule import ScheduleIn, clean_schedule, next_check
 from session_svc.spaces.epochs import members
 
@@ -104,8 +105,8 @@ def clean_definition(body: MonitorIn, *, old: dict | None = None) -> dict[str, A
                     )
                 raw[part] = found
         try:
-            clean = rules.clean_condition(raw)
-        except rules.ValueProblem as exc:
+            clean = rules_conditions.clean_condition(raw)
+        except units.ValueProblem as exc:
             raise HTTPException(400, f"condition {i}: {exc}") from exc
         if clean["type"] != "new_document" and not figures:
             raise HTTPException(400, f"condition {i} needs a figure to watch")

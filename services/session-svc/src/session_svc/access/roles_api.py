@@ -14,14 +14,13 @@ import re
 from typing import Literal
 
 from conclave_db import Database
-from conclave_service import EdgeOrCoreCaller, ServiceIdentity
+from conclave_service import EdgeOrCoreCaller, ServiceIdentity, new_id
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
 
 from session_svc.access.permissions import BY_ID, CATALOG, can, can_any
 from session_svc.automation.jobs import periodic
-from session_svc.config.common import _is_internal_system_caller, _require_active, principal_roles
-from session_svc.spaces.membership import new_id
+from session_svc.config.roles import _is_internal_system_caller, _require_active, principal_roles
 
 BuiltInRole = Literal["super_admin", "platform_admin", "division_admin", "compliance_admin"]
 _ALWAYS_ONE_DIVISION = "division_admin"
@@ -195,7 +194,7 @@ def _take(conn, role: dict, principal_id: str, scope_id: str, actor: str, *, int
     conn.execute(
         "update principal set entitlements_updated_at = now() where principal_id = %s", (principal_id,)
     )
-    from session_svc.spaces.membership import evict_entra_group_cache
+    from session_svc.spaces.membership.lookups import evict_entra_group_cache
 
     evict_entra_group_cache(conn, principal_id=principal_id)
 

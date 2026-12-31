@@ -16,10 +16,15 @@ from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
 
 from session_svc.access.permissions import can, require_permission
-from session_svc.access.viewer_access import room_scope
-from session_svc.config.common import append_platform_config, latest_platform_config, lock_platform_config
+from session_svc.access.viewer_access.rooms import room_scope
+from session_svc.config.platform_settings import (
+    append_platform_config,
+    latest_platform_config,
+    lock_platform_config,
+)
 from session_svc.live.hub import hub
-from session_svc.spaces.membership import _event, _principal, _space
+from session_svc.spaces.membership.lookups import _principal, _space
+from session_svc.spaces.membership.task_context import _event
 
 
 class ActorIn(BaseModel):

@@ -172,7 +172,7 @@ def test_an_answer_to_the_old_wording_is_dropped_and_the_new_one_is_asked(apps, 
 
 
 def test_a_decimal_comma_is_refused_not_cut():
-    from session_svc.grids.questions import parse_answer
+    from session_svc.grids.questions.dates import parse_answer
 
     with pytest.raises(ValueError, match="decimal point"):
         parse_answer("4,50x", "number", "x", lenient=True)
@@ -181,7 +181,7 @@ def test_a_decimal_comma_is_refused_not_cut():
 
 
 def test_a_quote_that_turns_the_sentence_round_is_not_in_the_source():
-    from session_svc.claims.evidence import match_quote, source_words
+    from session_svc.claims.evidence.quotes import match_quote, source_words
 
     text = "Terms. The Borrower shall not permit Liquidity to be less than $25,000,000 at any time. Other terms follow."
     assert match_quote("The Borrower shall not permit Liquidity to be less than $25,000,000", text) == "exact"
@@ -280,7 +280,7 @@ def test_a_quote_that_turns_the_sentence_round_is_not_in_the_source():
     ],
 )
 def test_a_reading_must_be_about_the_watched_name(apps, world, room, tx, subject, text, quote, value, status):
-    from session_svc.monitors.readings import confirm
+    from session_svc.monitors.readings.confirming import confirm
 
     s = apps["session"]
     s.post(

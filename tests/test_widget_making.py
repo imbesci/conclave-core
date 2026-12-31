@@ -6,7 +6,8 @@ from datetime import UTC, date, datetime, timedelta
 
 import pytest
 from conftest import CoreFactory, ok
-from session_svc.widgets.making import CantKeep, draft_from
+from session_svc.widgets.making.drafting import draft_from
+from session_svc.widgets.making.field_checks import CantKeep
 
 TODAY = datetime(2026, 12, 30, 15, 0, tzinfo=UTC)
 TOTAL = {"name": "total_exp", "op": "sum", "field": "exposure"}

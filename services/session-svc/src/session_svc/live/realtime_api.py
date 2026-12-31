@@ -15,14 +15,15 @@ from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
 from session_svc.access.live_access_watch import WAKE, backstop, watch
-from session_svc.access.viewer_access import (
+from session_svc.access.viewer_access.rooms import room_scope
+from session_svc.access.viewer_access.threads import (
     hidden_thread_roots,
     live_thread_visibility,
-    room_scope,
     thread_root_visible,
     visible_thread,
 )
-from session_svc.live.hub import hub, strip_internal, utc_iso
+from session_svc.live.drafts import strip_internal, utc_iso
+from session_svc.live.hub import hub
 
 
 class PresenceIn(BaseModel):

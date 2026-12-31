@@ -4,11 +4,12 @@ import json
 from decimal import Decimal
 
 import pytest
-from session_svc.calculators import model as scenario_model
-from session_svc.claims.evidence import figures_in
+from session_svc.calculators.model import formats, normalising
+from session_svc.claims.evidence.figures import figures_in
 from session_svc.documents.text_edits import apply_chart_edits, apply_text_edits
-from session_svc.grids.questions import parse_answer
-from session_svc.monitors.rules import Verdict, headline, parse_value
+from session_svc.grids.questions.dates import parse_answer
+from session_svc.monitors.rules.evaluating import Verdict, headline
+from session_svc.monitors.rules.values import parse_value
 
 
 def test_not_applicable_is_not_no():
@@ -121,6 +122,6 @@ def test_numbers_with_hundreds_of_digits_are_refused(change):
         "formulas": [{"name": "cost", "formula": "debt * 2"}],
         "outputs": ["cost"],
     } | change
-    with pytest.raises(scenario_model.ScenarioProblems) as err:
-        scenario_model.normalise(doc)
+    with pytest.raises(formats.ScenarioProblems) as err:
+        normalising.normalise(doc)
     assert "too large" in str(err.value.problems)

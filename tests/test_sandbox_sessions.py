@@ -120,7 +120,7 @@ def test_a_personal_chat_is_one_session_even_in_a_thread(apps, world):
 
 def test_background_runs_get_their_own_session(apps, world, room):
     from session_svc.app import db
-    from session_svc.tasks.tasks_api import _create_task_in_tx
+    from session_svc.tasks.creation import _create_task_in_tx
 
     with db.tx() as conn:
         runs = [

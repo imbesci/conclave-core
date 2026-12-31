@@ -15,8 +15,10 @@ from conclave_labels import label_set_readable
 from session_svc.automation import events
 from session_svc.automation.jobs import periodic
 from session_svc.files.uploads import _escape_ilike
-from session_svc.monitors.checks import BURST, mentions, quote_naming, raise_alerts
-from session_svc.monitors.readings import distinctive_words, names_subject
+from session_svc.monitors.checks.alerts import raise_alerts
+from session_svc.monitors.checks.mentions import mentions, quote_naming
+from session_svc.monitors.checks.watcher_run import BURST
+from session_svc.monitors.readings.subjects import distinctive_words, names_subject
 from session_svc.monitors.store import newest_member_epoch, reading_floor
 
 MAX_PENDING = 50

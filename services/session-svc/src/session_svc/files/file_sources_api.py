@@ -19,14 +19,9 @@ from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
 
 from session_svc.access.permissions import require_permission
-from session_svc.access.viewer_access import require_active_principal
-from session_svc.config.secrets_crypto import (
-    _decrypt_provider_secret,
-    _encrypt_provider_secret,
-    drop_secret,
-    load_secret,
-    store_secret,
-)
+from session_svc.access.viewer_access.rooms import require_active_principal
+from session_svc.config.secrets.encryption import _decrypt_provider_secret, _encrypt_provider_secret
+from session_svc.config.secrets.store import drop_secret, load_secret, store_secret
 
 _PENDING_MINUTES = 15
 _GUID = re.compile(r"^[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$")

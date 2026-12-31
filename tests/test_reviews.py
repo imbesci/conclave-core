@@ -50,7 +50,7 @@ def _add_member(s, room, who, by):
 
 def _make(s, room, who, content=NOTE, mode="markdown", title="Q4 memo"):
     from session_svc.app import db
-    from session_svc.documents.artifacts_api import _sanitize_content
+    from session_svc.documents.artifacts.content_validation import _sanitize_content
     from session_svc.files.stored_files import StoredFile, save_artifact
 
     with db.tx() as conn:
@@ -272,7 +272,7 @@ def test_apply_comments_to_markdown_end_to_end(apps, world):
             {"comment": 3, "edits": [{"ref": "L5", "old": "Coverage was strong", "new": "Coverage is thin"}]},
         ],
     )
-    from session_svc.documents.reviews_api import READ_TOOLS
+    from session_svc.documents.reviews.schemas import READ_TOOLS
 
     assert set(s.get(f"/v1/tasks/{run['task_id']}").json()["scope"]) <= set(READ_TOOLS)
     assert "Keep it short" in run["prompt"] and "Leverage was 4.2x at close." in run["prompt"]
@@ -1211,7 +1211,7 @@ def test_private_room_new_versions_preserve_base_epoch_across_edits_uploads_and_
     of older files, keeping the base epoch on the version, message, notifications, search, unread, activity, and conflicts."""
     from session_svc.app import db
     from session_svc.automation.jobs import run_job
-    from session_svc.notifications.morning_brief import build_brief
+    from session_svc.notifications.morning_brief.building import build_brief
 
     s, f, tag = apps["session"], world["f"], world["tag"]
     room = _room(s, world, "ada", "bo")

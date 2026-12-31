@@ -248,7 +248,7 @@ def role_holders(conn, role_id: str, division_id: str | None) -> list[str]:
 
 def require_permission(conn, principal_id: str, *permissions: str, division_id: str | None = None) -> dict:
     """The person, if active and holding any of ``permissions``; otherwise 403."""
-    from session_svc.access.viewer_access import require_active_principal
+    from session_svc.access.viewer_access.rooms import require_active_principal
 
     person = require_active_principal(conn, principal_id)
     if not can_any(conn, principal_id, *permissions, division_id=division_id):

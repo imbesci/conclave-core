@@ -444,7 +444,7 @@ def test_paging_through_results_gives_each_once(w):
 
 
 def test_another_feature_can_add_its_rows(w):
-    from session_svc.search import sources as src
+    from session_svc.search.sources import results, rooms_and_people
 
     with w.tx() as conn:
         conn.execute(
@@ -459,9 +459,9 @@ def test_another_feature_can_add_its_rows(w):
             "insert into test_grid values ('g2', %s, 1, %s, 'Selenium two', '', %s)",
             (w.room, [w.label], w.id("ivy")),
         )
-    prev_grid = src.SOURCES.get("grid")
-    src.register(
-        src.room_records(
+    prev_grid = results.SOURCES.get("grid")
+    results.register(
+        rooms_and_people.room_records(
             "grid",
             "Data rooms",
             "/grids/{id}",
@@ -479,9 +479,9 @@ def test_another_feature_can_add_its_rows(w):
         ]
     finally:
         if prev_grid is not None:
-            src.SOURCES["grid"] = prev_grid
+            results.SOURCES["grid"] = prev_grid
         else:
-            src.SOURCES.pop("grid", None)
+            results.SOURCES.pop("grid", None)
         w.f.sql("drop table test_grid")
 
 

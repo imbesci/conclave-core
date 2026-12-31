@@ -4,15 +4,10 @@ from __future__ import annotations
 
 import pytest
 from session_svc.grids.checks import FileText, cell_of, check_answer, find_quote
-from session_svc.grids.questions import (
-    STARTER_SETS,
-    Question,
-    dates_in,
-    display_value,
-    parse_answer,
-    rule_flag,
-    spell_out,
-)
+from session_svc.grids.questions.dates import dates_in, display_value, parse_answer, rule_flag
+from session_svc.grids.questions.number_words import spell_out
+from session_svc.grids.questions.rules import Question
+from session_svc.grids.questions.starter_sets import STARTER_SETS
 
 PAGES = {
     1: "CREDIT AGREEMENT dated as of the 4th day of March, 2024, among Meridian Holdings LLC and the Lenders.",
@@ -219,17 +214,16 @@ def test_questions_must_make_sense():
 
 
 def test_bps_table_quotes_and_fractional_year_month_conversions_confirm_while_wrong_answers_flag():
-    from session_svc.claims import evidence
-    from session_svc.grids import questions as grid_questions
+    from session_svc.claims.evidence import figures
+    from session_svc.grids.questions import number_words
 
-    bps_claims = grid_questions.number_claims(350, "bps")
+    bps_claims = number_words.number_claims(350, "bps")
     assert any(
-        evidence.matching_figures(c, evidence.figures_in("Term Loan B | 350 | SOFR + 350"))
-        for c in bps_claims
+        figures.matching_figures(c, figures.figures_in("Term Loan B | 350 | SOFR + 350")) for c in bps_claims
     )
-    yr_claims = grid_questions.number_claims(1.5, "years")
+    yr_claims = number_words.number_claims(1.5, "years")
     assert any(
-        evidence.matching_figures(c, evidence.figures_in("Initial maturity is 18 months from closing."))
+        figures.matching_figures(c, figures.figures_in("Initial maturity is 18 months from closing."))
         for c in yr_claims
     )
 

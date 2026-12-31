@@ -15,7 +15,7 @@ from conclave_service import EdgeOrCoreCaller
 from fastapi import APIRouter, HTTPException
 
 from session_svc.access.permissions import permission_scopes
-from session_svc.access.viewer_access import require_active_principal
+from session_svc.access.viewer_access.rooms import require_active_principal
 from session_svc.agents.agent_tools_api import AGENT_TOOLS_MANIFEST
 
 _BUILT_IN: dict[str, tuple[str, str, dict[str, str]]] = {

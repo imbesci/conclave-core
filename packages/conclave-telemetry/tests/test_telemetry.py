@@ -374,7 +374,7 @@ def test_n_h1_n_m4_n_m5_n_l4_exception_content_cancelled_http_and_normalization(
 
 def test_httpx_withholds_traceparent_on_external_hosts_only():
     """Verify P3-L2: internal hosts receive traceparent; external vendor hosts do NOT."""
-    from conclave_telemetry.tracing import _is_internal_url
+    from conclave_telemetry.spans import _is_internal_url
 
     assert _is_internal_url("http://127.0.0.1:8101/v1/tasks")
     assert _is_internal_url("http://session-svc.core.svc.cluster.local/v1/tasks")
@@ -403,14 +403,14 @@ def test_httpx_withholds_traceparent_on_external_hosts_only():
         )
         with httpx.Client() as client, start_span("parent.p3l2"):
             client.get(f"http://127.0.0.1:{port}/internal")
-            import conclave_telemetry.tracing as tr_mod
+            from conclave_telemetry import spans as tracing_spans
 
-            orig_fn = tr_mod._is_internal_url
-            tr_mod._is_internal_url = lambda _u: False
+            orig_fn = tracing_spans._is_internal_url
+            tracing_spans._is_internal_url = lambda _u: False
             try:
                 client.get(f"http://127.0.0.1:{port}/external")
             finally:
-                tr_mod._is_internal_url = orig_fn
+                tracing_spans._is_internal_url = orig_fn
         assert len(seen_headers) == 2
         assert "traceparent" in seen_headers[0], "internal host should receive traceparent"
         assert "traceparent" not in seen_headers[1], "external host must NOT receive traceparent"

@@ -47,16 +47,16 @@ def tx(apps):
 
 @pytest.fixture()
 def handled():
-    from session_svc.tasks import launches
+    from session_svc.tasks.launches import outcomes
 
     seen: list = []
-    launches.on_result("test")(lambda conn, o: seen.append(o))
+    outcomes.on_result("test")(lambda conn, o: seen.append(o))
     yield seen
-    launches._HANDLERS.pop("test", None)
+    outcomes._HANDLERS.pop("test", None)
 
 
 def _enqueue_in(conn, world, ref, **kw):
-    from session_svc.tasks.launches import enqueue_run
+    from session_svc.tasks.launches.queueing import enqueue_run
 
     return enqueue_run(
         conn,
@@ -228,7 +228,7 @@ def test_background_run_returns_a_checked_result_to_its_feature(apps, world, tx,
 def test_bad_failed_and_cancelled_runs_reach_the_feature(apps, world, tx, handled):
     from session_svc.app import db
     from session_svc.automation.jobs import run_job
-    from session_svc.tasks.launches import cancel_runs
+    from session_svc.tasks.launches.queueing import cancel_runs
 
     s = apps["session"]
     run_job(db, "launch-outcomes")
@@ -353,7 +353,7 @@ def test_a_generated_file_keeps_its_sources_labels_and_becomes_the_next_version(
 
 
 def test_cancelled_launch_never_restarts_after_failed_started_or_stale_reclaim(apps, world, tx):
-    from session_svc.tasks.launches import cancel_runs
+    from session_svc.tasks.launches.queueing import cancel_runs
 
     s, f = apps["session"], world["f"]
     _cancel_bg(tx)
@@ -505,7 +505,7 @@ def test_busy_or_locked_group_does_not_block_other_groups(apps, world, tx):
 def test_raising_result_handler_does_not_block_claims_or_other_outcomes(apps, world, tx, caplog):
     from session_svc.app import db
     from session_svc.automation.jobs import run_job
-    from session_svc.tasks import launches
+    from session_svc.tasks.launches import failures, outcomes
 
     s, f = apps["session"], world["f"]
     _cancel_bg(tx)
@@ -537,7 +537,7 @@ def test_raising_result_handler_does_not_block_claims_or_other_outcomes(apps, wo
         f"always_{tag}": _always_boom,
     }
     for name, fn in handlers.items():
-        launches.on_result(name)(fn)
+        outcomes.on_result(name)(fn)
     try:
         bad_lnc = _enqueue(tx, world, f"bad_claim_{tag}", requested_by=world["cy"], purpose=f"always_{tag}")
         good_lnc = _enqueue(tx, world, f"good_claim_{tag}", requested_by=world["ada"], purpose=f"ok_{tag}")
@@ -554,7 +554,7 @@ def test_raising_result_handler_does_not_block_claims_or_other_outcomes(apps, wo
         run_job(db, "launch-outcomes")
         assert len(done_attempts) == 1
         delays: list[float] = []
-        for expected_attempt in range(2, launches.MAX_HANDLE_ATTEMPTS + 1):
+        for expected_attempt in range(2, outcomes.MAX_HANDLE_ATTEMPTS + 1):
             r = _failure_row(f, c_boom["task_id"])
             assert r["attempts"] == expected_attempt - 1 and r["status"] == "retry"
             delays.append(float(r["delay"]))
@@ -564,7 +564,7 @@ def test_raising_result_handler_does_not_block_claims_or_other_outcomes(apps, wo
         assert sum(delays) >= 60.0, f"launch-outcomes gave up too fast: {delays}"
         assert delays == sorted(delays) and delays[0] >= 5.0
         run_job(db, "launch-outcomes")
-        assert len(done_attempts) == launches.MAX_HANDLE_ATTEMPTS == 4
+        assert len(done_attempts) == outcomes.MAX_HANDLE_ATTEMPTS == 4
         assert (
             len(fallback_seen) == 1
             and fallback_seen[0].status == "failed"
@@ -572,7 +572,7 @@ def test_raising_result_handler_does_not_block_claims_or_other_outcomes(apps, wo
         )
         assert f.sql("select status from task where task_id = %s", c_boom["task_id"])[0]["status"] == "failed"
         frow = _failure_row(f, c_boom["task_id"])
-        assert frow["status"] == "failed" and frow["attempts"] == launches.MAX_HANDLE_ATTEMPTS
+        assert frow["status"] == "failed" and frow["attempts"] == outcomes.MAX_HANDLE_ATTEMPTS
 
         ok_seen.clear()
         c_flaky = _enqueue_and_claim(s, tx, world, f"flaky_ref_{tag}", purpose=f"flaky_{tag}")
@@ -595,10 +595,10 @@ def test_raising_result_handler_does_not_block_claims_or_other_outcomes(apps, wo
         _post_result(s, by_ref[f"ok_2_{tag}"], error="err2")
         run_job(db, "launch-outcomes")
         assert [o.purpose_ref for o in ok_seen] == [f"ok_2_{tag}"] and always_calls[0] == 1
-        for _ in range(launches.MAX_HANDLE_ATTEMPTS + 1):
+        for _ in range(outcomes.MAX_HANDLE_ATTEMPTS + 1):
             _due_failure(f, by_ref[f"ab_1_{tag}"])
             run_job(db, "launch-outcomes")
-        assert always_calls[0] == launches.MAX_HANDLE_ATTEMPTS
+        assert always_calls[0] == outcomes.MAX_HANDLE_ATTEMPTS
 
         caplog.clear()
         c_un = _enqueue_and_claim(s, tx, world, f"unstarted_{tag}", purpose=f"ok_{tag}")
@@ -619,7 +619,7 @@ def test_raising_result_handler_does_not_block_claims_or_other_outcomes(apps, wo
                 try:
                     with tx() as conn:
                         started_give_up.set()
-                        launches._give_up_outcome(
+                        failures._give_up_outcome(
                             conn,
                             {"kind": "task.finished", "ref_id": c_lo["task_id"], "payload": {}},
                             RuntimeError("boom"),
@@ -645,7 +645,7 @@ def test_raising_result_handler_does_not_block_claims_or_other_outcomes(apps, wo
         assert not give_up_err, give_up_err
     finally:
         for name in handlers:
-            launches._HANDLERS.pop(name, None)
+            outcomes._HANDLERS.pop(name, None)
 
 
 def test_drain_consumers_isolate_bad_events_and_retry(apps, world, tx, monkeypatch, caplog):
@@ -653,8 +653,8 @@ def test_drain_consumers_isolate_bad_events_and_retry(apps, world, tx, monkeypat
     from session_svc.automation import events
     from session_svc.automation.jobs import run_job
     from session_svc.monitors import event_triggers as monitor_events
-    from session_svc.notifications import event_notices as notify_events
-    from session_svc.verification import verification
+    from session_svc.notifications.event_notices import work
+    from session_svc.verification.checks import starting
 
     f = world["f"]
     tag = uuid.uuid4().hex[:6]
@@ -736,11 +736,11 @@ def test_drain_consumers_isolate_bad_events_and_retry(apps, world, tx, monkeypat
         v_seen.append(task["task_id"])
         return False
 
-    monkeypatch.setattr(verification, "wants_check", _flaky_wants)
+    monkeypatch.setattr(starting, "wants_check", _flaky_wants)
     m1 = f.message(world["room"], world["ada"], "m1")["message_id"]
     m2 = f.message(world["room"], world["ada"], "m2")["message_id"]
     monkeypatch.setattr(
-        verification,
+        starting,
         "message_run",
         lambda conn, msg: {"task_id": f"vbad_{tag}" if msg["message_id"] == m1 else f"vgood_{tag}"},
     )
@@ -753,7 +753,7 @@ def test_drain_consumers_isolate_bad_events_and_retry(apps, world, tx, monkeypat
     while run_job(db, "notification-events"):
         pass
     n_tries = [0]
-    orig_on_msg = notify_events._HANDLERS["message.posted"]
+    orig_on_msg = work._HANDLERS["message.posted"]
 
     def _flaky_notify(conn, e):
         if e["ref_id"] == m1:
@@ -762,7 +762,7 @@ def test_drain_consumers_isolate_bad_events_and_retry(apps, world, tx, monkeypat
                 raise RuntimeError("transient notify error")
         return orig_on_msg(conn, e)
 
-    monkeypatch.setitem(notify_events._HANDLERS, "message.posted", _flaky_notify)
+    monkeypatch.setitem(work._HANDLERS, "message.posted", _flaky_notify)
     with tx() as conn:
         ev_n = events.emit(
             conn, "message.posted", ref_id=m1, space_id=world["room"], payload={"kind": "user"}

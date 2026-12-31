@@ -12,12 +12,12 @@ from conclave_service import EdgeOrCoreCaller, ServiceCaller, new_id
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
 
-from session_svc.access.viewer_access import require_active_principal, room_scope
-from session_svc.config.common import workflow_for_task
+from session_svc.access.viewer_access.rooms import require_active_principal, room_scope
+from session_svc.config.playbook_access import workflow_for_task
 from session_svc.files.uploads import _room_file_min_epoch
-from session_svc.governance.compliance import expire_wall_crossings
+from session_svc.governance.compliance.wall_crossings import expire_wall_crossings
 from session_svc.spaces.epochs import epoch_info
-from session_svc.spaces.membership import _context_label_set, _task
+from session_svc.spaces.membership.task_context import _context_label_set, _task
 
 
 class DigestPublishIn(BaseModel):
@@ -62,7 +62,7 @@ def build_digest_router(db: Database) -> APIRouter:
             space = conn.execute("select * from space where space_id = %s", (task["space_id"],)).fetchone()
             if not space:
                 raise HTTPException(404, "unknown space")
-            from session_svc.config.common import check_tool_policy_allowed
+            from session_svc.config.tool_policy import check_tool_policy_allowed
 
             blocked = check_tool_policy_allowed(conn, task, space, "digest.publish")
             if blocked:
@@ -170,7 +170,7 @@ def build_digest_router(db: Database) -> APIRouter:
             space = conn.execute("select * from space where space_id = %s", (task["space_id"],)).fetchone()
             if not space:
                 raise HTTPException(404, "unknown space")
-            from session_svc.config.common import check_tool_policy_allowed
+            from session_svc.config.tool_policy import check_tool_policy_allowed
 
             blocked = check_tool_policy_allowed(conn, task, space, "digest.feedback")
             if blocked:

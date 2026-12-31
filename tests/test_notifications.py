@@ -117,7 +117,7 @@ def test_mentions_reach_only_people_who_can_open_the_message(w):
 
 
 def test_names_are_matched_as_whole_words_and_the_longest_wins():
-    from session_svc.notifications.event_notices import mentioned
+    from session_svc.notifications.event_notices.common import mentioned
 
     people = [
         {"principal_id": "ben", "display_name": "Ben"},
@@ -319,9 +319,9 @@ def test_chat_completions_use_room_unread_dots_and_only_unwatched_failures_notif
 
 
 def test_one_bad_event_does_not_stop_the_rest(w, monkeypatch):
-    from session_svc.notifications import event_notices as notify_events
+    from session_svc.notifications.event_notices import work
 
-    real = notify_events._HANDLERS["message.posted"]
+    real = work._HANDLERS["message.posted"]
     bad = w.say(w.ada, f"@{w.ben} one")
 
     def flaky(conn, e):
@@ -329,7 +329,7 @@ def test_one_bad_event_does_not_stop_the_rest(w, monkeypatch):
             conn.execute("select 1 / 0")
         real(conn, e)
 
-    monkeypatch.setitem(notify_events._HANDLERS, "message.posted", flaky)
+    monkeypatch.setitem(work._HANDLERS, "message.posted", flaky)
     w.say(w.ada, f"@{w.ben} two")
     assert ["two" in n["body"] for n in w.news(w.ben)] == [True]
 
@@ -565,7 +565,7 @@ def push(w, monkeypatch):
 
         def go(self) -> list[dict]:
             """Everything due goes out; returns what the browser would show."""
-            from session_svc.notifications.delivery import wait_for_sends
+            from session_svc.notifications.delivery.sending import wait_for_sends
 
             self.seen.clear()
             w.settle()
@@ -631,7 +631,7 @@ def test_push_is_encrypted_sent_once_and_carries_no_content(w, push):
     )
     assert push.go() == []
 
-    from session_svc.notifications.delivery import claim
+    from session_svc.notifications.delivery.claiming import claim
 
     for i in range(3):
         _alert(w, w.ben, title=f"a{i}")
@@ -666,7 +666,8 @@ def test_push_retries_with_back_off_and_forgets_dead_browsers(w, push):
 
 
 def test_a_sender_that_died_is_taken_over_and_its_late_answer_ignored(w, push):
-    from session_svc.notifications.delivery import claim, record_result
+    from session_svc.notifications.delivery.claiming import claim
+    from session_svc.notifications.delivery.results import record_result
 
     ok(push.subscribe(w.ben))
     _alert(w, w.ben)
@@ -848,7 +849,7 @@ def mailbox(monkeypatch):
 
 
 def _mail(w, mailbox) -> list:
-    from session_svc.notifications.delivery import wait_for_sends
+    from session_svc.notifications.delivery.sending import wait_for_sends
 
     mailbox.clear()
     w.settle()
@@ -920,7 +921,8 @@ def test_the_brief_shows_only_what_the_person_can_open_now(w):
 
 def test_the_brief_lists_schedules_and_monitors(w):
     from conclave_policy import viewer_permitted
-    from session_svc.notifications.morning_brief import _SECTIONS, Reader, cron_times
+    from session_svc.automation.cron import cron_times
+    from session_svc.notifications.morning_brief.sections import _SECTIONS, Reader
 
     ny = ZoneInfo("America/New_York")
     day = datetime(2026, 3, 9, 0, 0, tzinfo=ny)
@@ -1018,7 +1020,7 @@ def test_the_personal_stream_says_what_changed_and_never_what_it_says(w):
     import asyncio
 
     from session_svc.app import db
-    from session_svc.notifications.notifications_api import build_notifications_router
+    from session_svc.notifications.router import build_notifications_router
 
     endpoint = next(
         r.endpoint
@@ -1049,8 +1051,8 @@ def test_the_personal_stream_says_what_changed_and_never_what_it_says(w):
 
 def test_notifications_always_enforce_labels_and_hide_revoked_approval_deciders(w):
     """Access H8: labels are enforced regardless of safe_title, and approval.waiting is hidden & not sent once the person can no longer decide it."""
-    from session_svc.notifications import delivery as nd
-    from session_svc.notifications import event_notices as ne
+    from session_svc.notifications.delivery import visibility
+    from session_svc.notifications.event_notices import work
     from session_svc.notifications.notify import notify
 
     comp = w.f.principal("comp", "ExComp", is_compliance=True)
@@ -1069,16 +1071,16 @@ def test_notifications_always_enforce_labels_and_hide_revoked_approval_deciders(
                 json.dumps([{"stage": 1, "role": "compliance", "status": "pending"}]),
             ),
         )
-        ne._on_approval(conn, {"kind": "approval.requested", "ref_id": appr_id})
+        work._on_approval(conn, {"kind": "approval.requested", "ref_id": appr_id})
         row_before = conn.execute(
             "select * from notification where principal_id = %s and source->>'approval_id' = %s",
             (comp, appr_id),
         ).fetchone()
-        assert row_before is not None and nd.visible(conn, row_before)
+        assert row_before is not None and visibility.visible(conn, row_before)
         conn.execute(
             "delete from principal_role where principal_id = %s and role = 'compliance_admin'", (comp,)
         )
-        assert not nd.visible(conn, row_before)
+        assert not visibility.visible(conn, row_before)
     assert not any(appr_id in (n.get("link") or "") for n in w.news(comp))
     assert ok(w.s.get("/v1/unread", params={"principal_id": comp}))["notifications"] == 0
 
@@ -1099,7 +1101,7 @@ def test_notifications_always_enforce_labels_and_hide_revoked_approval_deciders(
             "select * from notification where principal_id = %s and dedupe_key = %s",
             (w.ben, f"st_bob_{w.tag}"),
         ).fetchone()
-        assert not (row_ben and nd.visible(conn, row_ben))
+        assert not (row_ben and visibility.visible(conn, row_ben))
         notify(
             conn,
             [w.ada],
@@ -1124,15 +1126,15 @@ def test_notifications_always_enforce_labels_and_hide_revoked_approval_deciders(
             "select * from notification where principal_id = %s and dedupe_key = %s",
             (w.ada, f"st_ada_{w.tag}"),
         ).fetchone()
-        assert row_ada is not None and not nd.visible(conn, row_ada)
+        assert row_ada is not None and not visibility.visible(conn, row_ada)
     assert not any(f"SECRET_DEAL_{w.tag}" in n["title"] for n in w.news(w.ada))
     assert not any(f"SECRET_DEAL_{w.tag}" in n["title"] for n in w.news(w.ben))
 
 
 def test_brief_hides_restricted_grid_columns_personal_titles_and_inactive_users(w):
     """Access H5.4, M2, L2: brief._grids enforces grid_column & artifact labels, personal workspace auto-titles never leave the app, and send_briefs skips inactive users."""
-    from session_svc.notifications.delivery import outside_message
-    from session_svc.notifications.morning_brief import build_brief, outside_brief
+    from session_svc.notifications.delivery.composing import outside_message
+    from session_svc.notifications.morning_brief.building import build_brief, outside_brief
     from session_svc.notifications.notify import notify
 
     art_pub = w.f.upload(w.room, w.ada, f"gp_{w.tag}.txt", kind="text", text="Public")
@@ -1231,8 +1233,8 @@ def test_brief_hides_restricted_grid_columns_personal_titles_and_inactive_users(
 
 def test_grouped_alerts_never_swallow_second_breach_or_overwrite_first(w, mailbox):
     """Correctness 4: distinct alerts stay readable and reach external channels; non-alert grouping never swallows updates after fan-out."""
-    from session_svc.notifications import delivery as notify_delivery
     from session_svc.notifications import notify as notify_mod
+    from session_svc.notifications.delivery import queueing
 
     w.prefs(w.ada, channels={"alerts": {"email": True}, "replies": {"email": True}})
     group_key = f"monitor-alert:mon_{w.tag}"
@@ -1256,7 +1258,7 @@ def test_grouped_alerts_never_swallow_second_breach_or_overwrite_first(w, mailbo
                 group_key=group_key,
                 group_title="{n} alerts on Credit Watchlist",
             )
-            assert notify_delivery.fan_out(conn) >= 1
+            assert queueing.fan_out(conn) >= 1
         deliveries = conn.execute(
             "select d.delivery_id from notification_delivery d join notification n using (notification_id) where n.principal_id = %s and n.kind = 'monitor.alert'",
             (w.ada,),
@@ -1285,15 +1287,15 @@ def test_grouped_alerts_never_swallow_second_breach_or_overwrite_first(w, mailbo
 
         post_reply("r1", "First reply", "One")
         post_reply("r2", "Second reply", "Two")
-        assert notify_delivery.fan_out(conn) == 1
+        assert queueing.fan_out(conn) == 1
         post_reply("r3", "Third reply", "Three")
-        assert notify_delivery.fan_out(conn) == 1
+        assert queueing.fan_out(conn) == 1
 
 
 def test_outbox_gather_recovers_after_failure_or_crash_checks_siblings_and_keeps_approval_buttons(w, mailbox):
     """Correctness 5: gathered siblings survive transient failures and worker crashes without duplicates, pass all per-notification checks, and never fold approvals."""
-    from session_svc.notifications import delivery as notify_delivery
     from session_svc.notifications import notify as notify_mod
+    from session_svc.notifications.delivery import claiming, queueing, results
 
     w.prefs(w.ada, channels={"mentions": {"email": True}, "approvals": {"email": True}})
     due_for = lambda conn, who: conn.execute(
@@ -1301,7 +1303,7 @@ def test_outbox_gather_recovers_after_failure_or_crash_checks_siblings_and_keeps
         (who,),
     )
     claim_for = lambda conn, who, lim=10: [
-        c for c in notify_delivery.claim(conn, ["email"], lim) if c["principal_id"] == who
+        c for c in claiming.claim(conn, ["email"], lim) if c["principal_id"] == who
     ]
 
     with w.tx() as conn:
@@ -1318,12 +1320,12 @@ def test_outbox_gather_recovers_after_failure_or_crash_checks_siblings_and_keeps
                 epoch=1,
                 dedupe_key=f"gather:{w.tag}:{i}",
             )
-        assert notify_delivery.fan_out(conn) == 4
+        assert queueing.fan_out(conn) == 4
         due_for(conn, w.ada)
         first = claim_for(conn, w.ada)
         assert len(first) == 1 and "4 new notifications" in first[0]["message"]["title"]
 
-        notify_delivery.record_result(
+        results.record_result(
             conn, first[0]["delivery_id"], first[0]["attempt"], ok=False, error="503 Temporary Unavailable"
         )
         due_for(conn, w.ada)
@@ -1344,13 +1346,13 @@ def test_outbox_gather_recovers_after_failure_or_crash_checks_siblings_and_keeps
         recovered = claim_for(conn, w.ada)
         assert len(recovered) == 1 and "4 new notifications" in recovered[0]["message"]["title"]
         assert (
-            notify_delivery.record_result(
+            results.record_result(
                 conn, retried[0]["delivery_id"], retried[0]["attempt"], ok=False, error="late"
             )
             is None
         )
         assert (
-            notify_delivery.record_result(conn, recovered[0]["delivery_id"], recovered[0]["attempt"], ok=True)
+            results.record_result(conn, recovered[0]["delivery_id"], recovered[0]["attempt"], ok=True)
             == "sent"
         )
         assert claim_for(conn, w.ada) == []
@@ -1393,7 +1395,7 @@ def test_outbox_gather_recovers_after_failure_or_crash_checks_siblings_and_keeps
             epoch=1,
             dedupe_key=f"muted:{w.tag}",
         )
-        assert notify_delivery.fan_out(conn) >= 5
+        assert queueing.fan_out(conn) >= 5
         conn.execute(
             "update notification set created_at = now() - interval '100 hours' where principal_id = %s and dedupe_key = %s",
             (w.ben, f"old:{w.tag}"),
@@ -1409,7 +1411,7 @@ def test_outbox_gather_recovers_after_failure_or_crash_checks_siblings_and_keeps
     apr_id = _approval(w, w.task(w.ben), key=f"keepbtn-{w.tag}")
     w.settle()
     with w.tx() as conn:
-        notify_delivery.fan_out(conn)
+        queueing.fan_out(conn)
         due_for(conn, w.ben)
         ben_claimed = claim_for(conn, w.ben, 20)
     kinds = {c["message"]["kind"]: c["message"] for c in ben_claimed}
@@ -1453,7 +1455,7 @@ def test_actioning_tool_approval_marks_notification_read_synchronously(w):
 
 def test_actioning_feature_approval_marks_notifications_read_and_clears_indicators(w):
     """Feature approval requests settle & mark read on approve, stage-advance, decline, cancel, expire, and hide stale/revoked rows."""
-    from session_svc.notifications import delivery as nd
+    from session_svc.notifications.delivery import visibility
 
     sup = w.f.principal("fsup", "Feature Super")
     owner1 = w.f.principal("fown1", "Owner One")
@@ -1634,8 +1636,8 @@ def test_actioning_feature_approval_marks_notifications_read_and_clears_indicato
                 "select * from notification where principal_id = %s and kind = 'feature.approval_requested' and source->>'feature_request_id' = %s",
                 (owner1, cancel_req),
             ).fetchone()
-            assert not nd.approval_notification_visible(conn, stale, for_delivery=False)
-            assert not nd.approval_notification_visible(conn, stale, for_delivery=True)
+            assert not visibility.approval_notification_visible(conn, stale, for_delivery=False)
+            assert not visibility.approval_notification_visible(conn, stale, for_delivery=True)
     finally:
         w.sql(
             "update feature_flag set owners = %s::jsonb, approval_policy = %s::jsonb, default_enabled = %s where feature_key = 'diagrams'",
@@ -1647,7 +1649,7 @@ def test_actioning_feature_approval_marks_notifications_read_and_clears_indicato
 
 def test_actioning_calculator_promotion_marks_notifications_read_and_clears_indicators(w):
     """Calculator promotion approvals settle & mark read on stage-advance, approve, decline, cancel, expire, and self-approve."""
-    from session_svc.notifications import delivery as nd
+    from session_svc.notifications.delivery import visibility
 
     plat = w.f.principal("cplat", "Calc Plat")
     apr1 = w.f.principal("capr1", "Calc Approver 1")
@@ -1890,13 +1892,13 @@ def test_actioning_calculator_promotion_marks_notifications_read_and_clears_indi
             "select * from notification where principal_id = %s and kind = 'calculator.approval_requested' and source->>'calculator_promotion_id' = %s",
             (apr1, cancel_promo["request_id"]),
         ).fetchone()
-        assert not nd.approval_notification_visible(conn, stale, for_delivery=False)
-        assert not nd.approval_notification_visible(conn, stale, for_delivery=True)
+        assert not visibility.approval_notification_visible(conn, stale, for_delivery=False)
+        assert not visibility.approval_notification_visible(conn, stale, for_delivery=True)
 
 
 def test_resuming_or_deleting_monitor_settles_attention_notification(w):
     """Resuming or deleting a paused monitor marks its monitor.attention notification read & settled immediately."""
-    from session_svc.monitors import checks as monitor_checks
+    from session_svc.monitors.checks import lifecycle
 
     mon = ok(
         w.s.post(
@@ -1917,7 +1919,7 @@ def test_resuming_or_deleting_monitor_settles_attention_notification(w):
     try:
         with w.tx() as conn:
             row = conn.execute("select * from monitor where monitor_id = %s", (mid,)).fetchone()
-            monitor_checks.pause(conn, row, "Needs owner review")
+            lifecycle.pause(conn, row, "Needs owner review")
         assert ok(w.s.get("/v1/unread", params={"principal_id": w.ben}))["notifications"] == 1
 
         ok(w.s.post(f"/v1/monitors/{mid}/resume", json={"actor": w.ada}))
@@ -1928,7 +1930,7 @@ def test_resuming_or_deleting_monitor_settles_attention_notification(w):
 
         with w.tx() as conn:
             row = conn.execute("select * from monitor where monitor_id = %s", (mid,)).fetchone()
-            monitor_checks.pause(conn, row, "Owner away")
+            lifecycle.pause(conn, row, "Owner away")
         assert ok(w.s.get("/v1/unread", params={"principal_id": w.ben}))["notifications"] == 1
         ok(w.s.delete(f"/v1/monitors/{mid}", params={"actor": w.ada}))
         assert ok(w.s.get("/v1/unread", params={"principal_id": w.ben}))["notifications"] == 0
@@ -1938,8 +1940,8 @@ def test_resuming_or_deleting_monitor_settles_attention_notification(w):
 
 def test_monitor_attention_settles_on_pause_edit_recovery_and_never_merges_settled_group(w):
     """M1 + L3: attention state settles on user pause, edit, and clean recovery; settled rows never absorb new failures."""
-    from session_svc.monitors import checks as monitor_checks
-    from session_svc.monitors.checks import Outcome
+    from session_svc.monitors.checks import alerts, finishing
+    from session_svc.tasks.launches.outcomes import Outcome
 
     def make_mon(name: str) -> str:
         return ok(
@@ -1964,7 +1966,7 @@ def test_monitor_attention_settles_on_pause_edit_recovery_and_never_merges_settl
     try:
         with w.tx() as conn:
             row = conn.execute("select * from monitor where monitor_id = %s", (mid_pause,)).fetchone()
-            monitor_checks._count_failure(
+            finishing._count_failure(
                 conn, row, "Source missing", at_once=True, retry=False, labels=[], epoch=row["epoch"]
             )
         assert ok(w.s.get("/v1/unread", params={"principal_id": w.ada}))["notifications"] == 1
@@ -1984,7 +1986,7 @@ def test_monitor_attention_settles_on_pause_edit_recovery_and_never_merges_settl
         ok(w.s.post(f"/v1/monitors/{mid_pause}/resume", json={"actor": w.ada}))
         with w.tx() as conn:
             row = conn.execute("select * from monitor where monitor_id = %s", (mid_pause,)).fetchone()
-            monitor_checks._count_failure(
+            finishing._count_failure(
                 conn, row, "Second failure", at_once=True, retry=False, labels=[], epoch=row["epoch"]
             )
         att_rows = w.sql(
@@ -2002,7 +2004,7 @@ def test_monitor_attention_settles_on_pause_edit_recovery_and_never_merges_settl
 
         with w.tx() as conn:
             row = conn.execute("select * from monitor where monitor_id = %s", (mid_edit,)).fetchone()
-            monitor_checks._count_failure(
+            finishing._count_failure(
                 conn, row, "Could not find Leverage", at_once=True, retry=False, labels=[], epoch=row["epoch"]
             )
         assert ok(w.s.get("/v1/unread", params={"principal_id": w.ada}))["notifications"] == 1
@@ -2030,7 +2032,7 @@ def test_monitor_attention_settles_on_pause_edit_recovery_and_never_merges_settl
 
         with w.tx() as conn:
             row = conn.execute("select * from monitor where monitor_id = %s", (mid_rec,)).fetchone()
-            monitor_checks._count_failure(
+            finishing._count_failure(
                 conn, row, "Temporary outage", at_once=True, retry=False, labels=[], epoch=row["epoch"]
             )
         assert ok(w.s.get("/v1/unread", params={"principal_id": w.ada}))["notifications"] == 1
@@ -2045,13 +2047,13 @@ def test_monitor_attention_settles_on_pause_edit_recovery_and_never_merges_settl
             fig_id = row["figures"][0]["id"]
             from decimal import Decimal
 
-            orig_confirm = monitor_checks.confirm
-            monitor_checks.confirm = lambda *a, **kw: monitor_checks.Found(
+            orig_confirm = finishing.confirm
+            finishing.confirm = lambda *a, **kw: alerts.Found(
                 status="value",
-                typed=monitor_checks.rules.Typed(kind="multiple", value=Decimal("3.0")),
+                typed=alerts.rules.Typed(kind="multiple", value=Decimal("3.0")),
             )
             try:
-                monitor_checks._on_check(
+                finishing._on_check(
                     conn,
                     Outcome(
                         purpose="monitor.check",
@@ -2076,7 +2078,7 @@ def test_monitor_attention_settles_on_pause_edit_recovery_and_never_merges_settl
                     ),
                 )
             finally:
-                monitor_checks.confirm = orig_confirm
+                finishing.confirm = orig_confirm
         assert ok(w.s.get("/v1/unread", params={"principal_id": w.ada}))["notifications"] == 0
         rec_n = w.sql(
             "select read_at, settled from notification where principal_id = %s and kind = 'monitor.attention' and source->>'monitor_id' = %s",
@@ -2091,7 +2093,7 @@ def test_monitor_attention_settles_on_pause_edit_recovery_and_never_merges_settl
 
 def test_reopened_approval_notifies_approver_again_and_counts_approval_notifications(w):
     """M2 + M4: reopening an approved outbound approval re-notifies the approver; /v1/unread splits approval_notifications."""
-    from session_svc.verification import send_gate
+    from session_svc.verification.send_gate import enforcement, requesting
 
     task_id = w.task(w.ada)
     aid = _approval(w, task_id, key=f"reopen-{w.tag}")
@@ -2105,22 +2107,22 @@ def test_reopened_approval_notifies_approver_again_and_counts_approval_notificat
     assert unread_after["notifications"] == 0
     assert unread_after["approval_notifications"] == 0
 
-    orig_modes = send_gate.room_modes
-    orig_check = send_gate.check_approval
-    orig_problem = send_gate._problem
-    send_gate.room_modes = lambda conn, sid: {"effective": "required"}
-    send_gate.check_approval = lambda conn, a, t, again=False: {}
-    send_gate._problem = lambda conn, kind, sid, sha: "needs check"
+    orig_modes = requesting.room_modes
+    orig_check = requesting.check_approval
+    orig_problem = enforcement._problem
+    requesting.room_modes = lambda conn, sid: {"effective": "required"}
+    requesting.check_approval = lambda conn, a, t, again=False: {}
+    enforcement._problem = lambda conn, kind, sid, sha: "needs check"
     try:
         with w.tx() as conn:
             a_row = conn.execute("select * from approval where approval_id = %s", (aid,)).fetchone()
             t_row = conn.execute("select * from task where task_id = %s", (task_id,)).fetchone()
-            reopened = send_gate.approval_requested(conn, a_row, t_row)
+            reopened = requesting.approval_requested(conn, a_row, t_row)
             assert reopened["status"] == "pending"
     finally:
-        send_gate.room_modes = orig_modes
-        send_gate.check_approval = orig_check
-        send_gate._problem = orig_problem
+        requesting.room_modes = orig_modes
+        requesting.check_approval = orig_check
+        enforcement._problem = orig_problem
 
     w.settle()
     reopened_unread = ok(w.s.get("/v1/unread", params={"principal_id": w.ada}))

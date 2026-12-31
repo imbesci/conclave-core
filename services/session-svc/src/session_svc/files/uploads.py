@@ -22,7 +22,8 @@ from conclave_service import EdgeOrCoreCaller, new_id
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
 
-from session_svc.files.file_text import (
+from session_svc.files.stored_files import clean_name
+from session_svc.files.text.storage import (
     MAX_FILE_BYTES,
     MAX_INLINE_SECTIONS,
     MAX_PAGES,
@@ -31,13 +32,9 @@ from session_svc.files.file_text import (
     store_text,
     text_status,
 )
-from session_svc.files.stored_files import clean_name
-from session_svc.governance.content_guard import (
-    chunk_texts_for_hash,
-    classify_and_check_room_content,
-    normalized_text_sha256,
-    space_admission_labels,
-)
+from session_svc.governance.content_guard.admission import space_admission_labels
+from session_svc.governance.content_guard.checking import classify_and_check_room_content
+from session_svc.governance.content_guard.normalizing import chunk_texts_for_hash, normalized_text_sha256
 from session_svc.live.hub import hub
 
 MAX_FILES_LISTED = 200
@@ -125,12 +122,12 @@ def build_uploads_router(db, _space_fn) -> APIRouter:
     def register_upload(space_id: str, body: SpaceUploadIn, _=EdgeOrCoreCaller) -> dict:
         filename = clean_name(body.name, "upload")
         with db.tx() as conn:
-            from session_svc.access.viewer_access import room_scope
+            from session_svc.access.viewer_access.rooms import room_scope
 
             space, _min_epoch, _mine = room_scope(
                 conn, space_id, body.uploaded_by, not_member_status=403, not_member_detail="not a member"
             )
-            from session_svc.documents.artifacts_api import infer_mime_type, infer_render_mode
+            from session_svc.documents.artifacts.render_modes import infer_mime_type, infer_render_mode
 
             idem_key = (body.idempotency_key or str(body.meta.get("import_idempotency_key") or "")).strip()
             if idem_key:
@@ -358,7 +355,7 @@ def build_uploads_router(db, _space_fn) -> APIRouter:
     def which_are_known(space_id: str, body: KnownFilesIn, _=EdgeOrCoreCaller) -> dict:
         """Which of these files the room already has, so a bulk upload needn't send them again."""
         with db.tx() as conn:
-            from session_svc.access.viewer_access import room_scope
+            from session_svc.access.viewer_access.rooms import room_scope
 
             space, _min_epoch, _mine = room_scope(conn, space_id, body.viewer)
             known = known_files(conn, space, body.viewer, [s[:80] for s in body.sha256s])
@@ -381,7 +378,7 @@ def build_uploads_router(db, _space_fn) -> APIRouter:
         """
         limit, offset = max(1, min(limit, MAX_FILES_LISTED)), max(0, min(offset, 1_000_000))
         with db.tx() as conn:
-            from session_svc.access.viewer_access import room_scope
+            from session_svc.access.viewer_access.rooms import room_scope
 
             space, floor, mine = room_scope(conn, space_id, viewer)
             if usable:

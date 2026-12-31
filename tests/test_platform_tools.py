@@ -290,14 +290,14 @@ def test_what_needs_me_is_private_and_only_reads(d):
 
 
 def test_it_says_so_when_something_could_not_be_checked(d, monkeypatch):
-    from session_svc.notifications import morning_brief as brief
+    from session_svc.notifications.morning_brief import sections
 
     def broken(conn, reader):
         raise RuntimeError("no database")
 
     assert d.call("needs-me", d.mine)["incomplete"] is False
-    order, title, _ = brief._SECTIONS["waiting"]
-    monkeypatch.setitem(brief._SECTIONS, "waiting", (order, title, broken))
+    order, title, _ = sections._SECTIONS["waiting"]
+    monkeypatch.setitem(sections._SECTIONS, "waiting", (order, title, broken))
     out = d.call("needs-me", d.mine)
     assert out["incomplete"] is True and "couldn't be checked" in out["note"]
 
@@ -326,7 +326,7 @@ def test_each_can_be_turned_off_and_so_can_what_it_finds(d):
         d.f.sql("update feature_flag set default_enabled = %s where feature_key = %s", on, key)
 
     with d.tx() as conn:
-        from session_svc.features.features import ensure_feature_catalog
+        from session_svc.features.evaluation import ensure_feature_catalog
 
         ensure_feature_catalog(conn)
     for key, blocked, allowed in (("platform_tools", ["find-work", "needs-me"], []),):

@@ -15,7 +15,9 @@ from conclave_service import EdgeOrCoreCaller
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
 
-from session_svc.access.viewer_access import room_scope, visible_artifact, visible_thread
+from session_svc.access.viewer_access.messages import visible_artifact
+from session_svc.access.viewer_access.rooms import room_scope
+from session_svc.access.viewer_access.threads import visible_thread
 from session_svc.messages.mentions import CHAT_ROLES, decide_audience
 from session_svc.spaces.epochs import epoch_info
 

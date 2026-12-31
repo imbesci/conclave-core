@@ -11,9 +11,9 @@ from conclave_service import EdgeOrCoreCaller
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
 
-from session_svc.access.viewer_access import require_active_principal
+from session_svc.access.viewer_access.rooms import require_active_principal
 from session_svc.agents.model_pool import require_enabled_model
-from session_svc.config.common import latest_platform_config
+from session_svc.config.platform_settings import latest_platform_config
 
 ThemePreference = Literal["light", "dark", "system"]
 DensityPreference = Literal["comfortable", "compact"]
@@ -137,7 +137,7 @@ def build_preferences_router(db: Database) -> APIRouter:
                 body.default_thinking if body.default_thinking is not None else base["default_thinking"]
             )
             if default_model != base["default_model"] or default_thinking != base["default_thinking"]:
-                from session_svc.features.features import is_feature_enabled
+                from session_svc.features.evaluation import is_feature_enabled
 
                 if not is_feature_enabled(conn, "model_picker", principal_id):
                     raise HTTPException(

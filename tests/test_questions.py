@@ -3,15 +3,10 @@
 from __future__ import annotations
 
 import pytest
-from session_svc.questions.questions import (
-    BadAnswer,
-    BadQuestion,
-    answer_words,
-    question_turn,
-    read_answer,
-    read_question,
-    recommended_answer,
-)
+from session_svc.questions.answers import read_answer, recommended_answer
+from session_svc.questions.parsing import BadAnswer, BadQuestion
+from session_svc.questions.question_shapes import read_question
+from session_svc.questions.wording import answer_words, question_turn
 
 BASE = {"question": "Which one?", "why": "It changes the result."}
 YES_NO = {**BASE, "kind": "yes_no", "yes_label": "Include it", "no_label": "Leave it out"}

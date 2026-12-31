@@ -6,7 +6,8 @@ import pytest
 
 
 def test_extract_metrics_and_compute_run_diff_unit():
-    from session_svc.automation.scheduler import compute_run_diff, extract_metrics
+    from session_svc.automation.scheduler.metrics import extract_metrics
+    from session_svc.automation.scheduler.run_diff import compute_run_diff
 
     base_text = (
         "Here is what I found:\n"

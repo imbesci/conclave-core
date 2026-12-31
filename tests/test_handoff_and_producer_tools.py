@@ -9,7 +9,7 @@ import json
 import uuid
 
 from conftest import CoreFactory, ok
-from session_svc.features.features import ensure_feature_catalog
+from session_svc.features.evaluation import ensure_feature_catalog
 
 
 def _ensure_lead_role(s) -> None:
@@ -633,8 +633,8 @@ def test_parameterized_find_work_read_item_and_grids(apps, tmp_path):
 
 def test_audit_pass4_regressions(apps, tmp_path):
     """Comprehensive regression suite covering every High, Medium, and Low finding from the Opus 5.6 audit."""
-    from session_svc.platform_tools.making import canonical
-    from session_svc.spaces.membership import rooms_behind
+    from session_svc.platform_tools.making.proposing import canonical
+    from session_svc.spaces.membership.acting_for import rooms_behind
 
     f = CoreFactory(apps, prefix="au4")
     s = apps["session"]
