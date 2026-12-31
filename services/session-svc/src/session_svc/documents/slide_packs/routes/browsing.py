@@ -29,6 +29,46 @@ from session_svc.features.evaluation import is_feature_enabled
 from session_svc.files.uploads.room_files import _room_file_min_epoch
 
 
+def _pack_catalogue_answer(conn, v_groups, manage_scopes, can_manage_global, items) -> dict[str, Any]:
+    if can_manage_global:
+        raw_divs = conn.execute(
+            "select division_id, display_name as name, group_ids from division order by display_name"
+        ).fetchall()
+        raw_grps = conn.execute(
+            "select group_id, display_name from acg_group order by display_name"
+        ).fetchall()
+    else:
+        managed_divs = sorted(d for d in manage_scopes if d != "*")
+        raw_divs = (
+            conn.execute(
+                "select division_id, display_name as name, group_ids from division where division_id = any(%s::text[]) order by display_name",
+                (managed_divs,),
+            ).fetchall()
+            if managed_divs
+            else []
+        )
+        raw_grps = []
+
+    divisions: list[dict[str, Any]] = []
+    for d in raw_divs:
+        gids = sorted({str(g) for g in (d.get("group_ids") or []) if g})
+        if not gids or (set(gids) & v_groups):
+            divisions.append({"division_id": d["division_id"], "name": d["name"]})
+
+    groups = [
+        {"group_id": g["group_id"], "display_name": g["display_name"]}
+        for g in raw_grps
+        if g["group_id"] in v_groups
+    ]
+
+    return {
+        "slide_packs": items,
+        "can_manage_global": can_manage_global,
+        "manageable_divisions": divisions,
+        "manageable_groups": groups,
+    }
+
+
 def _slide_packs_answer(
     viewer: str,
     scope: str | None,
@@ -111,193 +151,138 @@ def _slide_packs_answer(
         for rd in filtered
     ]
 
-    if can_manage_global:
-        raw_divs = conn.execute(
-            "select division_id, display_name as name, group_ids from division order by display_name"
-        ).fetchall()
-        raw_grps = conn.execute(
-            "select group_id, display_name from acg_group order by display_name"
-        ).fetchall()
-    else:
-        managed_divs = sorted(d for d in manage_scopes if d != "*")
-        raw_divs = (
-            conn.execute(
-                "select division_id, display_name as name, group_ids from division where division_id = any(%s::text[]) order by display_name",
-                (managed_divs,),
-            ).fetchall()
-            if managed_divs
-            else []
-        )
-        raw_grps = []
-
-    divisions: list[dict[str, Any]] = []
-    for d in raw_divs:
-        gids = sorted({str(g) for g in (d.get("group_ids") or []) if g})
-        if not gids or (set(gids) & v_groups):
-            divisions.append({"division_id": d["division_id"], "name": d["name"]})
-
-    groups = [
-        {"group_id": g["group_id"], "display_name": g["display_name"]}
-        for g in raw_grps
-        if g["group_id"] in v_groups
-    ]
-
-    return {
-        "slide_packs": items,
-        "can_manage_global": can_manage_global,
-        "manageable_divisions": divisions,
-        "manageable_groups": groups,
-    }
+    return _pack_catalogue_answer(conn, v_groups, manage_scopes, can_manage_global, items)
 
 
-def add_browsing_routes(router: APIRouter, db: Database) -> None:
-    @router.get("/v1/slide-packs/authorize")
-    def authorize_slide_pack_write(
-        actor: str,
-        pack_id: str | None = None,
-        scope: ScopeKind | None = None,
-        division_id: str | None = None,
-        group_id: str | None = None,
-        space_id: str | None = None,
-        _=EdgeOrCoreCaller,
-    ) -> dict[str, Any]:
-        """Lightweight pre-upload permission check so edge rejects unauthorized uploads before storing or indexing."""
-        with db.tx() as conn:
-            person = _require_active_human(conn, actor)
-            if not is_feature_enabled(conn, "office_deliverables", actor, space_id=space_id):
-                raise HTTPException(
-                    403, "Office deliverables & brand kits are disabled by feature flag policy."
-                )
-            if pack_id:
-                rd = _visible_pack_for_viewer(conn, pack_id, actor, person)
-                if not _can_manage_scope(
-                    conn,
-                    actor,
-                    rd["scope"],
-                    division_id=rd.get("division_id"),
-                    group_id=rd.get("group_id"),
-                    space_id=rd.get("space_id"),
-                ):
-                    raise HTTPException(403, "you do not have permission to edit this slide pack")
-                return {"allowed": True, "pack_id": pack_id}
+def _authorize_slide_pack_write(
+    actor: str,
+    pack_id: str | None,
+    scope: ScopeKind | None,
+    division_id: str | None,
+    group_id: str | None,
+    space_id: str | None,
+    db: Database,
+) -> dict[str, Any]:
+    with db.tx() as conn:
+        person = _require_active_human(conn, actor)
+        if not is_feature_enabled(conn, "office_deliverables", actor, space_id=space_id):
+            raise HTTPException(403, "Office deliverables & brand kits are disabled by feature flag policy.")
+        if pack_id:
+            rd = _visible_pack_for_viewer(conn, pack_id, actor, person)
+            if not _can_manage_scope(
+                conn,
+                actor,
+                rd["scope"],
+                division_id=rd.get("division_id"),
+                group_id=rd.get("group_id"),
+                space_id=rd.get("space_id"),
+            ):
+                raise HTTPException(403, "you do not have permission to edit this slide pack")
+            return {"allowed": True, "pack_id": pack_id}
 
-            if scope is not None:
-                target_space: dict[str, Any] | None = None
-                div_id = division_id if scope == "division" else None
-                grp_id = group_id if scope == "group" else None
-                sp_id = space_id if scope == "space" else None
-                if scope == "division":
-                    if not div_id:
-                        raise HTTPException(400, "division_id is required for division scope")
-                    if not conn.execute(
-                        "select 1 from division where division_id = %s", (div_id,)
-                    ).fetchone():
-                        raise HTTPException(404, "division not found")
-                elif scope == "group":
-                    if not grp_id:
-                        raise HTTPException(400, "group_id is required for group scope")
-                    if not conn.execute("select 1 from acg_group where group_id = %s", (grp_id,)).fetchone():
-                        raise HTTPException(404, "group not found")
-                elif scope == "space":
-                    if not sp_id:
-                        raise HTTPException(400, "space_id is required for space scope")
-                    target_space, _, _ = room_scope(conn, sp_id, actor)
-                if not _can_manage_scope(
-                    conn,
-                    actor,
-                    scope,
-                    division_id=div_id,
-                    group_id=grp_id,
-                    space_id=sp_id,
-                ):
-                    raise HTTPException(403, "you do not have permission to create slide packs in this scope")
-                labels = _derive_pack_labels(
-                    conn, scope, division_id=div_id, group_id=grp_id, space=target_space
-                )
-                if labels and not label_set_readable(labels, viewer_permitted(conn, actor)):
-                    raise HTTPException(403, "you do not hold label access required for this scope")
-                return {"allowed": True}
+        if scope is not None:
+            target_space: dict[str, Any] | None = None
+            div_id = division_id if scope == "division" else None
+            grp_id = group_id if scope == "group" else None
+            sp_id = space_id if scope == "space" else None
+            if scope == "division":
+                if not div_id:
+                    raise HTTPException(400, "division_id is required for division scope")
+                if not conn.execute("select 1 from division where division_id = %s", (div_id,)).fetchone():
+                    raise HTTPException(404, "division not found")
+            elif scope == "group":
+                if not grp_id:
+                    raise HTTPException(400, "group_id is required for group scope")
+                if not conn.execute("select 1 from acg_group where group_id = %s", (grp_id,)).fetchone():
+                    raise HTTPException(404, "group not found")
+            elif scope == "space":
+                if not sp_id:
+                    raise HTTPException(400, "space_id is required for space scope")
+                target_space, _, _ = room_scope(conn, sp_id, actor)
+            if not _can_manage_scope(
+                conn,
+                actor,
+                scope,
+                division_id=div_id,
+                group_id=grp_id,
+                space_id=sp_id,
+            ):
+                raise HTTPException(403, "you do not have permission to create slide packs in this scope")
+            labels = _derive_pack_labels(conn, scope, division_id=div_id, group_id=grp_id, space=target_space)
+            if labels and not label_set_readable(labels, viewer_permitted(conn, actor)):
+                raise HTTPException(403, "you do not hold label access required for this scope")
+            return {"allowed": True}
 
-            if permission_scopes(conn, actor, "slide_packs.manage"):
-                return {"allowed": True}
-            has_personal = conn.execute(
-                """
+        if permission_scopes(conn, actor, "slide_packs.manage"):
+            return {"allowed": True}
+        has_personal = conn.execute(
+            """
                 select 1 from space_member sm
                 join space s on s.space_id = sm.space_id
                 where sm.principal_id = %s and s.kind = 'personal' and s.archived_at is null
                 limit 1
                 """,
-                (actor,),
-            ).fetchone()
-            if has_personal:
-                return {"allowed": True}
-            raise HTTPException(403, "you do not have permission to manage slide packs")
+            (actor,),
+        ).fetchone()
+        if has_personal:
+            return {"allowed": True}
+        raise HTTPException(403, "you do not have permission to manage slide packs")
 
-    @router.get("/v1/slide-packs")
-    def list_slide_packs(
-        viewer: str,
-        scope: str | None = None,
-        space_id: str | None = None,
-        q: str | None = None,
-        _=EdgeOrCoreCaller,
-    ) -> dict[str, Any]:
-        with db.tx() as conn:
-            person = _require_active_human(conn, viewer)
-            if not is_feature_enabled(conn, "office_deliverables", viewer, space_id=space_id):
-                raise HTTPException(
-                    403, "Office deliverables & brand kits are disabled by feature flag policy."
+
+def _list_slide_packs(
+    viewer: str, scope: str | None, space_id: str | None, q: str | None, db: Database
+) -> dict[str, Any]:
+    with db.tx() as conn:
+        person = _require_active_human(conn, viewer)
+        if not is_feature_enabled(conn, "office_deliverables", viewer, space_id=space_id):
+            raise HTTPException(403, "Office deliverables & brand kits are disabled by feature flag policy.")
+        v_divs = _viewer_divisions(conn, viewer, person)
+        v_groups = set(groups_of(conn, viewer))
+        v_space_mems = _viewer_space_memberships(conn, viewer)
+        v_spaces = set(v_space_mems.keys())
+        manage_scopes = permission_scopes(conn, viewer, "slide_packs.manage")
+        can_manage_global = "*" in manage_scopes
+
+        target_space: dict[str, Any] | None = None
+        target_allowed_divs: set[str] | None = None
+        target_allowed_groups: set[str] | None = None
+        target_min_ep: int | None = None
+        if space_id:
+            target_space, _, _ = room_scope(conn, space_id, viewer)
+            if target_space["kind"] == "division":
+                did = target_space.get("division_id")
+                target_allowed_divs = {did} if did else set()
+                d_row = (
+                    conn.execute("select group_ids from division where division_id = %s", (did,)).fetchone()
+                    if did
+                    else None
                 )
-            v_divs = _viewer_divisions(conn, viewer, person)
-            v_groups = set(groups_of(conn, viewer))
-            v_space_mems = _viewer_space_memberships(conn, viewer)
-            v_spaces = set(v_space_mems.keys())
-            manage_scopes = permission_scopes(conn, viewer, "slide_packs.manage")
-            can_manage_global = "*" in manage_scopes
+                div_groups = set(d_row["group_ids"] or []) if d_row else set()
+                mems = conn.execute(
+                    "select sm.principal_id from space_member sm join principal p on p.principal_id = sm.principal_id "
+                    "where sm.space_id = %s and p.active and not p.is_service",
+                    (target_space["space_id"],),
+                ).fetchall()
+                mids = [m["principal_id"] for m in mems] or [viewer]
+                common_g = set.intersection(*(set(groups_of(conn, mid)) for mid in mids)) if mids else set()
+                target_allowed_groups = div_groups & common_g
+            elif target_space["kind"] == "private":
+                target_min_ep = _room_file_min_epoch(conn, target_space)
+                mems = conn.execute(
+                    "select sm.principal_id from space_member sm join principal p on p.principal_id = sm.principal_id "
+                    "where sm.space_id = %s and p.active and not p.is_service",
+                    (target_space["space_id"],),
+                ).fetchall()
+                mids = [m["principal_id"] for m in mems] or [viewer]
+                target_allowed_divs = (
+                    set.intersection(*(_member_divisions(conn, mid) for mid in mids)) if mids else set()
+                )
+                target_allowed_groups = (
+                    set.intersection(*(set(groups_of(conn, mid)) for mid in mids)) if mids else set()
+                )
 
-            target_space: dict[str, Any] | None = None
-            target_allowed_divs: set[str] | None = None
-            target_allowed_groups: set[str] | None = None
-            target_min_ep: int | None = None
-            if space_id:
-                target_space, _, _ = room_scope(conn, space_id, viewer)
-                if target_space["kind"] == "division":
-                    did = target_space.get("division_id")
-                    target_allowed_divs = {did} if did else set()
-                    d_row = (
-                        conn.execute(
-                            "select group_ids from division where division_id = %s", (did,)
-                        ).fetchone()
-                        if did
-                        else None
-                    )
-                    div_groups = set(d_row["group_ids"] or []) if d_row else set()
-                    mems = conn.execute(
-                        "select sm.principal_id from space_member sm join principal p on p.principal_id = sm.principal_id "
-                        "where sm.space_id = %s and p.active and not p.is_service",
-                        (target_space["space_id"],),
-                    ).fetchall()
-                    mids = [m["principal_id"] for m in mems] or [viewer]
-                    common_g = (
-                        set.intersection(*(set(groups_of(conn, mid)) for mid in mids)) if mids else set()
-                    )
-                    target_allowed_groups = div_groups & common_g
-                elif target_space["kind"] == "private":
-                    target_min_ep = _room_file_min_epoch(conn, target_space)
-                    mems = conn.execute(
-                        "select sm.principal_id from space_member sm join principal p on p.principal_id = sm.principal_id "
-                        "where sm.space_id = %s and p.active and not p.is_service",
-                        (target_space["space_id"],),
-                    ).fetchall()
-                    mids = [m["principal_id"] for m in mems] or [viewer]
-                    target_allowed_divs = (
-                        set.intersection(*(_member_divisions(conn, mid) for mid in mids)) if mids else set()
-                    )
-                    target_allowed_groups = (
-                        set.intersection(*(set(groups_of(conn, mid)) for mid in mids)) if mids else set()
-                    )
-
-            rows = conn.execute(
-                """
+        rows = conn.execute(
+            """
                 select *
                 from slide_pack
                 where archived_at is null
@@ -314,47 +299,74 @@ def add_browsing_routes(router: APIRouter, db: Database) -> None:
                   pack_id asc
                 limit 200
                 """,
-                {
-                    "divs": sorted(v_divs),
-                    "groups": sorted(v_groups),
-                    "manage_global": can_manage_global,
-                    "spaces": sorted(v_spaces),
-                },
-            ).fetchall()
+            {
+                "divs": sorted(v_divs),
+                "groups": sorted(v_groups),
+                "manage_global": can_manage_global,
+                "spaces": sorted(v_spaces),
+            },
+        ).fetchall()
 
-            return _slide_packs_answer(
-                viewer,
-                scope,
-                q,
-                conn,
-                target_space,
-                v_groups,
-                v_space_mems,
-                manage_scopes,
-                can_manage_global,
-                target_allowed_divs,
-                target_allowed_groups,
-                target_min_ep,
-                rows,
-            )
+        return _slide_packs_answer(
+            viewer,
+            scope,
+            q,
+            conn,
+            target_space,
+            v_groups,
+            v_space_mems,
+            manage_scopes,
+            can_manage_global,
+            target_allowed_divs,
+            target_allowed_groups,
+            target_min_ep,
+            rows,
+        )
+
+
+def _get_slide_pack(pack_id: str, viewer: str, include_uris: bool, db: Database) -> dict[str, Any]:
+    with db.tx() as conn:
+        person = _require_active_human(conn, viewer)
+        if not is_feature_enabled(conn, "office_deliverables", viewer):
+            raise HTTPException(403, "Office deliverables & brand kits are disabled by feature flag policy.")
+        rd = _visible_pack_for_viewer(conn, pack_id, viewer, person)
+        maps = _batch_scope_labels(conn, [rd])
+        return _serialize_pack(
+            conn,
+            rd,
+            maps=maps,
+            viewer=viewer,
+            include_catalog=True,
+            include_uris=include_uris,
+        )
+
+
+def add_browsing_routes(router: APIRouter, db: Database) -> None:
+    @router.get("/v1/slide-packs/authorize")
+    def authorize_slide_pack_write(
+        actor: str,
+        pack_id: str | None = None,
+        scope: ScopeKind | None = None,
+        division_id: str | None = None,
+        group_id: str | None = None,
+        space_id: str | None = None,
+        _=EdgeOrCoreCaller,
+    ) -> dict[str, Any]:
+        """Lightweight pre-upload permission check so edge rejects unauthorized uploads before storing or indexing."""
+        return _authorize_slide_pack_write(actor, pack_id, scope, division_id, group_id, space_id, db)
+
+    @router.get("/v1/slide-packs")
+    def list_slide_packs(
+        viewer: str,
+        scope: str | None = None,
+        space_id: str | None = None,
+        q: str | None = None,
+        _=EdgeOrCoreCaller,
+    ) -> dict[str, Any]:
+        return _list_slide_packs(viewer, scope, space_id, q, db)
 
     @router.get("/v1/slide-packs/{pack_id}")
     def get_slide_pack(
         pack_id: str, viewer: str, include_uris: bool = False, _=EdgeOrCoreCaller
     ) -> dict[str, Any]:
-        with db.tx() as conn:
-            person = _require_active_human(conn, viewer)
-            if not is_feature_enabled(conn, "office_deliverables", viewer):
-                raise HTTPException(
-                    403, "Office deliverables & brand kits are disabled by feature flag policy."
-                )
-            rd = _visible_pack_for_viewer(conn, pack_id, viewer, person)
-            maps = _batch_scope_labels(conn, [rd])
-            return _serialize_pack(
-                conn,
-                rd,
-                maps=maps,
-                viewer=viewer,
-                include_catalog=True,
-                include_uris=include_uris,
-            )
+        return _get_slide_pack(pack_id, viewer, include_uris, db)

@@ -64,23 +64,15 @@ def _fork_card(conn, ask: Ask, plan: dict) -> Proposal:
     )
 
 
-def _copy_room_content(conn, person, space_id, min_epoch, target, div_labels, new_space_id, info):
-    new_permitted = set(info["permitted_label_ids"])
-    src_vmodes = room_modes(conn, space_id)
-    if src_vmodes["mode"] != "off":
-        conn.execute(
-            "update space set verification_mode = %s, verification_changed_by = %s, verification_changed_at = now() where space_id = %s",
-            (src_vmodes["mode"], person, new_space_id),
-        )
-    src_artifacts = conn.execute(
-        """select * from artifact
-           where space_id = %s and epoch >= %s and created_at <= %s and deleted_at is null
-             and classification_state = 'ready'
-           order by created_at asc, version asc, artifact_id asc""",
-        (space_id, min_epoch, target["created_at"]),
-    ).fetchall()
-    old_art_to_new: dict[str, str] = {}
-    old_series_to_new: dict[str, str] = {}
+def _copy_artifacts(
+    conn,
+    div_labels,
+    new_space_id,
+    new_permitted,
+    src_artifacts,
+    old_art_to_new: dict[str, str],
+    old_series_to_new: dict[str, str],
+) -> None:
     for art in src_artifacts:
         art_labels = sorted(set(art["label_ids"] or []) | set(div_labels))
         if not label_set_readable(art_labels, new_permitted):
@@ -124,6 +116,28 @@ def _copy_room_content(conn, person, space_id, min_epoch, target, div_labels, ne
             ),
         )
         copy_text(conn, art["artifact_id"], new_art_id, new_space_id, 1)
+
+
+def _copy_room_content(conn, person, space_id, min_epoch, target, div_labels, new_space_id, info):
+    new_permitted = set(info["permitted_label_ids"])
+    src_vmodes = room_modes(conn, space_id)
+    if src_vmodes["mode"] != "off":
+        conn.execute(
+            "update space set verification_mode = %s, verification_changed_by = %s, verification_changed_at = now() where space_id = %s",
+            (src_vmodes["mode"], person, new_space_id),
+        )
+    src_artifacts = conn.execute(
+        """select * from artifact
+           where space_id = %s and epoch >= %s and created_at <= %s and deleted_at is null
+             and classification_state = 'ready'
+           order by created_at asc, version asc, artifact_id asc""",
+        (space_id, min_epoch, target["created_at"]),
+    ).fetchall()
+    old_art_to_new: dict[str, str] = {}
+    old_series_to_new: dict[str, str] = {}
+    _copy_artifacts(
+        conn, div_labels, new_space_id, new_permitted, src_artifacts, old_art_to_new, old_series_to_new
+    )
 
     src_msgs = conn.execute(
         """select m.*, coalesce(p.display_name, m.author) as author_name

@@ -86,6 +86,26 @@ def _about_another(subject: str, value: Typed, quote: str, text: str, row: Table
     return False
 
 
+def _sheet_header_of(conn, row, text, ev, extra_header):
+    heading = str(ev.get("heading") or "")
+    if not heading:
+        hrow = conn.execute(
+            "select heading from space_file_chunk where chunk_id = %s", (row["object_ref"],)
+        ).fetchone()
+        heading = str(hrow["heading"] or "") if hrow else ""
+    sm = re.match(r"^Sheet:\s*(?P<sheet>.+?)(?:\s*(?:·|\()\s*rows\s+\d+(?:[-–—]\d+)?\)?)?$", heading)
+    if sm:
+        top = conn.execute(
+            """select text from space_file_chunk
+                       where artifact_id = %s and starts_with(heading, 'Sheet: ' || %s)
+                       order by ord asc limit 1""",
+            (ev["artifact_id"], sm["sheet"]),
+        ).fetchone()
+        if top and top["text"] and top["text"] != text:
+            extra_header = top["text"]
+    return extra_header
+
+
 def confirm(
     conn,
     root_task_id: str,
@@ -145,22 +165,7 @@ def confirm(
         ev = row["evidence"]
         extra_header = ""
         if server == "room_files" and isinstance(ev.get("artifact_id"), str):
-            heading = str(ev.get("heading") or "")
-            if not heading:
-                hrow = conn.execute(
-                    "select heading from space_file_chunk where chunk_id = %s", (row["object_ref"],)
-                ).fetchone()
-                heading = str(hrow["heading"] or "") if hrow else ""
-            sm = re.match(r"^Sheet:\s*(?P<sheet>.+?)(?:\s*(?:·|\()\s*rows\s+\d+(?:[-–—]\d+)?\)?)?$", heading)
-            if sm:
-                top = conn.execute(
-                    """select text from space_file_chunk
-                       where artifact_id = %s and starts_with(heading, 'Sheet: ' || %s)
-                       order by ord asc limit 1""",
-                    (ev["artifact_id"], sm["sheet"]),
-                ).fetchone()
-                if top and top["text"] and top["text"] != text:
-                    extra_header = top["text"]
+            extra_header = _sheet_header_of(conn, row, text, ev, extra_header)
         row_ctx = table_context_for(text, quote, extra_header=extra_header)
         about = "\n".join([text, extra_header, str(ev.get("title") or ""), row["object_ref"]])
         if not names_subject(subject, about):

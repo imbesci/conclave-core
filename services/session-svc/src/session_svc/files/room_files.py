@@ -139,36 +139,21 @@ def active_task(conn, task_id: str) -> tuple[dict, dict, int, set[int]]:
     return task, space, _room_file_min_epoch(conn, space), permitted
 
 
-def build_room_files_router(db) -> APIRouter:
-    router = APIRouter()
-
-    @router.post("/v1/tasks/{task_id}/room-files/search")
-    def search_room_files(task_id: str, body: RoomFileSearchIn, _=AgentsOrCoreCaller) -> dict:
-        with db.tx() as conn:
-            task, space, min_epoch, permitted = active_task(conn, task_id)
-            blocked = check_tool_policy_allowed(conn, task, space, "room_files.search")
-            if blocked is not None:
-                raise HTTPException(403, blocked)
-            from session_svc.features.evaluation import is_feature_enabled
-
-            allow_scenario_files = is_feature_enabled(
-                conn, "calculators", task["requested_by"], space_id=space["space_id"]
-            )
-            scenario_clause = "" if allow_scenario_files else "and a.kind <> 'scenario'"
-            q = body.query.replace("\x00", "").strip()
-            only = _only_file(conn, task)
-            args: dict[str, Any] = {
-                "space": space["space_id"],
-                "low": min_epoch,
-                "high": task["epoch"],
-                "permitted": sorted(permitted),
-                "art": only if only is not None else body.artifact_id,
-                "q": q,
-                "k": body.k,
-                "like": f"%{_escape_ilike(q)}%",
-                "any": " | ".join([t for t in re.findall(r"[A-Za-z0-9]+", q) if len(t) >= 2][:12]),
-            }
-            base = f"""
+def _query_room_files(body: RoomFileSearchIn, conn, task, space, min_epoch, permitted, scenario_clause):
+    q = body.query.replace("\x00", "").strip()
+    only = _only_file(conn, task)
+    args: dict[str, Any] = {
+        "space": space["space_id"],
+        "low": min_epoch,
+        "high": task["epoch"],
+        "permitted": sorted(permitted),
+        "art": only if only is not None else body.artifact_id,
+        "q": q,
+        "k": body.k,
+        "like": f"%{_escape_ilike(q)}%",
+        "any": " | ".join([t for t in re.findall(r"[A-Za-z0-9]+", q) if len(t) >= 2][:12]),
+    }
+    base = f"""
                 select c.chunk_id, c.artifact_id, c.page, c.ord, c.heading, c.text,
                        a.name, a.kind, a.label_ids, a.uploaded_by, {{rank}} as rank
                 from space_file_chunk c join artifact a on a.artifact_id = c.artifact_id
@@ -180,50 +165,66 @@ def build_room_files_router(db) -> APIRouter:
                   and (%(art)s::text is null or c.artifact_id = %(art)s) {{where}}
                 order by rank desc, a.created_at desc, c.ord asc limit %(k)s
             """
-            rows: list[dict] = []
-            if not q:
-                rows = conn.execute(base.format(rank="0.0", where=""), args).fetchall()
-            else:
-                if args["any"]:
-                    rows = conn.execute(
-                        base.format(
-                            rank="""(ts_rank_cd(c.tsv, plainto_tsquery('english', %(q)s)) * 2.0
+    rows: list[dict] = []
+    if not q:
+        rows = conn.execute(base.format(rank="0.0", where=""), args).fetchall()
+    else:
+        if args["any"]:
+            rows = conn.execute(
+                base.format(
+                    rank="""(ts_rank_cd(c.tsv, plainto_tsquery('english', %(q)s)) * 2.0
                                      + ts_rank_cd(c.tsv, to_tsquery('english', %(any)s)))""",
-                            where="and c.tsv @@ to_tsquery('english', %(any)s)",
-                        ),
-                        args,
-                    ).fetchall()
-                if len(rows) < body.k:
-                    have = {r["chunk_id"] for r in rows}
-                    more = conn.execute(
-                        base.format(
-                            rank="case when a.name ilike %(like)s escape '\\' then 1.0 else 0.0 end",
-                            where="and (c.text ilike %(like)s escape '\\' or a.name ilike %(like)s escape '\\')",
-                        ),
-                        {**args, "k": body.k * 2},
-                    ).fetchall()
-                    rows += [r for r in more if r["chunk_id"] not in have][: body.k - len(rows)]
-            log_reads(conn, task, "room_files", [_passage(r, r) for r in rows])
-            items: list[dict[str, Any]] = []
-            for r in rows:
-                item: dict[str, Any] = {
-                    "id": r["chunk_id"],
-                    "artifact_id": r["artifact_id"],
-                    "title": r["name"],
-                    "kind": r["kind"],
-                    "passage": r["ord"],
-                    "text": r["text"],
-                }
-                if r["page"] is not None:
-                    item["page"] = r["page"]
-                if r["heading"]:
-                    item["heading"] = r["heading"]
-                items.append(item)
-            out: dict[str, Any] = {"items": items}
-            if args["art"]:
-                visible_art = bool(items) or bool(
-                    conn.execute(
-                        f"""
+                    where="and c.tsv @@ to_tsquery('english', %(any)s)",
+                ),
+                args,
+            ).fetchall()
+        if len(rows) < body.k:
+            have = {r["chunk_id"] for r in rows}
+            more = conn.execute(
+                base.format(
+                    rank="case when a.name ilike %(like)s escape '\\' then 1.0 else 0.0 end",
+                    where="and (c.text ilike %(like)s escape '\\' or a.name ilike %(like)s escape '\\')",
+                ),
+                {**args, "k": body.k * 2},
+            ).fetchall()
+            rows += [r for r in more if r["chunk_id"] not in have][: body.k - len(rows)]
+    log_reads(conn, task, "room_files", [_passage(r, r) for r in rows])
+    items: list[dict[str, Any]] = []
+    for r in rows:
+        item: dict[str, Any] = {
+            "id": r["chunk_id"],
+            "artifact_id": r["artifact_id"],
+            "title": r["name"],
+            "kind": r["kind"],
+            "passage": r["ord"],
+            "text": r["text"],
+        }
+        if r["page"] is not None:
+            item["page"] = r["page"]
+        if r["heading"]:
+            item["heading"] = r["heading"]
+        items.append(item)
+    return args, items
+
+
+def _search_room_files(task_id: str, body: RoomFileSearchIn, db) -> dict:
+    with db.tx() as conn:
+        task, space, min_epoch, permitted = active_task(conn, task_id)
+        blocked = check_tool_policy_allowed(conn, task, space, "room_files.search")
+        if blocked is not None:
+            raise HTTPException(403, blocked)
+        from session_svc.features.evaluation import is_feature_enabled
+
+        allow_scenario_files = is_feature_enabled(
+            conn, "calculators", task["requested_by"], space_id=space["space_id"]
+        )
+        scenario_clause = "" if allow_scenario_files else "and a.kind <> 'scenario'"
+        args, items = _query_room_files(body, conn, task, space, min_epoch, permitted, scenario_clause)
+        out: dict[str, Any] = {"items": items}
+        if args["art"]:
+            visible_art = bool(items) or bool(
+                conn.execute(
+                    f"""
                         select 1 from artifact a
                         where a.artifact_id = %s and a.space_id = %s and a.epoch >= %s and a.epoch <= %s
                           and a.deleted_at is null
@@ -231,127 +232,121 @@ def build_room_files_router(db) -> APIRouter:
                           and a.label_ids <@ %s::int[]
                           {scenario_clause}
                         """,
-                        (
-                            args["art"],
-                            space["space_id"],
-                            min_epoch,
-                            task["epoch"],
-                            task["requested_by"],
-                            sorted(permitted),
-                        ),
-                    ).fetchone()
-                )
-                if visible_art:
-                    status = text_status(conn, args["art"])
-                    if items or status["state"] in ("waiting", "reading"):
-                        out["text_state"], out["notice"] = status["state"], status["notice"]
-            return out
+                    (
+                        args["art"],
+                        space["space_id"],
+                        min_epoch,
+                        task["epoch"],
+                        task["requested_by"],
+                        sorted(permitted),
+                    ),
+                ).fetchone()
+            )
+            if visible_art:
+                status = text_status(conn, args["art"])
+                if items or status["state"] in ("waiting", "reading"):
+                    out["text_state"], out["notice"] = status["state"], status["notice"]
+        return out
 
-    @router.post("/v1/tasks/{task_id}/room-files/read")
-    def read_room_file(task_id: str, body: RoomFileReadIn, _=AgentsOrCoreCaller) -> dict:
-        """Up to 40 sections: from a page, a page range, a sheet, or on from where the last read stopped."""
-        with db.tx() as conn:
-            task, space, min_epoch, permitted = active_task(conn, task_id)
-            blocked = check_tool_policy_allowed(conn, task, space, "room_files.read")
-            if blocked is not None:
-                raise HTTPException(403, blocked)
-            only = _only_file(conn, task)
-            art = conn.execute(
-                """
+
+def _read_room_file(task_id: str, body: RoomFileReadIn, db) -> dict:
+    with db.tx() as conn:
+        task, space, min_epoch, permitted = active_task(conn, task_id)
+        blocked = check_tool_policy_allowed(conn, task, space, "room_files.read")
+        if blocked is not None:
+            raise HTTPException(403, blocked)
+        only = _only_file(conn, task)
+        art = conn.execute(
+            """
                 select * from artifact
                 where artifact_id = %s and space_id = %s and epoch >= %s and epoch <= %s
                   and deleted_at is null and classification_state = 'ready'
                 """,
-                (body.artifact_id, space["space_id"], min_epoch, task["epoch"]),
-            ).fetchone()
-            if (
-                not art
-                or not label_set_readable(art["label_ids"], permitted)
-                or (only is not None and art["artifact_id"] != only)
-            ):
-                raise HTTPException(404, "no such file in room")
-            if art["kind"] == "scenario":
-                from session_svc.features.evaluation import is_feature_enabled
+            (body.artifact_id, space["space_id"], min_epoch, task["epoch"]),
+        ).fetchone()
+        if (
+            not art
+            or not label_set_readable(art["label_ids"], permitted)
+            or (only is not None and art["artifact_id"] != only)
+        ):
+            raise HTTPException(404, "no such file in room")
+        if art["kind"] == "scenario":
+            from session_svc.features.evaluation import is_feature_enabled
 
-                if not is_feature_enabled(
-                    conn, "calculators", task["requested_by"], space_id=space["space_id"]
-                ):
-                    raise HTTPException(404, "no such file in room")
-            last_page = max(body.page, body.to_page or body.page) if body.page is not None else None
-            sheet = _escape_ilike(body.sheet.strip().replace("\x00", "")) if body.sheet else None
-            chunks = conn.execute(
-                """
+            if not is_feature_enabled(conn, "calculators", task["requested_by"], space_id=space["space_id"]):
+                raise HTTPException(404, "no such file in room")
+        last_page = max(body.page, body.to_page or body.page) if body.page is not None else None
+        sheet = _escape_ilike(body.sheet.strip().replace("\x00", "")) if body.sheet else None
+        chunks = conn.execute(
+            """
                 select chunk_id, page, ord, heading, text from space_file_chunk
                 where artifact_id = %(art)s and ord >= %(from)s
                   and (%(page)s::int is null or page between %(page)s and %(last)s)
                   and (%(sheet)s::text is null or heading ilike %(sheet)s escape '\\')
                 order by ord limit %(limit)s
                 """,
+            {
+                "art": art["artifact_id"],
+                "from": body.from_section or 0,
+                "page": body.page,
+                "last": last_page,
+                "sheet": f"Sheet: {sheet}%" if sheet else None,
+                "limit": MAX_READ_SECTIONS + 1,
+            },
+        ).fetchall()
+        more, chunks = len(chunks) > MAX_READ_SECTIONS, chunks[:MAX_READ_SECTIONS]
+        log_reads(
+            conn,
+            task,
+            "room_files",
+            [_passage(art, ch) for ch in chunks]
+            or [
+                (
+                    art["artifact_id"],
+                    list(art["label_ids"] or []),
+                    {"kind": "artifact", "title": art.get("title") or art["name"]},
+                )
+            ],
+        )
+        status = text_status(conn, art["artifact_id"])
+        return {
+            "artifact_id": art["artifact_id"],
+            "name": art["name"],
+            "kind": art["kind"],
+            "page_count": art.get("page_count"),
+            "meta": art.get("meta") or {},
+            "text_state": status["state"],
+            "error": status["error"],
+            "notice": status["notice"],
+            "total_sections": status["sections"] or len(chunks),
+            "next_section": chunks[-1]["ord"] + 1 if more else None,
+            "chunks": [
                 {
-                    "art": art["artifact_id"],
-                    "from": body.from_section or 0,
-                    "page": body.page,
-                    "last": last_page,
-                    "sheet": f"Sheet: {sheet}%" if sheet else None,
-                    "limit": MAX_READ_SECTIONS + 1,
-                },
-            ).fetchall()
-            more, chunks = len(chunks) > MAX_READ_SECTIONS, chunks[:MAX_READ_SECTIONS]
-            log_reads(
-                conn,
-                task,
-                "room_files",
-                [_passage(art, ch) for ch in chunks]
-                or [
-                    (
-                        art["artifact_id"],
-                        list(art["label_ids"] or []),
-                        {"kind": "artifact", "title": art.get("title") or art["name"]},
-                    )
-                ],
-            )
-            status = text_status(conn, art["artifact_id"])
-            return {
-                "artifact_id": art["artifact_id"],
-                "name": art["name"],
-                "kind": art["kind"],
-                "page_count": art.get("page_count"),
-                "meta": art.get("meta") or {},
-                "text_state": status["state"],
-                "error": status["error"],
-                "notice": status["notice"],
-                "total_sections": status["sections"] or len(chunks),
-                "next_section": chunks[-1]["ord"] + 1 if more else None,
-                "chunks": [
-                    {
-                        "id": ch["chunk_id"],
-                        "page": ch["page"],
-                        "ord": ch["ord"],
-                        "heading": ch["heading"],
-                        "text": ch["text"],
-                    }
-                    for ch in chunks
-                ],
-            }
+                    "id": ch["chunk_id"],
+                    "page": ch["page"],
+                    "ord": ch["ord"],
+                    "heading": ch["heading"],
+                    "text": ch["text"],
+                }
+                for ch in chunks
+            ],
+        }
 
-    @router.get("/v1/tasks/{task_id}/room-files")
-    def list_task_room_files(task_id: str, _=AgentsOrCoreCaller) -> list[dict]:
-        """List uploaded files visible to this task's current epoch (metadata only, for prompt context)."""
-        with db.tx() as conn:
-            task, space, min_epoch, permitted = active_task(conn, task_id)
-            if (
-                check_tool_policy_allowed(
-                    conn, task, space, "room_files.search", enforce_promoted_approval=False
-                )
-                is not None
-                and check_tool_policy_allowed(
-                    conn, task, space, "room_files.read", enforce_promoted_approval=False
-                )
-                is not None
-            ):
-                return []
-            rows = conn.execute(
-                """
+
+def _list_task_room_files(task_id: str, db) -> list[dict]:
+    with db.tx() as conn:
+        task, space, min_epoch, permitted = active_task(conn, task_id)
+        if (
+            check_tool_policy_allowed(conn, task, space, "room_files.search", enforce_promoted_approval=False)
+            is not None
+            and check_tool_policy_allowed(
+                conn, task, space, "room_files.read", enforce_promoted_approval=False
+            )
+            is not None
+        ):
+            return []
+        rows = conn.execute(
+            """
                 select a.artifact_id, a.name, a.kind, a.size_bytes, a.page_count, a.uploaded_by, a.meta,
                        coalesce(f.state, 'ready') as text_state, coalesce(f.notice, '') as notice
                 from artifact a left join file_text f using (artifact_id)
@@ -364,15 +359,33 @@ def build_room_files_router(db) -> APIRouter:
                 order by a.created_at desc
                 limit %(limit)s
                 """,
-                {
-                    "space": space["space_id"],
-                    "low": min_epoch,
-                    "high": task["epoch"],
-                    "permitted": sorted(permitted),
-                    "only": _only_file(conn, task),
-                    "limit": MAX_FILES_IN_CONTEXT,
-                },
-            ).fetchall()
-            return [{**r, "meta": r["meta"] or {}} for r in rows]
+            {
+                "space": space["space_id"],
+                "low": min_epoch,
+                "high": task["epoch"],
+                "permitted": sorted(permitted),
+                "only": _only_file(conn, task),
+                "limit": MAX_FILES_IN_CONTEXT,
+            },
+        ).fetchall()
+        return [{**r, "meta": r["meta"] or {}} for r in rows]
+
+
+def build_room_files_router(db) -> APIRouter:
+    router = APIRouter()
+
+    @router.post("/v1/tasks/{task_id}/room-files/search")
+    def search_room_files(task_id: str, body: RoomFileSearchIn, _=AgentsOrCoreCaller) -> dict:
+        return _search_room_files(task_id, body, db)
+
+    @router.post("/v1/tasks/{task_id}/room-files/read")
+    def read_room_file(task_id: str, body: RoomFileReadIn, _=AgentsOrCoreCaller) -> dict:
+        """Up to 40 sections: from a page, a page range, a sheet, or on from where the last read stopped."""
+        return _read_room_file(task_id, body, db)
+
+    @router.get("/v1/tasks/{task_id}/room-files")
+    def list_task_room_files(task_id: str, _=AgentsOrCoreCaller) -> list[dict]:
+        """List uploaded files visible to this task's current epoch (metadata only, for prompt context)."""
+        return _list_task_room_files(task_id, db)
 
     return router

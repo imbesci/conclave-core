@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Iterable
+from functools import partial
 
 from conclave_labels import label_set_readable
 from fastapi import HTTPException
@@ -127,6 +128,164 @@ def _propagate_labels(
     return updated, bool(added_to_self or propagated_labels), ep_permitted
 
 
+def _settle_epoch_and_audience(
+    conn, mark_ready_if_permitted: bool, text_hash, locked_by_id, locked_art, space, existing, updated_set
+):
+    if text_hash:
+        prior_hash_rows = [
+            r
+            for aid, r in locked_by_id.items()
+            if aid != locked_art["artifact_id"] and r.get("text_sha256") == text_hash
+        ]
+        for r in prior_hash_rows:
+            pm = r["meta"] if isinstance(r["meta"], dict) else {}
+            if pm.get("no_reshare") or pm.get("released"):
+                raise HTTPException(403, NEUTRAL_RESTRICTED_MSG)
+            updated_set |= {int(x) for x in (r["label_ids"] or [])}
+
+    updated = sorted(updated_set)
+    ep = epoch_info(conn, locked_art["space_id"], int(locked_art["epoch"]))
+    own_div_adm = set(space_admission_labels(conn, space)) if space.get("kind") == "division" else set()
+    ep_permitted = bool(
+        ep and label_set_readable(sorted(updated_set - own_div_adm), set(ep["permitted_label_ids"]))
+    )
+
+    added_to_self = sorted(updated_set - set(existing))
+    next_state = (
+        "ready"
+        if (mark_ready_if_permitted and ep_permitted)
+        else ("failed" if not ep_permitted else locked_art.get("classification_state") or "ready")
+    )
+    conn.execute(
+        """update artifact
+              set label_ids = array(select distinct unnest(label_ids || %s::int[]) order by 1),
+                  classification_state = %s,
+                  text_sha256 = coalesce(%s, text_sha256)
+            where artifact_id = %s""",
+        (updated, next_state, text_hash, locked_art["artifact_id"]),
+    )
+    return updated, ep_permitted, added_to_self
+
+
+def _relabel_dependents(
+    labels_to_add: list[int], conn, locked_art, ordered_ids, touched_msg_ids: set[str]
+) -> bool:
+    conn.execute(
+        """update artifact_comment
+                  set label_ids = array(select distinct unnest(label_ids || %s::int[]) order by 1)
+                where artifact_id = any(%s)""",
+        (labels_to_add, ordered_ids),
+    )
+    conn.execute(
+        """update grid_row
+                  set label_ids = array(select distinct unnest(label_ids || %s::int[]) order by 1)
+                where artifact_id = any(%s)""",
+        (labels_to_add, ordered_ids),
+    )
+    conn.execute(
+        """update grid_cell c
+                  set label_ids = array(select distinct unnest(c.label_ids || %s::int[]) order by 1)
+                 from grid_row r
+                where c.row_id = r.row_id and r.artifact_id = any(%s)""",
+        (labels_to_add, ordered_ids),
+    )
+    conn.execute("select set_config('conclave.system_memory_op', '1', true)")
+    if touched_msg_ids:
+        conn.execute(
+            """update memory
+                      set label_ids = array(select distinct unnest(label_ids || %s::int[]) order by 1),
+                          shared_room_opt_in = false
+                    where source_message_id = any(%s)
+                       or memory_id in (select memory_id from memory_evidence where message_id = any(%s))""",
+            (labels_to_add, sorted(touched_msg_ids), sorted(touched_msg_ids)),
+        )
+    conn.execute(
+        """update memory
+                  set label_ids = array(select distinct unnest(label_ids || %s::int[]) order by 1),
+                      shared_room_opt_in = false
+                where memory_id in (select memory_id from memory_evidence where artifact_id = any(%s))""",
+        (labels_to_add, ordered_ids),
+    )
+    reader_tasks = conn.execute(
+        """select distinct t.task_id, t.root_task_id, t.space_id, t.epoch, t.status
+               from read_log rl join task t on t.task_id = rl.task_id
+               where rl.object_ref = any(%s)
+                  or rl.evidence ->> 'artifact_id' = any(%s)""",
+        (ordered_ids, ordered_ids),
+    ).fetchall()
+    for t in reader_tasks:
+        for lid in labels_to_add:
+            conn.execute(
+                """insert into read_log (task_id, root_task_id, label_id, server, object_ref, evidence)
+                       values (%s, %s, %s, 'room_files', %s, %s)""",
+                (
+                    t["task_id"],
+                    t["root_task_id"],
+                    lid,
+                    locked_art["artifact_id"],
+                    json.dumps({"reclassified": True, "artifact_id": locked_art["artifact_id"]}),
+                ),
+            )
+        relabelled_msgs = conn.execute(
+            """update message
+                      set label_ids = array(select distinct unnest(label_ids || %s::int[]) order by 1)
+                    where task_id = %s
+                    returning message_id""",
+            (labels_to_add, t["task_id"]),
+        ).fetchall()
+        relabelled_msg_ids = [r["message_id"] for r in relabelled_msgs]
+        conn.execute("select set_config('conclave.system_memory_op', '1', true)")
+        conn.execute(
+            """update memory
+                      set label_ids = array(select distinct unnest(label_ids || %s::int[]) order by 1),
+                          shared_room_opt_in = false
+                    where task_id = %s
+                       or source_message_id = any(%s)
+                       or memory_id in (
+                            select memory_id from memory_evidence
+                            where task_id = %s or message_id = any(%s)
+                          )""",
+            (labels_to_add, t["task_id"], relabelled_msg_ids, t["task_id"], relabelled_msg_ids),
+        )
+        if t["status"] == "running":
+            t_ep = epoch_info(conn, t["space_id"], int(t["epoch"]))
+            if not (t_ep and label_set_readable(labels_to_add, set(t_ep["permitted_label_ids"]))):
+                conn.execute(
+                    "update task set status = 'cancelled', ended_at = now() where root_task_id = %s and status = 'running'",
+                    (t["root_task_id"],),
+                )
+    return True
+
+
+def _propagate_to_artifacts(
+    conn, locked_by_id, locked_art, target_ids: list[str], labels_to_add: list[int]
+) -> bool:
+    """Monotonically stamp ``labels_to_add`` onto ``target_ids``, their room derivatives, reader tasks, and delivered answers."""
+    if not target_ids or not labels_to_add:
+        return False
+    ordered_ids = sorted(set(target_ids))
+    conn.execute(
+        """update artifact
+                  set label_ids = array(select distinct unnest(label_ids || %s::int[]) order by 1)
+                where artifact_id = any(%s)""",
+        (labels_to_add, ordered_ids),
+    )
+    touched_msg_ids: set[str] = set()
+    for aid in ordered_ids:
+        row_a = locked_by_id.get(aid)
+        if not row_a:
+            continue
+        m_rows = conn.execute(
+            """update message
+                      set label_ids = array(select distinct unnest(label_ids || %s::int[]) order by 1)
+                    where space_id = %s and body -> 'attachments' @> %s::jsonb
+                    returning message_id""",
+            (labels_to_add, row_a["space_id"], json.dumps([{"artifact_id": aid}])),
+        ).fetchall()
+        touched_msg_ids.update(r["message_id"] for r in m_rows)
+    return _relabel_dependents(labels_to_add, conn, locked_art, ordered_ids, touched_msg_ids)
+
+
 def reclassify_artifact_content(
     conn,
     art: dict,
@@ -195,149 +354,9 @@ def reclassify_artifact_content(
     content_only = sorted(set(text_only) | set(meta_only))
     updated_set = set(existing) | set(content_only)
 
-    if text_hash:
-        prior_hash_rows = [
-            r
-            for aid, r in locked_by_id.items()
-            if aid != locked_art["artifact_id"] and r.get("text_sha256") == text_hash
-        ]
-        for r in prior_hash_rows:
-            pm = r["meta"] if isinstance(r["meta"], dict) else {}
-            if pm.get("no_reshare") or pm.get("released"):
-                raise HTTPException(403, NEUTRAL_RESTRICTED_MSG)
-            updated_set |= {int(x) for x in (r["label_ids"] or [])}
-
-    updated = sorted(updated_set)
-    ep = epoch_info(conn, locked_art["space_id"], int(locked_art["epoch"]))
-    own_div_adm = set(space_admission_labels(conn, space)) if space.get("kind") == "division" else set()
-    ep_permitted = bool(
-        ep and label_set_readable(sorted(updated_set - own_div_adm), set(ep["permitted_label_ids"]))
+    updated, ep_permitted, added_to_self = _settle_epoch_and_audience(
+        conn, mark_ready_if_permitted, text_hash, locked_by_id, locked_art, space, existing, updated_set
     )
-
-    added_to_self = sorted(updated_set - set(existing))
-    next_state = (
-        "ready"
-        if (mark_ready_if_permitted and ep_permitted)
-        else ("failed" if not ep_permitted else locked_art.get("classification_state") or "ready")
-    )
-    conn.execute(
-        """update artifact
-              set label_ids = array(select distinct unnest(label_ids || %s::int[]) order by 1),
-                  classification_state = %s,
-                  text_sha256 = coalesce(%s, text_sha256)
-            where artifact_id = %s""",
-        (updated, next_state, text_hash, locked_art["artifact_id"]),
-    )
-
-    def _propagate_to_artifacts(target_ids: list[str], labels_to_add: list[int]) -> bool:
-        """Monotonically stamp ``labels_to_add`` onto ``target_ids``, their room derivatives, reader tasks, and delivered answers."""
-        if not target_ids or not labels_to_add:
-            return False
-        ordered_ids = sorted(set(target_ids))
-        conn.execute(
-            """update artifact
-                  set label_ids = array(select distinct unnest(label_ids || %s::int[]) order by 1)
-                where artifact_id = any(%s)""",
-            (labels_to_add, ordered_ids),
-        )
-        touched_msg_ids: set[str] = set()
-        for aid in ordered_ids:
-            row_a = locked_by_id.get(aid)
-            if not row_a:
-                continue
-            m_rows = conn.execute(
-                """update message
-                      set label_ids = array(select distinct unnest(label_ids || %s::int[]) order by 1)
-                    where space_id = %s and body -> 'attachments' @> %s::jsonb
-                    returning message_id""",
-                (labels_to_add, row_a["space_id"], json.dumps([{"artifact_id": aid}])),
-            ).fetchall()
-            touched_msg_ids.update(r["message_id"] for r in m_rows)
-        conn.execute(
-            """update artifact_comment
-                  set label_ids = array(select distinct unnest(label_ids || %s::int[]) order by 1)
-                where artifact_id = any(%s)""",
-            (labels_to_add, ordered_ids),
-        )
-        conn.execute(
-            """update grid_row
-                  set label_ids = array(select distinct unnest(label_ids || %s::int[]) order by 1)
-                where artifact_id = any(%s)""",
-            (labels_to_add, ordered_ids),
-        )
-        conn.execute(
-            """update grid_cell c
-                  set label_ids = array(select distinct unnest(c.label_ids || %s::int[]) order by 1)
-                 from grid_row r
-                where c.row_id = r.row_id and r.artifact_id = any(%s)""",
-            (labels_to_add, ordered_ids),
-        )
-        conn.execute("select set_config('conclave.system_memory_op', '1', true)")
-        if touched_msg_ids:
-            conn.execute(
-                """update memory
-                      set label_ids = array(select distinct unnest(label_ids || %s::int[]) order by 1),
-                          shared_room_opt_in = false
-                    where source_message_id = any(%s)
-                       or memory_id in (select memory_id from memory_evidence where message_id = any(%s))""",
-                (labels_to_add, sorted(touched_msg_ids), sorted(touched_msg_ids)),
-            )
-        conn.execute(
-            """update memory
-                  set label_ids = array(select distinct unnest(label_ids || %s::int[]) order by 1),
-                      shared_room_opt_in = false
-                where memory_id in (select memory_id from memory_evidence where artifact_id = any(%s))""",
-            (labels_to_add, ordered_ids),
-        )
-        reader_tasks = conn.execute(
-            """select distinct t.task_id, t.root_task_id, t.space_id, t.epoch, t.status
-               from read_log rl join task t on t.task_id = rl.task_id
-               where rl.object_ref = any(%s)
-                  or rl.evidence ->> 'artifact_id' = any(%s)""",
-            (ordered_ids, ordered_ids),
-        ).fetchall()
-        for t in reader_tasks:
-            for lid in labels_to_add:
-                conn.execute(
-                    """insert into read_log (task_id, root_task_id, label_id, server, object_ref, evidence)
-                       values (%s, %s, %s, 'room_files', %s, %s)""",
-                    (
-                        t["task_id"],
-                        t["root_task_id"],
-                        lid,
-                        locked_art["artifact_id"],
-                        json.dumps({"reclassified": True, "artifact_id": locked_art["artifact_id"]}),
-                    ),
-                )
-            relabelled_msgs = conn.execute(
-                """update message
-                      set label_ids = array(select distinct unnest(label_ids || %s::int[]) order by 1)
-                    where task_id = %s
-                    returning message_id""",
-                (labels_to_add, t["task_id"]),
-            ).fetchall()
-            relabelled_msg_ids = [r["message_id"] for r in relabelled_msgs]
-            conn.execute("select set_config('conclave.system_memory_op', '1', true)")
-            conn.execute(
-                """update memory
-                      set label_ids = array(select distinct unnest(label_ids || %s::int[]) order by 1),
-                          shared_room_opt_in = false
-                    where task_id = %s
-                       or source_message_id = any(%s)
-                       or memory_id in (
-                            select memory_id from memory_evidence
-                            where task_id = %s or message_id = any(%s)
-                          )""",
-                (labels_to_add, t["task_id"], relabelled_msg_ids, t["task_id"], relabelled_msg_ids),
-            )
-            if t["status"] == "running":
-                t_ep = epoch_info(conn, t["space_id"], int(t["epoch"]))
-                if not (t_ep and label_set_readable(labels_to_add, set(t_ep["permitted_label_ids"]))):
-                    conn.execute(
-                        "update task set status = 'cancelled', ended_at = now() where root_task_id = %s and status = 'running'",
-                        (t["root_task_id"],),
-                    )
-        return True
 
     return _propagate_labels(
         conn,
@@ -351,5 +370,5 @@ def reclassify_artifact_content(
         updated,
         ep_permitted,
         added_to_self,
-        _propagate_to_artifacts,
+        partial(_propagate_to_artifacts, conn, locked_by_id, locked_art),
     )

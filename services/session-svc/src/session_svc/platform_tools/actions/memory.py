@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from typing import Annotated, Any
+from typing import Annotated, Any, NamedTuple
 
 from conclave_labels import label_set_readable
 from conclave_policy import viewer_permitted
@@ -49,6 +49,63 @@ def _mem_pin_card(conn, ask: Ask, plan: dict) -> Proposal:
     )
 
 
+class _Pin(NamedTuple):
+    title: str
+    body: str
+    label_ids: list[int]
+    epoch: int
+    message_id: str | None
+    untrusted: bool
+    truncated: bool
+
+
+def _store_pinned_memory(
+    conn, person: str, space_id: str, task_id: str, pin: _Pin
+) -> tuple[str, str, dict[str, Any]]:
+    from session_svc.memory.versions import _record_version, add_memory_evidence
+
+    memory_id = new_id("mem")
+    row = conn.execute(
+        """insert into memory (
+             memory_id, space_id, epoch, task_id, source_message_id, label_ids,
+             title, body, created_by, pinned, untrusted, truncated,
+             scope, kind, authority, status, origin, updated_by
+           )
+           values (%s, %s, %s, %s, %s, %s, %s, %s, %s, true, %s, %s, 'space', 'reference', 'data', 'active', 'human', %s)
+           returning *""",
+        (
+            memory_id,
+            space_id,
+            pin.epoch,
+            task_id,
+            pin.message_id,
+            pin.label_ids,
+            pin.title,
+            pin.body,
+            person,
+            pin.untrusted,
+            pin.truncated,
+            person,
+        ),
+    ).fetchone()
+    _record_version(conn, dict(row), edited_by=person, change_note="Pinned via agent")
+    add_memory_evidence(
+        conn,
+        memory_id=memory_id,
+        kind="pin",
+        space_id=space_id,
+        message_id=pin.message_id,
+        task_id=task_id,
+        speaker_id=person,
+        quote=pin.body[:400],
+        label_ids=pin.label_ids,
+    )
+    hub.publish_space_event(
+        space_id, "memory", epoch=pin.epoch, vis_epoch=pin.epoch, vis_labels=pin.label_ids, conn=conn
+    )
+    return "memory", memory_id, {"memory_id": memory_id, "space_id": space_id, "title": pin.title}
+
+
 def _mem_pin_make(conn, ask: Ask, plan: dict) -> tuple[str, str, dict[str, Any]]:
     person = ask.who.principal_id
     space_id = plan["space_id"]
@@ -95,7 +152,6 @@ def _mem_pin_make(conn, ask: Ask, plan: dict) -> tuple[str, str, dict[str, Any]]
     if not text_body:
         raise HTTPException(400, "memory body cannot be empty")
     from session_svc.memory.text_safety import assert_no_secrets
-    from session_svc.memory.versions import _record_version, add_memory_evidence
 
     assert_no_secrets(title, text_body)
     labels = classify_and_check_room_content(
@@ -116,44 +172,8 @@ def _mem_pin_make(conn, ask: Ask, plan: dict) -> tuple[str, str, dict[str, Any]]
     if cur_ep and not label_set_readable(labels, set(cur_ep["permitted_label_ids"])):
         raise HTTPException(403, "memory labels exceed current room scope")
 
-    memory_id = new_id("mem")
-    row = conn.execute(
-        """insert into memory (
-             memory_id, space_id, epoch, task_id, source_message_id, label_ids,
-             title, body, created_by, pinned, untrusted, truncated,
-             scope, kind, authority, status, origin, updated_by
-           )
-           values (%s, %s, %s, %s, %s, %s, %s, %s, %s, true, %s, %s, 'space', 'reference', 'data', 'active', 'human', %s)
-           returning *""",
-        (
-            memory_id,
-            space_id,
-            epoch,
-            task_id,
-            source_msg_id,
-            labels,
-            title,
-            text_body,
-            person,
-            pin_untrusted,
-            pin_truncated,
-            person,
-        ),
-    ).fetchone()
-    _record_version(conn, dict(row), edited_by=person, change_note="Pinned via agent")
-    add_memory_evidence(
-        conn,
-        memory_id=memory_id,
-        kind="pin",
-        space_id=space_id,
-        message_id=source_msg_id,
-        task_id=task_id,
-        speaker_id=person,
-        quote=text_body[:400],
-        label_ids=labels,
-    )
-    hub.publish_space_event(space_id, "memory", epoch=epoch, vis_epoch=epoch, vis_labels=labels, conn=conn)
-    return "memory", memory_id, {"memory_id": memory_id, "space_id": space_id, "title": title}
+    pin = _Pin(title, text_body, labels, epoch, source_msg_id, pin_untrusted, pin_truncated)
+    return _store_pinned_memory(conn, person, space_id, task_id, pin)
 
 
 class MemoryUnpinIn(Input):

@@ -159,126 +159,134 @@ def _save_agent_update(
     }
 
 
-def add_agent_update_routes(router: APIRouter, db: Database) -> None:
-    @router.get("/v1/tasks/{task_id}/scenarios/{scenario_id}")
-    def agent_read_scenario(task_id: str, scenario_id: str, _=AgentsOrCoreCaller) -> dict[str, Any]:
-        """Agent tool `scenarios.read`: read a visible calculator in the task's room and record taint."""
-        with db.tx() as conn:
-            task, space, min_ep, permitted = _require_active_task(conn, task_id, "scenarios.read")
+def _agent_read_scenario(task_id: str, scenario_id: str, db: Database) -> dict[str, Any]:
+    with db.tx() as conn:
+        task, space, min_ep, permitted = _require_active_task(conn, task_id, "scenarios.read")
+        art = conn.execute(
+            "select * from artifact where artifact_id = %s and space_id = %s and kind = %s and deleted_at is null",
+            (scenario_id, space["space_id"], SCENARIO_KIND),
+        ).fetchone()
+        if not art:
             art = conn.execute(
-                "select * from artifact where artifact_id = %s and space_id = %s and kind = %s and deleted_at is null",
-                (scenario_id, space["space_id"], SCENARIO_KIND),
-            ).fetchone()
-            if not art:
-                art = conn.execute(
-                    """
+                """
                     select * from artifact
                     where series_id = %s and space_id = %s and kind = %s and deleted_at is null
                     order by version desc, created_at desc
                     limit 1
                     """,
-                    (scenario_id, space["space_id"], SCENARIO_KIND),
-                ).fetchone()
-            if not art:
-                raise HTTPException(404, "calculator not found")
-            if space["kind"] == "private" and (art["epoch"] < min_ep or art["epoch"] > task["epoch"]):
-                raise HTTPException(404, "calculator not found")
-            if not label_set_readable(art["label_ids"], permitted):
-                raise HTTPException(404, "calculator not found")
+                (scenario_id, space["space_id"], SCENARIO_KIND),
+            ).fetchone()
+        if not art:
+            raise HTTPException(404, "calculator not found")
+        if space["kind"] == "private" and (art["epoch"] < min_ep or art["epoch"] > task["epoch"]):
+            raise HTTPException(404, "calculator not found")
+        if not label_set_readable(art["label_ids"], permitted):
+            raise HTTPException(404, "calculator not found")
 
-            log_reads(
-                conn,
-                task,
-                "artifacts",
-                [
-                    (
-                        art["artifact_id"],
-                        list(art["label_ids"] or []),
-                        {"kind": "scenario", "artifact_id": art["artifact_id"], "title": art["title"]},
-                    )
-                ],
-            )
+        log_reads(
+            conn,
+            task,
+            "artifacts",
+            [
+                (
+                    art["artifact_id"],
+                    list(art["label_ids"] or []),
+                    {"kind": "scenario", "artifact_id": art["artifact_id"], "title": art["title"]},
+                )
+            ],
+        )
 
-            doc = json.loads(art["inline_content"])
-            model = normalising.load(doc)
-            run = model.run()
-            return {
-                "scenario_id": art["artifact_id"],
-                "artifact_id": art["artifact_id"],
-                "series_id": art["series_id"],
-                "version": int(art["version"]),
-                "title": doc["title"],
-                "url": f"/scenarios/{art['artifact_id']}",
-                "document": doc,
-                "results": _serialize_results(model, run),
-                "label_ids": list(art["label_ids"] or []),
-            }
+        doc = json.loads(art["inline_content"])
+        model = normalising.load(doc)
+        run = model.run()
+        return {
+            "scenario_id": art["artifact_id"],
+            "artifact_id": art["artifact_id"],
+            "series_id": art["series_id"],
+            "version": int(art["version"]),
+            "title": doc["title"],
+            "url": f"/scenarios/{art['artifact_id']}",
+            "document": doc,
+            "results": _serialize_results(model, run),
+            "label_ids": list(art["label_ids"] or []),
+        }
+
+
+def _agent_update_scenario(
+    task_id: str, scenario_id: str, body: AgentScenarioUpdateIn, db: Database
+) -> dict[str, Any]:
+    parent_art_id = _find_parent_artifact(task_id, scenario_id, body, db)
+
+    with db.tx() as conn:
+        task, space, min_ep, permitted = _require_active_task(conn, task_id, "scenarios.update")
+        if body.document is not None or any(
+            getattr(body, f) is not None
+            for f in ("periods", "inputs", "tables", "formulas", "outputs", "sensitivity", "charts")
+        ):
+            from session_svc.calculators.library.feature_checks import require_user_authoring_enabled
+
+            require_user_authoring_enabled(conn, task["requested_by"], space_id=space["space_id"])
+        parent = conn.execute(
+            "select * from artifact where artifact_id = %s and space_id = %s and kind = %s and deleted_at is null",
+            (parent_art_id, space["space_id"], SCENARIO_KIND),
+        ).fetchone()
+        if not parent:
+            raise HTTPException(404, "calculator not found")
+        if space["kind"] == "private" and (parent["epoch"] < min_ep or parent["epoch"] > task["epoch"]):
+            raise HTTPException(404, "calculator not found")
+        if not label_set_readable(parent["label_ids"], permitted):
+            raise HTTPException(404, "calculator not found")
+
+        parent_doc = json.loads(parent["inline_content"])
+        if body.document is not None:
+            candidate = deepcopy(body.document)
+        else:
+            candidate = deepcopy(parent_doc)
+            for field_name in (
+                "title",
+                "description",
+                "periods",
+                "inputs",
+                "tables",
+                "formulas",
+                "outputs",
+                "sensitivity",
+                "charts",
+                "cases",
+            ):
+                val = getattr(body, field_name)
+                if val is not None:
+                    candidate[field_name] = deepcopy(val)
+            if body.add_cases:
+                existing = list(candidate.get("cases") or [])
+                by_name = {
+                    c["name"].casefold(): idx
+                    for idx, c in enumerate(existing)
+                    if isinstance(c, dict) and c.get("name")
+                }
+                for c in body.add_cases:
+                    if (
+                        isinstance(c, dict)
+                        and isinstance(c.get("name"), str)
+                        and c["name"].casefold() in by_name
+                    ):
+                        existing[by_name[c["name"].casefold()]] = deepcopy(c)
+                    else:
+                        existing.append(deepcopy(c))
+                candidate["cases"] = existing
+
+        return _save_agent_update(task_id, body, conn, task, space, permitted, parent, parent_doc, candidate)
+
+
+def add_agent_update_routes(router: APIRouter, db: Database) -> None:
+    @router.get("/v1/tasks/{task_id}/scenarios/{scenario_id}")
+    def agent_read_scenario(task_id: str, scenario_id: str, _=AgentsOrCoreCaller) -> dict[str, Any]:
+        """Agent tool `scenarios.read`: read a visible calculator in the task's room and record taint."""
+        return _agent_read_scenario(task_id, scenario_id, db)
 
     @router.post("/v1/tasks/{task_id}/scenarios/{scenario_id}/update", status_code=201)
     def agent_update_scenario(
         task_id: str, scenario_id: str, body: AgentScenarioUpdateIn, _=AgentsOrCoreCaller
     ) -> dict[str, Any]:
         """Agent tool `scenarios.update`: save a new version of an existing calculator, inheriting parent labels."""
-        parent_art_id = _find_parent_artifact(task_id, scenario_id, body, db)
-
-        with db.tx() as conn:
-            task, space, min_ep, permitted = _require_active_task(conn, task_id, "scenarios.update")
-            if body.document is not None or any(
-                getattr(body, f) is not None
-                for f in ("periods", "inputs", "tables", "formulas", "outputs", "sensitivity", "charts")
-            ):
-                from session_svc.calculators.library.feature_checks import require_user_authoring_enabled
-
-                require_user_authoring_enabled(conn, task["requested_by"], space_id=space["space_id"])
-            parent = conn.execute(
-                "select * from artifact where artifact_id = %s and space_id = %s and kind = %s and deleted_at is null",
-                (parent_art_id, space["space_id"], SCENARIO_KIND),
-            ).fetchone()
-            if not parent:
-                raise HTTPException(404, "calculator not found")
-            if space["kind"] == "private" and (parent["epoch"] < min_ep or parent["epoch"] > task["epoch"]):
-                raise HTTPException(404, "calculator not found")
-            if not label_set_readable(parent["label_ids"], permitted):
-                raise HTTPException(404, "calculator not found")
-
-            parent_doc = json.loads(parent["inline_content"])
-            if body.document is not None:
-                candidate = deepcopy(body.document)
-            else:
-                candidate = deepcopy(parent_doc)
-                for field_name in (
-                    "title",
-                    "description",
-                    "periods",
-                    "inputs",
-                    "tables",
-                    "formulas",
-                    "outputs",
-                    "sensitivity",
-                    "charts",
-                    "cases",
-                ):
-                    val = getattr(body, field_name)
-                    if val is not None:
-                        candidate[field_name] = deepcopy(val)
-                if body.add_cases:
-                    existing = list(candidate.get("cases") or [])
-                    by_name = {
-                        c["name"].casefold(): idx
-                        for idx, c in enumerate(existing)
-                        if isinstance(c, dict) and c.get("name")
-                    }
-                    for c in body.add_cases:
-                        if (
-                            isinstance(c, dict)
-                            and isinstance(c.get("name"), str)
-                            and c["name"].casefold() in by_name
-                        ):
-                            existing[by_name[c["name"].casefold()]] = deepcopy(c)
-                        else:
-                            existing.append(deepcopy(c))
-                    candidate["cases"] = existing
-
-            return _save_agent_update(
-                task_id, body, conn, task, space, permitted, parent, parent_doc, candidate
-            )
+        return _agent_update_scenario(task_id, scenario_id, body, db)

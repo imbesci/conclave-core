@@ -125,6 +125,27 @@ class _Provenance:
     unbounded: bool
 
 
+def _add_origin_rooms(conn, spaces: set[str], cur, cur_space, body, enqueue_id) -> None:
+    for key in ("forked_from_space_id", "shared_from_space_id", "origin_space_id"):
+        sid = body.get(key)
+        if isinstance(sid, str) and sid:
+            spaces.add(sid)
+
+    if cur.get("task_id"):
+        task_row = conn.execute("select space_id from task where task_id = %s", (cur["task_id"],)).fetchone()
+        if task_row and task_row["space_id"]:
+            spaces.add(task_row["space_id"])
+            if task_row["space_id"] != cur_space:
+                orig = conn.execute(
+                    """select message_id from message
+                           where task_id = %s and space_id = %s and kind = 'agent'
+                           order by created_at limit 1""",
+                    (cur["task_id"], task_row["space_id"]),
+                ).fetchone()
+                if orig:
+                    enqueue_id(orig["message_id"])
+
+
 def _message_provenance(conn, msg: dict) -> _Provenance:
     """Walk every kind of copy link (fork, share, release, personal-workspace redirect, and original task)
     in any mix or depth, collecting the strictest verification rule, check labels, and thread-root labels."""
@@ -189,26 +210,7 @@ def _message_provenance(conn, msg: dict) -> _Provenance:
                 needs = True
             check_labels.update(_check_used_labels(conn, chk))
 
-        for key in ("forked_from_space_id", "shared_from_space_id", "origin_space_id"):
-            sid = body.get(key)
-            if isinstance(sid, str) and sid:
-                spaces.add(sid)
-
-        if cur.get("task_id"):
-            task_row = conn.execute(
-                "select space_id from task where task_id = %s", (cur["task_id"],)
-            ).fetchone()
-            if task_row and task_row["space_id"]:
-                spaces.add(task_row["space_id"])
-                if task_row["space_id"] != cur_space:
-                    orig = conn.execute(
-                        """select message_id from message
-                           where task_id = %s and space_id = %s and kind = 'agent'
-                           order by created_at limit 1""",
-                        (cur["task_id"], task_row["space_id"]),
-                    ).fetchone()
-                    if orig:
-                        enqueue_id(orig["message_id"])
+        _add_origin_rooms(conn, spaces, cur, cur_space, body, enqueue_id)
 
         rid = body.get("release_id")
         if isinstance(rid, str) and rid and rid not in seen_releases:

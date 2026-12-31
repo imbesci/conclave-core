@@ -74,6 +74,91 @@ def _state_after_correction(m: dict, tripped: dict, key: tuple[str, str], last: 
                 pass
 
 
+def _load_earlier_readings(conn, m: dict, found: dict[tuple[str, str], Found], epoch: int):
+    space = conn.execute("select * from space where space_id = %s", (m["space_id"],)).fetchone()
+    permitted = epoch_info(conn, m["space_id"], epoch)["permitted_label_ids"]
+    floor = reading_floor(conn, m, space["kind"])
+    corrected = [
+        k
+        for k, f in found.items()
+        if f.status == "value" and f.how.get("fraction") and _correct_fractions(conn, m, *k, f)
+    ]
+    last = last_values(conn, m["monitor_id"], floor, permitted)
+    starts = first_values(conn, m, floor, permitted)
+    return corrected, last, starts
+
+
+def _reference_reading(before, start, c, prev_state, state_labels):
+    if c["type"] == "change":
+        ref = start if c.get("since") == "baseline" else before
+        dep_labels = set(ref["label_ids"]) if ref is not None else set()
+        if c.get("since") == "baseline":
+            dep_labels |= state_labels
+    elif c["type"] == "any_change":
+        ref = before
+        dep_labels = set(before["label_ids"]) if before is not None else set()
+    elif c["type"] == "crosses":
+        ref = before
+        dep_labels = (set(before["label_ids"]) if before is not None else set()) | state_labels
+    else:
+        ref = before
+        dep_labels = set(state_labels) if prev_state.get("on") else set()
+    return ref, dep_labels
+
+
+def _choose_alert_wording(m: dict, base_labels, reading_labels, c, ref, dep_labels, verdict):
+    can_name_prior = ref is not None and set(ref["label_ids"]) <= base_labels
+    told = verdict if can_name_prior else evaluating.Verdict(True, verdict.holds, {}, None, verdict.limit)
+    alert_labels = sorted(reading_labels | set(m["label_ids"]) | dep_labels)
+    used_ref = ref is not None and (
+        c["type"] in ("change", "any_change", "crosses") or told.before is not None
+    )
+    return told, alert_labels, used_ref
+
+
+def _build_alert(
+    check_id: str,
+    names: dict[str, str],
+    subject_and_figure: tuple[str, str],
+    condition: dict,
+    found: Found,
+    told,
+    label_ids: list[int],
+    epoch: int,
+) -> dict:
+    sid, fid = subject_and_figure
+    return {
+        "check_id": check_id,
+        "subject": sid,
+        "figure": fid,
+        "condition": condition["id"],
+        "label_ids": label_ids,
+        "epoch": epoch,
+        "summary": f"{names[sid]}: {evaluating.headline(names[fid], condition, found.typed, told)}",
+        "before": told.before.shown if told.before else "",
+        "after": found.typed.shown,
+        "evidence": found.evidence,
+        "key": f"{check_id}:{sid}|{fid}|{condition['id']}",
+    }
+
+
+def _alert_sources(found: dict[tuple[str, str], Found]):
+    sources = [
+        {k: v for k, v in s.items() if v}
+        for s in (
+            {
+                "server": f.how.get("server"),
+                "ref": (f.evidence or {}).get("object_ref"),
+                "document": f.how.get("document"),
+                "artifact_id": f.how.get("artifact_id"),
+            }
+            for f in found.values()
+            if f.status == "value"
+        )
+    ]
+    return sources
+
+
 def take_readings(
     conn,
     m: dict,
@@ -91,16 +176,7 @@ def take_readings(
     Anything computed from an earlier reading (unit, sanity check, comparison, problem text or alert) carries that
     earlier reading's labels.
     """
-    space = conn.execute("select * from space where space_id = %s", (m["space_id"],)).fetchone()
-    permitted = epoch_info(conn, m["space_id"], epoch)["permitted_label_ids"]
-    floor = reading_floor(conn, m, space["kind"])
-    corrected = [
-        k
-        for k, f in found.items()
-        if f.status == "value" and f.how.get("fraction") and _correct_fractions(conn, m, *k, f)
-    ]
-    last = last_values(conn, m["monitor_id"], floor, permitted)
-    starts = first_values(conn, m, floor, permitted)
+    corrected, last, starts = _load_earlier_readings(conn, m, found, epoch)
     names = {x["id"]: x["name"] for x in (*m["subjects"], *m["figures"])}
     tripped = dict(m["tripped"])
     for k in corrected:
@@ -134,20 +210,7 @@ def take_readings(
             key = f"{sid}|{fid}|{c['id']}"
             prev_state = tripped.get(key) or {}
             state_labels = set(prev_state.get("labels") or ())
-            if c["type"] == "change":
-                ref = start if c.get("since") == "baseline" else before
-                dep_labels = set(ref["label_ids"]) if ref is not None else set()
-                if c.get("since") == "baseline":
-                    dep_labels |= state_labels
-            elif c["type"] == "any_change":
-                ref = before
-                dep_labels = set(before["label_ids"]) if before is not None else set()
-            elif c["type"] == "crosses":
-                ref = before
-                dep_labels = (set(before["label_ids"]) if before is not None else set()) | state_labels
-            else:
-                ref = before
-                dep_labels = set(state_labels) if prev_state.get("on") else set()
+            ref, dep_labels = _reference_reading(before, start, c, prev_state, state_labels)
             try:
                 verdict = evaluating.evaluate(
                     c,
@@ -171,32 +234,11 @@ def take_readings(
             tripped[key] = next_state
             if quiet or not verdict.fire:
                 continue
-            can_name_prior = ref is not None and set(ref["label_ids"]) <= base_labels
-            told = (
-                verdict
-                if can_name_prior
-                else evaluating.Verdict(True, verdict.holds, {}, None, verdict.limit)
-            )
-            alert_labels = sorted(reading_labels | set(m["label_ids"]) | dep_labels)
-            used_ref = ref is not None and (
-                c["type"] in ("change", "any_change", "crosses") or told.before is not None
+            told, alert_labels, used_ref = _choose_alert_wording(
+                m, base_labels, reading_labels, c, ref, dep_labels, verdict
             )
             alert_epoch = min(reading_epoch, ref["epoch"]) if used_ref else reading_epoch
-            alerts.append(
-                {
-                    "check_id": check_id,
-                    "subject": sid,
-                    "figure": fid,
-                    "condition": c["id"],
-                    "label_ids": alert_labels,
-                    "epoch": alert_epoch,
-                    "summary": f"{names[sid]}: {evaluating.headline(names[fid], c, f.typed, told)}",
-                    "before": told.before.shown if told.before else "",
-                    "after": f.typed.shown,
-                    "evidence": f.evidence,
-                    "key": f"{check_id}:{key}",
-                }
-            )
+            alerts.append(_build_alert(check_id, names, (sid, fid), c, f, told, alert_labels, alert_epoch))
     if check_labels - base_labels:
         conn.execute(
             """update monitor_check
@@ -205,19 +247,7 @@ def take_readings(
                where check_id = %s""",
             (sorted(check_labels), check_id),
         )
-    sources = [
-        {k: v for k, v in s.items() if v}
-        for s in (
-            {
-                "server": f.how.get("server"),
-                "ref": (f.evidence or {}).get("object_ref"),
-                "document": f.how.get("document"),
-                "artifact_id": f.how.get("artifact_id"),
-            }
-            for f in found.values()
-            if f.status == "value"
-        )
-    ]
+    sources = _alert_sources(found)
     conn.execute(
         "update monitor set tripped = %s, sources = case when %s then %s::jsonb else sources end where monitor_id = %s",
         (json.dumps(tripped), bool(sources), json.dumps(sources), m["monitor_id"]),

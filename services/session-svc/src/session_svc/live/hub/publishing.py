@@ -7,6 +7,81 @@ from conclave_db import after_commit
 from session_svc.live.drafts import AUTH_EVICT_CHANNEL, MAX_DRAFT_CHARS, utc_iso
 
 
+def _base_stream_event(
+    space_id: str, task_id: str, epoch: int, kind: str, seq: int, role: str
+) -> dict[str, Any]:
+    event: dict[str, Any] = {
+        "type": "stream",
+        "kind": kind,
+        "space_id": space_id,
+        "task_id": task_id,
+        "epoch": epoch,
+        "seq": seq,
+        "role": role,
+    }
+    return event
+
+
+def _add_text_fields(
+    thread_root_id: str | None,
+    text: str | None,
+    delta: str | None,
+    vis_epoch: int | None,
+    vis_labels: list[int] | None,
+    event: dict[str, Any],
+) -> None:
+    if thread_root_id:
+        event["thread_root_id"] = thread_root_id
+    if vis_epoch is not None:
+        event["_vis_epoch"] = int(vis_epoch)
+    if vis_labels:
+        event["_vis_labels"] = list(vis_labels)
+    if text is not None:
+        event["text"] = text[:MAX_DRAFT_CHARS]
+    if delta is not None:
+        event["delta"] = delta[:16_384]
+
+
+def _add_progress_fields(
+    thinking: str | None,
+    reset: bool,
+    terminal: bool,
+    step_id: str | None,
+    tool: str | None,
+    event: dict[str, Any],
+) -> None:
+    if thinking is not None:
+        event["thinking"] = thinking[:MAX_DRAFT_CHARS]
+    if reset:
+        event["reset"] = True
+    if terminal:
+        event["terminal"] = True
+    if step_id is not None:
+        event["step_id"] = step_id
+    if tool is not None:
+        event["tool"] = tool
+
+
+def _add_tool_fields(
+    label: str | None,
+    status: str | None,
+    args_preview: str | None,
+    detail: str | None,
+    error: str | None,
+    event: dict[str, Any],
+) -> None:
+    if label is not None:
+        event["label"] = label
+    if status is not None:
+        event["status"] = status
+    if args_preview is not None:
+        event["args_preview"] = args_preview[:400]
+    if detail is not None:
+        event["detail"] = detail[:1200]
+    if error is not None:
+        event["error"] = error[:1200]
+
+
 class Publishing:
     def publish_stream(
         self,
@@ -53,45 +128,10 @@ class Publishing:
         ``parent_task_id`` when that is a subagent. ``child_task_id`` links a lead's delegate step to its subagent. The run's and the subagent's
         own start (``run_started_at``, ``child_created_at``) are for the draft. Pages hear them from it: every frame gets the
         draft's ``run_started_at``, and one about a subagent all that the draft has on it, as ``subagent``."""
-        event: dict[str, Any] = {
-            "type": "stream",
-            "kind": kind,
-            "space_id": space_id,
-            "task_id": task_id,
-            "epoch": epoch,
-            "seq": seq,
-            "role": role,
-        }
-        if thread_root_id:
-            event["thread_root_id"] = thread_root_id
-        if vis_epoch is not None:
-            event["_vis_epoch"] = int(vis_epoch)
-        if vis_labels:
-            event["_vis_labels"] = list(vis_labels)
-        if text is not None:
-            event["text"] = text[:MAX_DRAFT_CHARS]
-        if delta is not None:
-            event["delta"] = delta[:16_384]
-        if thinking is not None:
-            event["thinking"] = thinking[:MAX_DRAFT_CHARS]
-        if reset:
-            event["reset"] = True
-        if terminal:
-            event["terminal"] = True
-        if step_id is not None:
-            event["step_id"] = step_id
-        if tool is not None:
-            event["tool"] = tool
-        if label is not None:
-            event["label"] = label
-        if status is not None:
-            event["status"] = status
-        if args_preview is not None:
-            event["args_preview"] = args_preview[:400]
-        if detail is not None:
-            event["detail"] = detail[:1200]
-        if error is not None:
-            event["error"] = error[:1200]
+        event = _base_stream_event(space_id, task_id, epoch, kind, seq, role)
+        _add_text_fields(thread_root_id, text, delta, vis_epoch, vis_labels, event)
+        _add_progress_fields(thinking, reset, terminal, step_id, tool, event)
+        _add_tool_fields(label, status, args_preview, detail, error, event)
         if steer_id is not None:
             event["steer_id"] = steer_id
         if author is not None:

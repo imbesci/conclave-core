@@ -36,40 +36,7 @@ _SCOPE_PRIOR: dict[str, float] = {
 }
 
 
-def rank_memories_hybrid(
-    conn,
-    eligible: list[dict[str, Any]],
-    query: str,
-    *,
-    query_embedding: list[float] | None = None,
-    embedding_model_id: str | None = None,
-    limit: int = 10,
-    min_score: float = 0.0,
-    strict_recall: bool = False,
-) -> list[dict[str, Any]]:
-    """Rank strictly pre-filtered ``eligible`` memories via Reciprocal Rank Fusion (M6, M7):
-    1. OR-scored stemmed + simple FTS over ``title || keywords || body`` (`memory.tsv`) with absolute gating
-    2. ``pg_trgm`` bidirectional similarity for codes, tickers, acronyms, short titles in long prompts, and typos
-    3. Exact post-filter cosine scan over ``memory_embedding`` using pre-computed query vector (ZERO HTTP in DB tx!)
-    4. Scope prior + human-confirmed prior + mild recency decay on fact/reference only
-    """
-    if not eligible:
-        return []
-    q = (query or "").strip()
-    by_id = {m["memory_id"]: m for m in eligible}
-    ids = list(by_id.keys())
-
-    if not q:
-        ranked = sorted(
-            eligible,
-            key=lambda m: (
-                -_SCOPE_PRIOR.get(m.get("effective_scope") or m.get("scope") or "division", 1.0),
-                0 if m.get("authority") == "directive" else 1,
-                -(m.get("updated_at") or m.get("created_at") or datetime.now(UTC)).timestamp(),
-            ),
-        )
-        return [{**m, "score": 1.0} for m in ranked[:limit]]
-
+def _text_match_ranks(conn, strict_recall: bool, q, ids):
     fts_ranks: dict[str, int] = {}
     q_toks = _query_tokens(q)
     tsq = " | ".join(q_toks)
@@ -130,6 +97,44 @@ def rank_memories_hybrid(
         if float(r["sim"] or 0.0) >= trgm_threshold:
             trgm_idx += 1
             trgm_ranks[r["memory_id"]] = trgm_idx
+    return fts_ranks, trgm_ranks
+
+
+def rank_memories_hybrid(
+    conn,
+    eligible: list[dict[str, Any]],
+    query: str,
+    *,
+    query_embedding: list[float] | None = None,
+    embedding_model_id: str | None = None,
+    limit: int = 10,
+    min_score: float = 0.0,
+    strict_recall: bool = False,
+) -> list[dict[str, Any]]:
+    """Rank strictly pre-filtered ``eligible`` memories via Reciprocal Rank Fusion (M6, M7):
+    1. OR-scored stemmed + simple FTS over ``title || keywords || body`` (`memory.tsv`) with absolute gating
+    2. ``pg_trgm`` bidirectional similarity for codes, tickers, acronyms, short titles in long prompts, and typos
+    3. Exact post-filter cosine scan over ``memory_embedding`` using pre-computed query vector (ZERO HTTP in DB tx!)
+    4. Scope prior + human-confirmed prior + mild recency decay on fact/reference only
+    """
+    if not eligible:
+        return []
+    q = (query or "").strip()
+    by_id = {m["memory_id"]: m for m in eligible}
+    ids = list(by_id.keys())
+
+    if not q:
+        ranked = sorted(
+            eligible,
+            key=lambda m: (
+                -_SCOPE_PRIOR.get(m.get("effective_scope") or m.get("scope") or "division", 1.0),
+                0 if m.get("authority") == "directive" else 1,
+                -(m.get("updated_at") or m.get("created_at") or datetime.now(UTC)).timestamp(),
+            ),
+        )
+        return [{**m, "score": 1.0} for m in ranked[:limit]]
+
+    fts_ranks, trgm_ranks = _text_match_ranks(conn, strict_recall, q, ids)
 
     vec_ranks: dict[str, int] = {}
     vec_sims: dict[str, float] = {}

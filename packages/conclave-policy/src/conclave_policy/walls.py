@@ -85,29 +85,9 @@ def may_stay(conn: psycopg.Connection, principal_id: str, space: dict, *, crosse
     ).allowed
 
 
-def expire_space_wall_crossings(
-    conn: psycopg.Connection,
-    space_id: str,
-    *,
-    origin: str = "broker-svc",
-    notice: str = "A wall-crossing window expired · running tasks stopped and agents restarted",
+def _settle_expired_crossings(
+    conn: psycopg.Connection, space_id: str, origin: str, notice: str, expired_wcs
 ) -> bool:
-    """Expire overdue wall-crossings for ``space_id``, evict ineligible members, and rotate private epoch."""
-    if not conn.execute(
-        """select 1 from wall_crossing
-           where space_id = %s and status = 'approved' and expires_at <= now()
-           limit 1""",
-        (space_id,),
-    ).fetchone():
-        return False
-    expired_wcs = conn.execute(
-        """update wall_crossing set status = 'expired', revoked_at = now()
-           where space_id = %s and status = 'approved' and expires_at <= now()
-           returning crossing_id, principal_id""",
-        (space_id,),
-    ).fetchall()
-    if not expired_wcs:
-        return False
     space = conn.execute("select * from space where space_id = %s for update", (space_id,)).fetchone()
     removed_any = False
     for wc in expired_wcs:
@@ -196,6 +176,32 @@ def expire_space_wall_crossings(
             ),
         )
     return True
+
+
+def expire_space_wall_crossings(
+    conn: psycopg.Connection,
+    space_id: str,
+    *,
+    origin: str = "broker-svc",
+    notice: str = "A wall-crossing window expired · running tasks stopped and agents restarted",
+) -> bool:
+    """Expire overdue wall-crossings for ``space_id``, evict ineligible members, and rotate private epoch."""
+    if not conn.execute(
+        """select 1 from wall_crossing
+           where space_id = %s and status = 'approved' and expires_at <= now()
+           limit 1""",
+        (space_id,),
+    ).fetchone():
+        return False
+    expired_wcs = conn.execute(
+        """update wall_crossing set status = 'expired', revoked_at = now()
+           where space_id = %s and status = 'approved' and expires_at <= now()
+           returning crossing_id, principal_id""",
+        (space_id,),
+    ).fetchall()
+    if not expired_wcs:
+        return False
+    return _settle_expired_crossings(conn, space_id, origin, notice, expired_wcs)
 
 
 def check_platform_connector_policy(

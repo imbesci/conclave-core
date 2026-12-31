@@ -98,6 +98,66 @@ def _build_meta(
     )
 
 
+def _next_scenario_version(
+    conn,
+    space: dict[str, Any],
+    parent: dict[str, Any] | None,
+    base_version: int | None,
+    overwrite_newer: bool,
+    viewer_min_epoch: int | None,
+    viewer_labels: set[int] | None,
+):
+    series_id = parent["series_id"]
+    conn.execute("select pg_advisory_xact_lock(hashtextextended(%s, 0))", (f"scenario_series:{series_id}",))
+    conn.execute(
+        "select artifact_id from artifact where series_id = %s order by artifact_id for update",
+        (series_id,),
+    )
+    fresh_parent = conn.execute(
+        "select artifact_id, deleted_at from artifact where artifact_id = %s and space_id = %s and kind = %s",
+        (parent["artifact_id"], space["space_id"], SCENARIO_KIND),
+    ).fetchone()
+    if not fresh_parent or fresh_parent["deleted_at"] is not None:
+        raise HTTPException(404, "calculator not found")
+    if base_version is not None and not overwrite_newer:
+        min_ep = viewer_min_epoch if (viewer_min_epoch is not None and space["kind"] == "private") else 0
+        rows = conn.execute(
+            """
+                select artifact_id, version, uploaded_by, meta, label_ids, created_at
+                from artifact
+                where space_id = %s and series_id = %s and kind = %s and epoch >= %s and deleted_at is null
+                order by version desc, created_at desc
+                """,
+            (space["space_id"], series_id, SCENARIO_KIND, min_ep),
+        ).fetchall()
+        latest = next(
+            (r for r in rows if viewer_labels is None or label_set_readable(r["label_ids"], viewer_labels)),
+            None,
+        )
+        if latest is not None and int(latest["version"]) > base_version:
+            raise conflict_409(conn, latest, id_field="scenario_id", lookup_principal=True)
+    top = conn.execute("select max(version) as v from artifact where series_id = %s", (series_id,)).fetchone()
+    version = int(top["v"] or 1) + 1
+    parent_id = parent["artifact_id"]
+    return series_id, version, parent_id
+
+
+def _scenario_card(size_bytes, artifact_id, series_id, version, title, name, meta):
+    card_ref = {
+        "artifact_id": artifact_id,
+        "series_id": series_id,
+        "version": version,
+        "name": name,
+        "title": title,
+        "kind": SCENARIO_KIND,
+        "render_mode": SCENARIO_KIND,
+        "mime_type": SCENARIO_MIME,
+        "size_bytes": size_bytes,
+        "meta": {"headline": meta["headline"], "description": meta["description"]},
+    }
+    return card_ref
+
+
 def _insert_scenario_version(
     conn,
     *,
@@ -130,46 +190,9 @@ def _insert_scenario_version(
     version = 1
     parent_id = None
     if parent is not None:
-        series_id = parent["series_id"]
-        conn.execute(
-            "select pg_advisory_xact_lock(hashtextextended(%s, 0))", (f"scenario_series:{series_id}",)
+        series_id, version, parent_id = _next_scenario_version(
+            conn, space, parent, base_version, overwrite_newer, viewer_min_epoch, viewer_labels
         )
-        conn.execute(
-            "select artifact_id from artifact where series_id = %s order by artifact_id for update",
-            (series_id,),
-        )
-        fresh_parent = conn.execute(
-            "select artifact_id, deleted_at from artifact where artifact_id = %s and space_id = %s and kind = %s",
-            (parent["artifact_id"], space["space_id"], SCENARIO_KIND),
-        ).fetchone()
-        if not fresh_parent or fresh_parent["deleted_at"] is not None:
-            raise HTTPException(404, "calculator not found")
-        if base_version is not None and not overwrite_newer:
-            min_ep = viewer_min_epoch if (viewer_min_epoch is not None and space["kind"] == "private") else 0
-            rows = conn.execute(
-                """
-                select artifact_id, version, uploaded_by, meta, label_ids, created_at
-                from artifact
-                where space_id = %s and series_id = %s and kind = %s and epoch >= %s and deleted_at is null
-                order by version desc, created_at desc
-                """,
-                (space["space_id"], series_id, SCENARIO_KIND, min_ep),
-            ).fetchall()
-            latest = next(
-                (
-                    r
-                    for r in rows
-                    if viewer_labels is None or label_set_readable(r["label_ids"], viewer_labels)
-                ),
-                None,
-            )
-            if latest is not None and int(latest["version"]) > base_version:
-                raise conflict_409(conn, latest, id_field="scenario_id", lookup_principal=True)
-        top = conn.execute(
-            "select max(version) as v from artifact where series_id = %s", (series_id,)
-        ).fetchone()
-        version = int(top["v"] or 1) + 1
-        parent_id = parent["artifact_id"]
 
     title = doc["title"]
     name = _filename(title)
@@ -208,18 +231,7 @@ def _insert_scenario_version(
 
     message_id: str | None = None
     if post_message:
-        card_ref = {
-            "artifact_id": artifact_id,
-            "series_id": series_id,
-            "version": version,
-            "name": name,
-            "title": title,
-            "kind": SCENARIO_KIND,
-            "render_mode": SCENARIO_KIND,
-            "mime_type": SCENARIO_MIME,
-            "size_bytes": size_bytes,
-            "meta": {"headline": meta["headline"], "description": meta["description"]},
-        }
+        card_ref = _scenario_card(size_bytes, artifact_id, series_id, version, title, name, meta)
         message_id = post_artifact_card_message(
             conn,
             space_id=space["space_id"],

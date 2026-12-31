@@ -194,34 +194,9 @@ def _limits(m: dict, subject_id: str, figure_id: str, now: rules_values.Typed | 
     return out
 
 
-def summaries(conn, monitors: list[dict], scopes: dict[str, Viewer]) -> list[dict[str, Any]]:
-    """Monitors as lists show them: state, newest values, last and next check. ``scopes`` is by space id."""
-    if not monitors:
-        return []
-    ids = [m["monitor_id"] for m in monitors]
-    spaces = {
-        r["space_id"]: r
-        for r in conn.execute(
-            "select space_id, name, kind, created_by, current_epoch, archived_at from space where space_id = any(%s)",
-            ([m["space_id"] for m in monitors],),
-        ).fetchall()
-    }
-    people = {pid for m in monitors for pid in (m["created_by"], m["run_as"], *m["tell_people"])}
-    names = {
-        r["principal_id"]: r["display_name"]
-        for r in conn.execute(
-            "select principal_id, display_name from principal where principal_id = any(%s)", (list(people),)
-        ).fetchall()
-    }
-    counts = {
-        r["monitor_id"]: r["n"]
-        for r in conn.execute(
-            """select monitor_id, count(*)::int as n from monitor_check
-               where monitor_id = any(%s) and created_at > now() - interval '24 hours'
-                 and status <> 'cancelled' and trigger <> 'created' group by monitor_id""",
-            (ids,),
-        ).fetchall()
-    }
+def _summarize_monitors(
+    conn, monitors: list[dict], scopes: dict[str, Viewer], spaces, names, counts
+) -> list[dict[str, Any]]:
     newest = {sid: newest_member_epoch(conn, sid, s["kind"]) for sid, s in spaces.items()}
     out = []
     for m in monitors:
@@ -303,6 +278,37 @@ def summaries(conn, monitors: list[dict], scopes: dict[str, Viewer]) -> list[dic
             }
         )  # fmt: skip
     return out
+
+
+def summaries(conn, monitors: list[dict], scopes: dict[str, Viewer]) -> list[dict[str, Any]]:
+    """Monitors as lists show them: state, newest values, last and next check. ``scopes`` is by space id."""
+    if not monitors:
+        return []
+    ids = [m["monitor_id"] for m in monitors]
+    spaces = {
+        r["space_id"]: r
+        for r in conn.execute(
+            "select space_id, name, kind, created_by, current_epoch, archived_at from space where space_id = any(%s)",
+            ([m["space_id"] for m in monitors],),
+        ).fetchall()
+    }
+    people = {pid for m in monitors for pid in (m["created_by"], m["run_as"], *m["tell_people"])}
+    names = {
+        r["principal_id"]: r["display_name"]
+        for r in conn.execute(
+            "select principal_id, display_name from principal where principal_id = any(%s)", (list(people),)
+        ).fetchall()
+    }
+    counts = {
+        r["monitor_id"]: r["n"]
+        for r in conn.execute(
+            """select monitor_id, count(*)::int as n from monitor_check
+               where monitor_id = any(%s) and created_at > now() - interval '24 hours'
+                 and status <> 'cancelled' and trigger <> 'created' group by monitor_id""",
+            (ids,),
+        ).fetchall()
+    }
+    return _summarize_monitors(conn, monitors, scopes, spaces, names, counts)
 
 
 def _next(m: dict) -> datetime | None:

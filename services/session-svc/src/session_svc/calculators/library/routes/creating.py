@@ -21,6 +21,50 @@ from session_svc.calculators.scenarios.access import _require_viewer_scenario
 from session_svc.calculators.scenarios.storage import _scan_doc_dlp
 
 
+def _add_scanned_labels(
+    conn, actor: str, carried_labels: list[int], doc: dict[str, Any], texts: list[str]
+) -> list[int]:
+    from session_svc.governance.content_guard.checking import classify_text_to_label_ids
+    from session_svc.governance.content_guard.normalizing import extract_text_values
+
+    calc_dlp_lids = classify_text_to_label_ids(
+        conn,
+        [
+            *extract_text_values(doc),
+            *texts,
+        ],
+    )
+    if calc_dlp_lids:
+        if not label_set_readable(calc_dlp_lids, viewer_permitted(conn, actor)):
+            raise HTTPException(403, "This content is restricted and cannot be saved here.")
+        carried_labels = sorted(set(carried_labels) | set(calc_dlp_lids))
+    return carried_labels
+
+
+def _insert_calculator_version(
+    body: LibraryCalculatorCreateIn, conn, doc, norm_tests, change_note, sha, hl, calc_id
+) -> None:
+    conn.execute(
+        """
+                            insert into calculator_def_version (
+                              calc_version_id, calc_id, version, document, document_sha256,
+                              test_cases, headline, change_note, created_by
+                            )
+                            values (%s, %s, 1, %s::jsonb, %s, %s::jsonb, %s::jsonb, %s, %s)
+                            """,
+        (
+            new_id("clv"),
+            calc_id,
+            json.dumps(doc),
+            sha,
+            json.dumps(norm_tests),
+            json.dumps(hl),
+            change_note,
+            body.actor,
+        ),
+    )
+
+
 def _save_personal_calculator(
     body: LibraryCalculatorCreateIn,
     conn,
@@ -49,25 +93,8 @@ def _save_personal_calculator(
     change_note = text_cleaning.clean_single_line(body.change_note, 500) or "Initial version"
 
     _scan_doc_dlp(conn, doc, clean_title, clean_desc, clean_when, change_note)
-    from session_svc.governance.content_guard.checking import classify_text_to_label_ids
-    from session_svc.governance.content_guard.normalizing import extract_text_values
-
-    calc_dlp_lids = classify_text_to_label_ids(
-        conn,
-        [
-            *extract_text_values(doc),
-            clean_title,
-            clean_desc,
-            clean_when,
-            clean_cat,
-            change_note,
-            *tags,
-        ],
-    )
-    if calc_dlp_lids:
-        if not label_set_readable(calc_dlp_lids, viewer_permitted(conn, body.actor)):
-            raise HTTPException(403, "This content is restricted and cannot be saved here.")
-        carried_labels = sorted(set(carried_labels) | set(calc_dlp_lids))
+    texts = [clean_title, clean_desc, clean_when, clean_cat, change_note, *tags]
+    carried_labels = _add_scanned_labels(conn, body.actor, carried_labels, doc, texts)
 
     desired_slug = (
         body.slug.strip() if body.slug and body.slug.strip() else text_cleaning.slugify_title(clean_title)
@@ -110,25 +137,7 @@ def _save_personal_calculator(
                         body.actor,
                     ),
                 ).fetchone()
-                conn.execute(
-                    """
-                            insert into calculator_def_version (
-                              calc_version_id, calc_id, version, document, document_sha256,
-                              test_cases, headline, change_note, created_by
-                            )
-                            values (%s, %s, 1, %s::jsonb, %s, %s::jsonb, %s::jsonb, %s, %s)
-                            """,
-                    (
-                        new_id("clv"),
-                        calc_id,
-                        json.dumps(doc),
-                        sha,
-                        json.dumps(norm_tests),
-                        json.dumps(hl),
-                        change_note,
-                        body.actor,
-                    ),
-                )
+                _insert_calculator_version(body, conn, doc, norm_tests, change_note, sha, hl, calc_id)
             break
         except psycopg.errors.UniqueViolation:
             if attempt == 4:

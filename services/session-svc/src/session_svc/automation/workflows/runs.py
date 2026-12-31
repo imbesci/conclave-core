@@ -87,20 +87,7 @@ def _session_for_run(conn, wf: dict, trigger_kind: str) -> dict:
     return conn.execute("select * from space where space_id = %s", (new["space_id"],)).fetchone()
 
 
-def launch_workflow_run(
-    conn,
-    wf: dict,
-    *,
-    trigger_id: str | None,
-    trigger_kind: Literal["cron", "event", "manual"],
-    event_ids: list[str],
-    chain_depth: int,
-    untrusted: bool,
-    manual_input: str = "",
-    manual_actor: str | None = None,
-    extra_label_ids: list[int] | None = None,
-) -> dict:
-    """Create a ``workflow_run`` and queue it on ``agent_launch`` so the Temporal launcher executes it."""
+def _choose_room_and_requester(conn, wf: dict, trigger_kind: Literal["cron", "event", "manual"]):
     if wf["scope"] == "template":
         raise HTTPException(400, "cannot run a template directly; instantiate it first")
     space_id = wf.get("space_id")
@@ -146,6 +133,24 @@ def launch_workflow_run(
                 "update space set archived_at = null where space_id = %s and archived_at is not null",
                 (space_id,),
             )
+    return space_id, space, requested_by
+
+
+def launch_workflow_run(
+    conn,
+    wf: dict,
+    *,
+    trigger_id: str | None,
+    trigger_kind: Literal["cron", "event", "manual"],
+    event_ids: list[str],
+    chain_depth: int,
+    untrusted: bool,
+    manual_input: str = "",
+    manual_actor: str | None = None,
+    extra_label_ids: list[int] | None = None,
+) -> dict:
+    """Create a ``workflow_run`` and queue it on ``agent_launch`` so the Temporal launcher executes it."""
+    space_id, space, requested_by = _choose_room_and_requester(conn, wf, trigger_kind)
 
     event_label_ids: list[int] = []
     if event_ids:

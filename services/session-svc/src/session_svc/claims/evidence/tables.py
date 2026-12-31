@@ -4,6 +4,7 @@ import re
 import unicodedata
 from bisect import bisect_right
 from dataclasses import dataclass, replace
+from typing import NamedTuple
 
 from session_svc.claims.evidence.headers import (
     HeaderContext,
@@ -24,6 +25,78 @@ class _ParsedRow:
     ctx: TableRowContext
     table_idx: int = 0
     table_start: int = 0
+
+
+class _TableBlock(NamedTuple):
+    start: int
+    end: int
+    data_lines: list[int]
+    has_md_rule: bool
+
+
+def _parse_one_table(
+    inherited: tuple[tuple[str, ...], tuple[HeaderContext, ...]],
+    lines: list[tuple[int, int, str]],
+    rows: list[_ParsedRow],
+    banner: HeaderContext,
+    table_idx: int,
+    block: _TableBlock,
+) -> bool:
+    cols, col_hdrs = inherited
+    i, data_lines, has_md_rule = block.start, block.data_lines, block.has_md_rule
+    start_idx = 0
+    if has_md_rule and i + 1 < block.end and _is_table_rule_line(lines[i + 1][2]):
+        h_cells = split_table_cells(lines[i][2], markdown=True) or []
+        cols = tuple(h_cells)
+        col_hdrs = tuple(header_context(c) for c in h_cells)
+        start_idx = 1
+    elif data_lines:
+        first_cells = split_table_cells(lines[data_lines[0]][2], markdown=has_md_rule) or []
+        if _looks_like_header_row(first_cells):
+            cols = tuple(first_cells)
+            col_hdrs = tuple(header_context(c) for c in first_cells)
+            start_idx = 1
+
+    t_start = lines[i][0]
+    added_rows = False
+    for k in data_lines[start_idx:]:
+        r_start, r_end, r_ln = lines[k]
+        spans = _cell_spans(r_ln, r_start, markdown=has_md_rule)
+        if not spans:
+            continue
+        c_texts = tuple(s[2] for s in spans)
+        row_label = next(
+            (c for c in c_texts if c and re.search(r"[A-Za-z]", c)), c_texts[0] if c_texts else ""
+        )
+        row_label_hdr = header_context(row_label)
+        eff_banner, own_unit = banner, bool(row_label_hdr.scales or row_label_hdr.kinds)
+        if own_unit:
+            eff_banner = replace(row_label_hdr, currencies=row_label_hdr.currencies or banner.currencies)
+        elif own_unit := bool(row_label) and is_unscaled(row_label):
+            eff_banner = replace(banner, scales=banner.scales & {_MINOR_SCALE})
+        row_cur = row_label_hdr.currencies
+        if not row_cur and (ends := _LABEL_END_CUR_RE.search(row_label)):
+            row_cur = frozenset(_currencies_named(ends["cur"]))
+        rows.append(
+            _ParsedRow(
+                r_start,
+                r_end,
+                tuple(spans),
+                TableRowContext(
+                    eff_banner,
+                    cols,
+                    col_hdrs,
+                    row_label,
+                    c_texts,
+                    row_currencies=row_cur,
+                    own_unit=own_unit,
+                ),
+                table_idx=table_idx,
+                table_start=t_start,
+            )
+        )
+        added_rows = True
+    return added_rows
 
 
 def _parse_tables(text: str, extra_header: str = "") -> tuple[HeaderContext, list[_ParsedRow]]:
@@ -86,65 +159,8 @@ def _parse_tables(text: str, extra_header: str = "") -> tuple[HeaderContext, lis
             i = block_end
             continue
 
-        cols: tuple[str, ...] = inherited_cols
-        col_hdrs: tuple[HeaderContext, ...] = inherited_col_hdrs
-        start_idx = 0
-        if has_md_rule and i + 1 < block_end and _is_table_rule_line(lines[i + 1][2]):
-            h_cells = split_table_cells(lines[i][2], markdown=True) or []
-            cols = tuple(h_cells)
-            col_hdrs = tuple(header_context(c) for c in h_cells)
-            start_idx = 1
-        elif data_lines:
-            first_cells = split_table_cells(lines[data_lines[0]][2], markdown=has_md_rule) or []
-            if _looks_like_header_row(first_cells):
-                cols = tuple(first_cells)
-                col_hdrs = tuple(header_context(c) for c in first_cells)
-                start_idx = 1
-
-        table_banner = banner
-        t_idx = table_count
-        t_start = lines[i][0]
-        added_rows = False
-        for k in data_lines[start_idx:]:
-            r_start, r_end, r_ln = lines[k]
-            spans = _cell_spans(r_ln, r_start, markdown=has_md_rule)
-            if not spans:
-                continue
-            c_texts = tuple(s[2] for s in spans)
-            row_label = next(
-                (c for c in c_texts if c and re.search(r"[A-Za-z]", c)), c_texts[0] if c_texts else ""
-            )
-            row_label_hdr = header_context(row_label)
-            eff_banner, own_unit = table_banner, bool(row_label_hdr.scales or row_label_hdr.kinds)
-            if own_unit:
-                eff_banner = replace(
-                    row_label_hdr, currencies=row_label_hdr.currencies or table_banner.currencies
-                )
-            elif own_unit := bool(row_label) and is_unscaled(row_label):
-                eff_banner = replace(table_banner, scales=table_banner.scales & {_MINOR_SCALE})
-            row_cur = row_label_hdr.currencies
-            if not row_cur and (ends := _LABEL_END_CUR_RE.search(row_label)):
-                row_cur = frozenset(_currencies_named(ends["cur"]))
-            rows.append(
-                _ParsedRow(
-                    r_start,
-                    r_end,
-                    tuple(spans),
-                    TableRowContext(
-                        eff_banner,
-                        cols,
-                        col_hdrs,
-                        row_label,
-                        c_texts,
-                        row_currencies=row_cur,
-                        own_unit=own_unit,
-                    ),
-                    table_idx=t_idx,
-                    table_start=t_start,
-                )
-            )
-            added_rows = True
-        if added_rows:
+        block = _TableBlock(i, block_end, data_lines, has_md_rule)
+        if _parse_one_table((inherited_cols, inherited_col_hdrs), lines, rows, banner, table_count, block):
             table_count += 1
         i = block_end
     return banner, rows

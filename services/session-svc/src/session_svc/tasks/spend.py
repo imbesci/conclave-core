@@ -107,22 +107,18 @@ def require_budget(conn, division_id: str | None) -> None:
             )
 
 
-def build_spend_router(db: Database) -> APIRouter:
-    router = APIRouter()
-
-    @router.get("/v1/spend")
-    def spend(viewer: str, month: str | None = None, _=EdgeOrCoreCaller) -> dict:
-        with db.tx() as conn:
-            require_active_principal(conn, viewer)
-            scopes = permission_scopes(conn, viewer, "spend.view") | permission_scopes(
-                conn, viewer, "spend.manage"
-            )
-            if not scopes:
-                raise HTTPException(403, "you need the 'see spend' permission")
-            firm = "*" in scopes
-            start, end = _month(month)
-            args = {"start": start, "end": end, "firm": firm, "divs": sorted(scopes)}
-            base = f"""
+def _spend(viewer: str, month: str | None, db: Database) -> dict:
+    with db.tx() as conn:
+        require_active_principal(conn, viewer)
+        scopes = permission_scopes(conn, viewer, "spend.view") | permission_scopes(
+            conn, viewer, "spend.manage"
+        )
+        if not scopes:
+            raise HTTPException(403, "you need the 'see spend' permission")
+        firm = "*" in scopes
+        start, end = _month(month)
+        args = {"start": start, "end": end, "firm": firm, "divs": sorted(scopes)}
+        base = f"""
                 with run as (
                   select t.task_id, t.requested_by, t.usage, t.purpose, s.division_id, {_COST} as usd,
                          (t.created_at at time zone 'utc')::date as day
@@ -131,86 +127,96 @@ def build_spend_router(db: Database) -> APIRouter:
                     and t.created_at < %(end)s::timestamp at time zone 'utc'
                     and (%(firm)s or s.division_id = any(%(divs)s))
                 )"""
-            total = conn.execute(
-                base + " select coalesce(sum(usd), 0)::float8 as usd, count(*)::int as runs from run", args
-            ).fetchone()
-            days = conn.execute(
-                base + " select day, sum(usd)::float8 as usd from run group by day order by day", args
-            ).fetchall()
-            divisions = conn.execute(
-                base
-                + """ select r.division_id as id, coalesce(d.display_name, 'Chats and private rooms') as name,
+        total = conn.execute(
+            base + " select coalesce(sum(usd), 0)::float8 as usd, count(*)::int as runs from run", args
+        ).fetchone()
+        days = conn.execute(
+            base + " select day, sum(usd)::float8 as usd from run group by day order by day", args
+        ).fetchall()
+        divisions = conn.execute(
+            base
+            + """ select r.division_id as id, coalesce(d.display_name, 'Chats and private rooms') as name,
                              sum(usd)::float8 as usd, count(*)::int as runs
                       from run r left join division d using (division_id) group by 1, 2 order by 3 desc, 2""",
-                args,
-            ).fetchall()
-            people = conn.execute(
-                base
-                + """ select r.requested_by as id, case when p.is_service then 'Automations' else p.display_name end as name,
+            args,
+        ).fetchall()
+        people = conn.execute(
+            base
+            + """ select r.requested_by as id, case when p.is_service then 'Automations' else p.display_name end as name,
                              sum(usd)::float8 as usd, count(*)::int as runs
                       from run r join principal p on p.principal_id = r.requested_by group by 1, 2 order by 3 desc, 2 limit 100""",
-                args,
-            ).fetchall()
-            models = conn.execute(
-                base
-                + f""" select m.key as id, m.key as name, sum({_usd("m.value")})::float8 as usd,
+            args,
+        ).fetchall()
+        models = conn.execute(
+            base
+            + f""" select m.key as id, m.key as name, sum({_usd("m.value")})::float8 as usd,
                              count(*)::int as runs
                       from run, jsonb_each(case when jsonb_typeof(run.usage -> 'models') = 'object'
                                                 then run.usage -> 'models' else '{{}}'::jsonb end) m
                       group by 1 order by 3 desc, 1""",
-                args,
-            ).fetchall()
-            before = _previous(start)
-            last_month = (
-                _spent(conn, before, start) if firm else sum(_spent(conn, before, start, d) for d in scopes)
+            args,
+        ).fetchall()
+        before = _previous(start)
+        last_month = (
+            _spent(conn, before, start) if firm else sum(_spent(conn, before, start, d) for d in scopes)
+        )
+        caps = _caps(conn, firm=firm, divisions=sorted(scopes))
+        return {
+            "month": start.strftime("%Y-%m"),
+            "whole_firm": firm,
+            "usd": total["usd"],
+            "runs": total["runs"],
+            "last_month_usd": last_month,
+            "days": days,
+            "divisions": divisions,
+            "people": people,
+            "models": models,
+            "caps": caps,
+            "all_divisions": conn.execute(
+                "select division_id as id, display_name as name from division where %s or division_id = any(%s) order by 2",
+                (firm, sorted(scopes)),
+            ).fetchall(),
+            "can_set_caps": can(conn, viewer, "spend.manage"),
+        }
+
+
+def _set_cap(body: CapIn, db: Database) -> dict:
+    with db.tx() as conn:
+        require_permission(conn, body.actor, "spend.manage")
+        if (
+            body.scope_id != "*"
+            and not conn.execute("select 1 from division where division_id = %s", (body.scope_id,)).fetchone()
+        ):
+            raise HTTPException(404, "unknown division")
+        usd = None if body.monthly_usd is None else round(body.monthly_usd, 2)
+        if body.scope_id == "*":
+            lock_platform_config(conn)
+            was = latest_platform_config(conn)["firm_monthly_spend_cap_usd"]
+            if (None if was is None else float(was)) != usd:
+                append_platform_config(
+                    conn,
+                    {"firm_monthly_spend_cap_usd": usd},
+                    changed_by=body.actor,
+                    reason="Changed the firm's monthly spending cap",
+                )
+        else:
+            conn.execute("select set_config('conclave.actor', %s, true)", (body.actor,))
+            conn.execute(
+                "update division set monthly_spend_cap_usd = %s where division_id = %s",
+                (usd, body.scope_id),
             )
-            caps = _caps(conn, firm=firm, divisions=sorted(scopes))
-            return {
-                "month": start.strftime("%Y-%m"),
-                "whole_firm": firm,
-                "usd": total["usd"],
-                "runs": total["runs"],
-                "last_month_usd": last_month,
-                "days": days,
-                "divisions": divisions,
-                "people": people,
-                "models": models,
-                "caps": caps,
-                "all_divisions": conn.execute(
-                    "select division_id as id, display_name as name from division where %s or division_id = any(%s) order by 2",
-                    (firm, sorted(scopes)),
-                ).fetchall(),
-                "can_set_caps": can(conn, viewer, "spend.manage"),
-            }
+    return {"scope_id": body.scope_id, "monthly_usd": body.monthly_usd}
+
+
+def build_spend_router(db: Database) -> APIRouter:
+    router = APIRouter()
+
+    @router.get("/v1/spend")
+    def spend(viewer: str, month: str | None = None, _=EdgeOrCoreCaller) -> dict:
+        return _spend(viewer, month, db)
 
     @router.put("/v1/spend/caps")
     def set_cap(body: CapIn, _=EdgeOrCoreCaller) -> dict:
-        with db.tx() as conn:
-            require_permission(conn, body.actor, "spend.manage")
-            if (
-                body.scope_id != "*"
-                and not conn.execute(
-                    "select 1 from division where division_id = %s", (body.scope_id,)
-                ).fetchone()
-            ):
-                raise HTTPException(404, "unknown division")
-            usd = None if body.monthly_usd is None else round(body.monthly_usd, 2)
-            if body.scope_id == "*":
-                lock_platform_config(conn)
-                was = latest_platform_config(conn)["firm_monthly_spend_cap_usd"]
-                if (None if was is None else float(was)) != usd:
-                    append_platform_config(
-                        conn,
-                        {"firm_monthly_spend_cap_usd": usd},
-                        changed_by=body.actor,
-                        reason="Changed the firm's monthly spending cap",
-                    )
-            else:
-                conn.execute("select set_config('conclave.actor', %s, true)", (body.actor,))
-                conn.execute(
-                    "update division set monthly_spend_cap_usd = %s where division_id = %s",
-                    (usd, body.scope_id),
-                )
-        return {"scope_id": body.scope_id, "monthly_usd": body.monthly_usd}
+        return _set_cap(body, db)
 
     return router

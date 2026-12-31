@@ -34,6 +34,41 @@ from session_svc.tasks.schemas import DeliverIn
 from session_svc.verification.citations.task_sources import _task_sources
 
 
+def _enrich_answer_body(payload: DeliverIn, conn, task, wf):
+    sources = _task_sources(conn, task["root_task_id"])
+    enriched_body = {**payload.body}
+    _keep_correction_warnings(enriched_body)
+    if sources and "sources" not in enriched_body:
+        enriched_body["sources"] = sources
+    if isinstance(enriched_body.get("artifacts"), list):
+        enriched_body["artifacts"] = latest_versions(conn, enriched_body["artifacts"])
+    if payload.usage and "usage" not in enriched_body:
+        enriched_body["usage"] = payload.usage
+    if wf:
+        enriched_body["workflow_id"] = wf["workflow_id"]
+        enriched_body["workflow_name"] = wf["name"]
+        enriched_body["workflow_run_id"] = wf["workflow_run_id"]
+    return sources, enriched_body
+
+
+def _hold_back_answer(task_id: str, conn, space, task, wf, label_ids) -> HTTPException | None:
+    log.critical(
+        "SECURITY_ALERT delivery_label_mismatch task=%s space=%s epoch=%s read_labels=%s",
+        task_id,
+        space["space_id"],
+        task["epoch"],
+        label_ids,
+    )
+    conn.execute(
+        "update task set status = 'failed', ended_at = now() where task_id = %s and status = 'running'",
+        (task_id,),
+    )
+    if wf:
+        finalize_workflow_run(conn, task_id, status="failed", error="read log exceeds epoch scope")
+    blocked_exc = HTTPException(403, {"error": "delivery_blocked", "reason": "read log exceeds epoch scope"})
+    return blocked_exc
+
+
 def _deliver_result(
     task_id: str,
     payload: DeliverIn,
@@ -52,19 +87,7 @@ def _deliver_result(
     eff_epoch, eff_labels, tr_id = effective_thread_visibility(
         conn, space, epoch=int(task["epoch"]), label_ids=label_ids, task=root
     )
-    sources = _task_sources(conn, task["root_task_id"])
-    enriched_body = {**payload.body}
-    _keep_correction_warnings(enriched_body)
-    if sources and "sources" not in enriched_body:
-        enriched_body["sources"] = sources
-    if isinstance(enriched_body.get("artifacts"), list):
-        enriched_body["artifacts"] = latest_versions(conn, enriched_body["artifacts"])
-    if payload.usage and "usage" not in enriched_body:
-        enriched_body["usage"] = payload.usage
-    if wf:
-        enriched_body["workflow_id"] = wf["workflow_id"]
-        enriched_body["workflow_name"] = wf["name"]
-        enriched_body["workflow_run_id"] = wf["workflow_run_id"]
+    sources, enriched_body = _enrich_answer_body(payload, conn, task, wf)
     same_epoch = space["current_epoch"] == task["epoch"]
     permitted = set(info["permitted_label_ids"]) if info else set()
     for claimed in ("calculations", "calculations_more", "house_figures", "figure_notes", "pages"):
@@ -85,22 +108,7 @@ def _deliver_result(
             plain_text = f"{checked.note()}\n\n{plain_text}"
     if same_epoch:
         if not label_set_readable(label_ids, permitted):
-            log.critical(
-                "SECURITY_ALERT delivery_label_mismatch task=%s space=%s epoch=%s read_labels=%s",
-                task_id,
-                space["space_id"],
-                task["epoch"],
-                label_ids,
-            )
-            conn.execute(
-                "update task set status = 'failed', ended_at = now() where task_id = %s and status = 'running'",
-                (task_id,),
-            )
-            if wf:
-                finalize_workflow_run(conn, task_id, status="failed", error="read log exceeds epoch scope")
-            blocked_exc = HTTPException(
-                403, {"error": "delivery_blocked", "reason": "read log exceeds epoch scope"}
-            )
+            blocked_exc = _hold_back_answer(task_id, conn, space, task, wf, label_ids)
         elif wf and wf.get("output_mode") in ("digest", "inbox") and not payload.failed:
             result = _deliver_workflow_to_inbox(task_id, conn, space, wf, eff_epoch, eff_labels, plain_text)
         else:
@@ -146,6 +154,102 @@ def _deliver_result(
     return blocked_exc, result
 
 
+def _deliver(task_id: str, payload: DeliverIn, db: Database) -> dict:
+    blocked_exc: HTTPException | None = None
+    result: dict | None = None
+    final_task_status = "failed" if payload.failed else "done"
+    checked = (
+        Checked() if payload.failed else check_for_delivery(db, task_id, str(payload.body.get("text") or ""))
+    )
+    with db.tx() as conn:
+        at = conn.execute("select space_id from task where task_id = %s", (task_id,)).fetchone()
+        if not at:
+            raise HTTPException(404, "unknown task")
+        space = _space(conn, at["space_id"], for_update=True)
+        task = conn.execute("select * from task where task_id = %s for update", (task_id,)).fetchone()
+        if not task:
+            raise HTTPException(404, "unknown task")
+        if task["parent_task_id"] is not None:
+            raise HTTPException(
+                409, {"error": "task_not_deliverable", "reason": "only a root task may deliver"}
+            )
+        earlier = conn.execute(
+            "select message_id, space_id, label_ids from message where task_id = %s and kind = 'agent' order by created_at limit 1",
+            (task_id,),
+        ).fetchone()
+        if earlier:
+            to = "space" if earlier["space_id"] == task["space_id"] else "requester"
+            return {
+                "delivered_to": to,
+                "space_id": earlier["space_id"],
+                "message_id": earlier["message_id"],
+                "label_ids": earlier["label_ids"],
+                "repeat": True,
+            }
+        root = _task(conn, task["root_task_id"])
+        if root["purpose"] not in ("chat", "workflow"):
+            raise HTTPException(
+                409, {"error": "task_not_deliverable", "reason": "a background run ends with a result"}
+            )
+        wf = workflow_for_task(conn, root) if root["purpose"] == "workflow" else None
+        info = epoch_info(conn, space["space_id"], task["epoch"])
+        if task["status"] != "running" or (info and info["end_reason"] == "revocation"):
+            raise HTTPException(
+                409, {"error": "task_not_deliverable", "reason": "task was cancelled or revoked"}
+            )
+        label_ids = _context_label_set(conn, task)
+        from session_svc.governance.content_guard.admission import space_admission_labels
+        from session_svc.governance.content_guard.checking import classify_and_check_room_content
+        from session_svc.governance.content_guard.normalizing import extract_text_values
+
+        include_priv_adm = space["kind"] == "private" and bool(space.get("admission"))
+        delivery_extra: set[int] = set(space_admission_labels(conn, space)) if include_priv_adm else set()
+        for pm in conn.execute(
+            "select label_ids from message where task_id = %s and kind = 'task'", (task_id,)
+        ).fetchall():
+            delivery_extra |= {int(x) for x in (pm.get("label_ids") or [])}
+        if not payload.failed:
+            dlp_lids = classify_and_check_room_content(
+                conn,
+                space=space,
+                actor=None,
+                texts=extract_text_values(payload.body),
+                existing_label_ids=set(label_ids) | delivery_extra,
+                epoch=int(task["epoch"]),
+                enforce_actor=False,
+                enforce_epoch=False,
+                include_space_admission=include_priv_adm,
+            )
+            delivery_extra |= set(dlp_lids)
+        missing_lids = sorted(delivery_extra - set(label_ids))
+        if missing_lids:
+            log_reads(conn, task, "prompt", [("delivery", missing_lids, {})])
+            label_ids = sorted(set(label_ids) | set(missing_lids))
+        blocked_exc, result = _deliver_result(
+            task_id,
+            payload,
+            blocked_exc,
+            result,
+            final_task_status,
+            checked,
+            conn,
+            space,
+            task,
+            root,
+            wf,
+            info,
+            label_ids,
+        )
+    if blocked_exc is not None:
+        raise blocked_exc
+    assert result is not None
+    if not payload.failed and result.get("delivered_to") == "space":
+        from session_svc.automation.jobs import wake_job
+
+        wake_job("verify-new-answers")
+    return result
+
+
 def add_delivery_routes(router: APIRouter, db: Database) -> None:
     @router.post("/v1/tasks/{task_id}/deliver")
     def deliver(task_id: str, payload: DeliverIn, _=AppCaller) -> dict:
@@ -158,98 +262,4 @@ def add_delivery_routes(router: APIRouter, db: Database) -> None:
         * If `failed=True`, posts the error notice to the space/requester and marks task & playbook_run as `failed`
           WITHOUT computing a diff or poisoning the run-over-run baseline (H2).
         """
-        blocked_exc: HTTPException | None = None
-        result: dict | None = None
-        final_task_status = "failed" if payload.failed else "done"
-        checked = (
-            Checked()
-            if payload.failed
-            else check_for_delivery(db, task_id, str(payload.body.get("text") or ""))
-        )
-        with db.tx() as conn:
-            at = conn.execute("select space_id from task where task_id = %s", (task_id,)).fetchone()
-            if not at:
-                raise HTTPException(404, "unknown task")
-            space = _space(conn, at["space_id"], for_update=True)
-            task = conn.execute("select * from task where task_id = %s for update", (task_id,)).fetchone()
-            if not task:
-                raise HTTPException(404, "unknown task")
-            if task["parent_task_id"] is not None:
-                raise HTTPException(
-                    409, {"error": "task_not_deliverable", "reason": "only a root task may deliver"}
-                )
-            earlier = conn.execute(
-                "select message_id, space_id, label_ids from message where task_id = %s and kind = 'agent' order by created_at limit 1",
-                (task_id,),
-            ).fetchone()
-            if earlier:
-                to = "space" if earlier["space_id"] == task["space_id"] else "requester"
-                return {
-                    "delivered_to": to,
-                    "space_id": earlier["space_id"],
-                    "message_id": earlier["message_id"],
-                    "label_ids": earlier["label_ids"],
-                    "repeat": True,
-                }
-            root = _task(conn, task["root_task_id"])
-            if root["purpose"] not in ("chat", "workflow"):
-                raise HTTPException(
-                    409, {"error": "task_not_deliverable", "reason": "a background run ends with a result"}
-                )
-            wf = workflow_for_task(conn, root) if root["purpose"] == "workflow" else None
-            info = epoch_info(conn, space["space_id"], task["epoch"])
-            if task["status"] != "running" or (info and info["end_reason"] == "revocation"):
-                raise HTTPException(
-                    409, {"error": "task_not_deliverable", "reason": "task was cancelled or revoked"}
-                )
-            label_ids = _context_label_set(conn, task)
-            from session_svc.governance.content_guard.admission import space_admission_labels
-            from session_svc.governance.content_guard.checking import classify_and_check_room_content
-            from session_svc.governance.content_guard.normalizing import extract_text_values
-
-            include_priv_adm = space["kind"] == "private" and bool(space.get("admission"))
-            delivery_extra: set[int] = set(space_admission_labels(conn, space)) if include_priv_adm else set()
-            for pm in conn.execute(
-                "select label_ids from message where task_id = %s and kind = 'task'", (task_id,)
-            ).fetchall():
-                delivery_extra |= {int(x) for x in (pm.get("label_ids") or [])}
-            if not payload.failed:
-                dlp_lids = classify_and_check_room_content(
-                    conn,
-                    space=space,
-                    actor=None,
-                    texts=extract_text_values(payload.body),
-                    existing_label_ids=set(label_ids) | delivery_extra,
-                    epoch=int(task["epoch"]),
-                    enforce_actor=False,
-                    enforce_epoch=False,
-                    include_space_admission=include_priv_adm,
-                )
-                delivery_extra |= set(dlp_lids)
-            missing_lids = sorted(delivery_extra - set(label_ids))
-            if missing_lids:
-                log_reads(conn, task, "prompt", [("delivery", missing_lids, {})])
-                label_ids = sorted(set(label_ids) | set(missing_lids))
-            blocked_exc, result = _deliver_result(
-                task_id,
-                payload,
-                blocked_exc,
-                result,
-                final_task_status,
-                checked,
-                conn,
-                space,
-                task,
-                root,
-                wf,
-                info,
-                label_ids,
-            )
-        if blocked_exc is not None:
-            raise blocked_exc
-        assert result is not None
-        if not payload.failed and result.get("delivered_to") == "space":
-            from session_svc.automation.jobs import wake_job
-
-            wake_job("verify-new-answers")
-        return result
+        return _deliver(task_id, payload, db)

@@ -87,6 +87,24 @@ def _match_identity(
             return True, ident
 
 
+def _matches_wanted_direction(
+    target: Figure, f1: Figure, f2: Figure, want_up, want_down, order
+) -> tuple[bool, CalculatorIdentity | None]:
+    chrono_delta = (f2.value - f1.value) if order < 0 else (f1.value - f2.value)
+    raw_clean = target.raw.lstrip()
+    explicit_sign = 1 if raw_clean.startswith("+") else (-1 if raw_clean.startswith(("-", "−", "(")) else 0)
+    if want_up:
+        return (chrono_delta > 0 and explicit_sign >= 0), None
+    if want_down:
+        return (chrono_delta < 0 and explicit_sign <= 0), None
+    if explicit_sign > 0 and chrono_delta <= 0:
+        return False, None
+    if explicit_sign < 0 and chrono_delta >= 0:
+        return False, None
+    eval_delta = f1.value - f2.value
+    return (not ((eval_delta > 0 and chrono_delta < 0) or (eval_delta < 0 and chrono_delta > 0))), None
+
+
 def _strategy_a_metric_compatible(
     op: str,
     target: Figure,
@@ -174,20 +192,6 @@ def _strategy_a_metric_compatible(
             return False, None
         if not _cadence_matches(target_subj, d_earlier, d_later):
             return False, None
-        chrono_delta = (f2.value - f1.value) if order < 0 else (f1.value - f2.value)
-        raw_clean = target.raw.lstrip()
-        explicit_sign = (
-            1 if raw_clean.startswith("+") else (-1 if raw_clean.startswith(("-", "−", "(")) else 0)
-        )
-        if want_up:
-            return (chrono_delta > 0 and explicit_sign >= 0), None
-        if want_down:
-            return (chrono_delta < 0 and explicit_sign <= 0), None
-        if explicit_sign > 0 and chrono_delta <= 0:
-            return False, None
-        if explicit_sign < 0 and chrono_delta >= 0:
-            return False, None
-        eval_delta = f1.value - f2.value
-        return (not ((eval_delta > 0 and chrono_delta < 0) or (eval_delta < 0 and chrono_delta > 0))), None
+        return _matches_wanted_direction(target, f1, f2, want_up, want_down, order)
 
     return False, None

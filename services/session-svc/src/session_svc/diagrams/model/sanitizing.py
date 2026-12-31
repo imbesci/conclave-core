@@ -65,45 +65,9 @@ def _sanitize_roundness(raw: Any) -> dict[str, Any] | None:
     return out
 
 
-def sanitize_raw_element(raw: Any, *, idx: int = 0) -> dict[str, Any] | None:
-    """Strictly allow-list and sanitize an Excalidraw element (fixes H1, M5, L3 — drops unknown/customData fields)."""
-    if not isinstance(raw, dict):
-        return None
-    el_type = str(raw.get("type") or "").strip().lower()
-    if el_type not in VALID_ELEMENT_TYPES:
-        return None
-    raw_id = raw.get("id")
-    if isinstance(raw_id, str) and _SAFE_ID_RE.fullmatch(raw_id.strip()):
-        el_id = raw_id.strip()
-    else:
-        el_id = f"el_{idx}_{_stable_int(str(raw_id or idx), str(idx))}"
-
-    frame_id_raw = raw.get("frameId")
-    frame_id = (
-        frame_id_raw.strip()
-        if isinstance(frame_id_raw, str) and _SAFE_ID_RE.fullmatch(frame_id_raw.strip())
-        else None
-    )
-    group_ids: list[str] = []
-    if isinstance(raw.get("groupIds"), list):
-        for g in raw["groupIds"][:20]:
-            if isinstance(g, str) and _SAFE_ID_RE.fullmatch(g.strip()):
-                group_ids.append(g.strip())
-
-    bound_elements: list[dict[str, str]] = []
-    if isinstance(raw.get("boundElements"), list):
-        for b in raw["boundElements"][:64]:
-            if (
-                isinstance(b, dict)
-                and isinstance(b.get("id"), str)
-                and _SAFE_ID_RE.fullmatch(b["id"].strip())
-                and b.get("type") in ("arrow", "text")
-            ):
-                bound_elements.append({"id": b["id"].strip(), "type": str(b["type"])})
-
-    idx_raw = raw.get("index")
-    index_val = idx_raw if isinstance(idx_raw, str) and _SAFE_INDEX_RE.fullmatch(idx_raw) else None
-
+def _build_clean_element(
+    raw: Any, el_type, el_id, frame_id, group_ids: list[str], bound_elements: list[dict[str, str]], index_val
+) -> dict[str, Any] | None:
     el: dict[str, Any] = {
         "id": el_id,
         "type": el_type,
@@ -191,3 +155,45 @@ def sanitize_raw_element(raw: Any, *, idx: int = 0) -> dict[str, Any] | None:
             if el_type == "line" and isinstance(raw.get("polygon"), bool):
                 el["polygon"] = raw["polygon"]
     return el
+
+
+def sanitize_raw_element(raw: Any, *, idx: int = 0) -> dict[str, Any] | None:
+    """Strictly allow-list and sanitize an Excalidraw element (fixes H1, M5, L3 — drops unknown/customData fields)."""
+    if not isinstance(raw, dict):
+        return None
+    el_type = str(raw.get("type") or "").strip().lower()
+    if el_type not in VALID_ELEMENT_TYPES:
+        return None
+    raw_id = raw.get("id")
+    if isinstance(raw_id, str) and _SAFE_ID_RE.fullmatch(raw_id.strip()):
+        el_id = raw_id.strip()
+    else:
+        el_id = f"el_{idx}_{_stable_int(str(raw_id or idx), str(idx))}"
+
+    frame_id_raw = raw.get("frameId")
+    frame_id = (
+        frame_id_raw.strip()
+        if isinstance(frame_id_raw, str) and _SAFE_ID_RE.fullmatch(frame_id_raw.strip())
+        else None
+    )
+    group_ids: list[str] = []
+    if isinstance(raw.get("groupIds"), list):
+        for g in raw["groupIds"][:20]:
+            if isinstance(g, str) and _SAFE_ID_RE.fullmatch(g.strip()):
+                group_ids.append(g.strip())
+
+    bound_elements: list[dict[str, str]] = []
+    if isinstance(raw.get("boundElements"), list):
+        for b in raw["boundElements"][:64]:
+            if (
+                isinstance(b, dict)
+                and isinstance(b.get("id"), str)
+                and _SAFE_ID_RE.fullmatch(b["id"].strip())
+                and b.get("type") in ("arrow", "text")
+            ):
+                bound_elements.append({"id": b["id"].strip(), "type": str(b["type"])})
+
+    idx_raw = raw.get("index")
+    index_val = idx_raw if isinstance(idx_raw, str) and _SAFE_INDEX_RE.fullmatch(idx_raw) else None
+
+    return _build_clean_element(raw, el_type, el_id, frame_id, group_ids, bound_elements, index_val)

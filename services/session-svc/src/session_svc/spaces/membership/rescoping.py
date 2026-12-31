@@ -29,41 +29,15 @@ def group_add_is_revocation(conn, group_ids) -> bool:
     return bool(row and row["hit"])
 
 
-def rescope_principals_batch(
+def _rescope_spaces(
     conn,
     principal_flags: dict[str, dict[str, bool]],
-    *,
-    stamp_entitlement_ts: bool = True,
-) -> list[dict]:
-    """Rescope every space touched by a batch of changed principals at most ONCE per space."""
-    active_pids = sorted(pid for pid, f in principal_flags.items() if f.get("changed"))
-    if not active_pids:
-        return []
-    changed: list[dict] = []
-    spaces = conn.execute(
-        """select s.* from space s
-           where exists (
-             select 1 from space_member m where m.space_id = s.space_id and m.principal_id = any(%s)
-           )
-           order by s.space_id for update""",
-        (active_pids,),
-    ).fetchall()
-    members_rows = conn.execute(
-        "select space_id, principal_id from space_member where principal_id = any(%s)",
-        (active_pids,),
-    ).fetchall()
-    by_space: dict[str, list[str]] = {}
-    for r in members_rows:
-        by_space.setdefault(r["space_id"], []).append(r["principal_id"])
-
-    people: dict[str, dict] = {}
-    groups_map: dict[str, set[str]] = {}
-    for pid in active_pids:
-        raw_p = conn.execute("select * from principal where principal_id = %s", (pid,)).fetchone()
-        if raw_p:
-            people[pid] = {**dict(raw_p), "barriers": barriers_of(conn, pid)}
-        groups_map[pid] = groups_of(conn, pid)
-
+    changed: list[dict],
+    spaces,
+    by_space: dict[str, list[str]],
+    people: dict[str, dict],
+    groups_map: dict[str, set[str]],
+) -> None:
     from session_svc.access.viewer_access.cancelling import cancel_member_work_in_space
     from session_svc.teams.bridge.deliveries import disable_bindings_for_removed_member
 
@@ -148,6 +122,44 @@ def rescope_principals_batch(
             if any_evicted:
                 entry["removed"] = True
             changed.append(entry)
+
+
+def rescope_principals_batch(
+    conn,
+    principal_flags: dict[str, dict[str, bool]],
+    *,
+    stamp_entitlement_ts: bool = True,
+) -> list[dict]:
+    """Rescope every space touched by a batch of changed principals at most ONCE per space."""
+    active_pids = sorted(pid for pid, f in principal_flags.items() if f.get("changed"))
+    if not active_pids:
+        return []
+    changed: list[dict] = []
+    spaces = conn.execute(
+        """select s.* from space s
+           where exists (
+             select 1 from space_member m where m.space_id = s.space_id and m.principal_id = any(%s)
+           )
+           order by s.space_id for update""",
+        (active_pids,),
+    ).fetchall()
+    members_rows = conn.execute(
+        "select space_id, principal_id from space_member where principal_id = any(%s)",
+        (active_pids,),
+    ).fetchall()
+    by_space: dict[str, list[str]] = {}
+    for r in members_rows:
+        by_space.setdefault(r["space_id"], []).append(r["principal_id"])
+
+    people: dict[str, dict] = {}
+    groups_map: dict[str, set[str]] = {}
+    for pid in active_pids:
+        raw_p = conn.execute("select * from principal where principal_id = %s", (pid,)).fetchone()
+        if raw_p:
+            people[pid] = {**dict(raw_p), "barriers": barriers_of(conn, pid)}
+        groups_map[pid] = groups_of(conn, pid)
+
+    _rescope_spaces(conn, principal_flags, changed, spaces, by_space, people, groups_map)
 
     if stamp_entitlement_ts:
         for pid in active_pids:

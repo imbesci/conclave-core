@@ -45,30 +45,13 @@ def required_conflict(
     return None
 
 
-def summarize_calculator_diff(
-    old_doc: dict[str, Any] | None,
-    new_doc: dict[str, Any],
-    *,
-    old_meta: dict[str, Any] | None = None,
-    new_meta: dict[str, Any] | None = None,
-) -> dict[str, Any]:
-    """Structured semantic diff between two normalized calculator documents & metadata (for promotion review)."""
-    meta_changed: list[dict[str, Any]] = []
-    if old_meta is not None and new_meta is not None:
-        for field in (
-            "title",
-            "description",
-            "when_to_use",
-            "category",
-            "tags",
-            "agent_discoverable",
-            "required_for",
-        ):
-            if old_meta.get(field) != new_meta.get(field):
-                meta_changed.append(
-                    {"field": field, "before": old_meta.get(field), "after": new_meta.get(field)}
-                )
+def plain(inp: dict[str, Any]) -> dict[str, Any]:
+    return {k: v for k, v in inp.items() if k != "suggested"}
 
+
+def _compare_documents(
+    old_doc: dict[str, Any] | None, new_doc: dict[str, Any], meta_changed: list[dict[str, Any]]
+) -> dict[str, Any]:
     if not old_doc:
         return {
             "is_new": True,
@@ -107,9 +90,6 @@ def summarize_calculator_diff(
     new_t = {t["name"]: t for t in new_doc.get("tables") or []}
     old_c = {c["name"]: c for c in old_doc.get("cases") or [] if isinstance(c, dict) and c.get("name")}
     new_c = {c["name"]: c for c in new_doc.get("cases") or [] if isinstance(c, dict) and c.get("name")}
-
-    def plain(inp: dict[str, Any]) -> dict[str, Any]:
-        return {k: v for k, v in inp.items() if k != "suggested"}
 
     inputs_changed_detail = [
         {"name": n, "before": plain(old_in[n]), "after": plain(new_in[n])}
@@ -156,3 +136,30 @@ def summarize_calculator_diff(
         "periods_after": new_doc.get("periods"),
         "metadata_changed": meta_changed,
     }
+
+
+def summarize_calculator_diff(
+    old_doc: dict[str, Any] | None,
+    new_doc: dict[str, Any],
+    *,
+    old_meta: dict[str, Any] | None = None,
+    new_meta: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Structured semantic diff between two normalized calculator documents & metadata (for promotion review)."""
+    meta_changed: list[dict[str, Any]] = []
+    if old_meta is not None and new_meta is not None:
+        for field in (
+            "title",
+            "description",
+            "when_to_use",
+            "category",
+            "tags",
+            "agent_discoverable",
+            "required_for",
+        ):
+            if old_meta.get(field) != new_meta.get(field):
+                meta_changed.append(
+                    {"field": field, "before": old_meta.get(field), "after": new_meta.get(field)}
+                )
+
+    return _compare_documents(old_doc, new_doc, meta_changed)

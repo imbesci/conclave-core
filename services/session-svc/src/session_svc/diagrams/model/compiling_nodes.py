@@ -20,17 +20,15 @@ from session_svc.diagrams.model.shapes import _auto_shape_size, _base_element, _
 from session_svc.diagrams.model.styling import _num, _resolve_colors, _resolve_font_family
 
 
-def _normalize_nodes_and_edges(
+def _settle_frames_and_nodes(
     problems: list[str],
-    clean_layout,
     node_list,
-    edge_list,
     used_ids: set[str],
     elements: list[dict[str, Any]],
+    norm_nodes: list[dict[str, Any]],
+    sizes: dict[str, tuple[float, float]],
+    explicit_pos: set[str],
 ):
-    norm_nodes: list[dict[str, Any]] = []
-    sizes: dict[str, tuple[float, float]] = {}
-    explicit_pos: set[str] = set()
     explicit_frame_boxes: set[str] = set()
     seen_node_ids: set[str] = set(used_ids)
 
@@ -95,6 +93,23 @@ def _normalize_nodes_and_edges(
             problems.append(
                 f"node {n['id']!r}: unknown frameId {n['frameId']!r} (define a node with type='frame' and that id first)"
             )
+    return explicit_frame_boxes, seen_node_ids
+
+
+def _normalize_nodes_and_edges(
+    problems: list[str],
+    clean_layout,
+    node_list,
+    edge_list,
+    used_ids: set[str],
+    elements: list[dict[str, Any]],
+):
+    norm_nodes: list[dict[str, Any]] = []
+    sizes: dict[str, tuple[float, float]] = {}
+    explicit_pos: set[str] = set()
+    explicit_frame_boxes, seen_node_ids = _settle_frames_and_nodes(
+        problems, node_list, used_ids, elements, norm_nodes, sizes, explicit_pos
+    )
 
     norm_edges: list[dict[str, Any]] = []
     for idx, e in enumerate(edge_list):
@@ -121,6 +136,44 @@ def _normalize_nodes_and_edges(
         else {}
     )
     return norm_nodes, explicit_pos, explicit_frame_boxes, norm_edges, auto_pos
+
+
+def _add_node_text_fields(n, font_family, el, txt) -> None:
+    el.update(
+        {
+            "text": txt,
+            "fontSize": n["fontSize"],
+            "fontFamily": font_family,
+            "textAlign": str(n.get("textAlign") or "left")
+            if n.get("textAlign") in VALID_TEXT_ALIGNS
+            else "left",
+            "verticalAlign": "top",
+            "containerId": None,
+            "originalText": txt,
+            "autoResize": True,
+            "lineHeight": 1.25,
+        }
+    )
+
+
+def _place_frame(
+    elements: list[dict[str, Any]], by_id: dict[str, dict[str, Any]], n, nid, w, h, x, y
+) -> None:
+    el = _base_element(
+        el_id=nid,
+        el_type="frame",
+        x=x,
+        y=y,
+        width=w,
+        height=h,
+        stroke_color="#94a3b8",
+        background_color="transparent",
+        stroke_width=1.0,
+        roughness=0,
+    )
+    el["name"] = n["label"] or nid
+    elements.append(el)
+    by_id[nid] = el
 
 
 def _place_nodes(
@@ -172,39 +225,11 @@ def _place_nodes(
                 frame_id=n["frameId"],
             )
             txt = n["label"] or nid
-            el.update(
-                {
-                    "text": txt,
-                    "fontSize": n["fontSize"],
-                    "fontFamily": font_family,
-                    "textAlign": str(n.get("textAlign") or "left")
-                    if n.get("textAlign") in VALID_TEXT_ALIGNS
-                    else "left",
-                    "verticalAlign": "top",
-                    "containerId": None,
-                    "originalText": txt,
-                    "autoResize": True,
-                    "lineHeight": 1.25,
-                }
-            )
+            _add_node_text_fields(n, font_family, el, txt)
             elements.append(el)
             by_id[nid] = el
         elif ntype == "frame":
-            el = _base_element(
-                el_id=nid,
-                el_type="frame",
-                x=x,
-                y=y,
-                width=w,
-                height=h,
-                stroke_color="#94a3b8",
-                background_color="transparent",
-                stroke_width=1.0,
-                roughness=0,
-            )
-            el["name"] = n["label"] or nid
-            elements.append(el)
-            by_id[nid] = el
+            _place_frame(elements, by_id, n, nid, w, h, x, y)
         else:
             shape = _base_element(
                 el_id=nid,

@@ -166,6 +166,54 @@ def _labels_seen_before(conn, saved_by: str, space_id, sha, text_hash):
     return prior_hash_labels, actor_perm
 
 
+def _store_file_text(conn, file: StoredFile, saved_by: str, space_id, epoch, lids, kind, artifact_id) -> None:
+    store_text(
+        conn,
+        {
+            "artifact_id": artifact_id,
+            "space_id": space_id,
+            "epoch": epoch,
+            "label_ids": lids,
+            "kind": kind,
+            "uploaded_by": saved_by,
+        },
+        file.chunks,
+        pending=file.text_pending,
+        notice=file.notice,
+    )
+
+
+def _announce_saved_file(
+    conn, saved_by: str, revises: dict | None, message: str | None, space_id, epoch, lids, version, saved
+) -> dict:
+    message_id = None
+    if message is not None:
+        message = message.replace("{version}", str(version))
+        message_id = new_id("msg")
+        conn.execute(
+            """insert into message (message_id, space_id, epoch, author, kind, body, label_ids)
+               values (%s, %s, %s, %s, 'chat', %s, %s)""",
+            (
+                message_id,
+                space_id,
+                epoch,
+                saved_by,
+                json.dumps({"text": message, "attachments": [saved]}),
+                lids,
+            ),
+        )
+        hub.publish_space_event(space_id, "message", epoch=epoch, vis_epoch=epoch, vis_labels=lids, conn=conn)
+    hub.publish_space_event(space_id, "artifact", epoch=epoch, vis_epoch=epoch, vis_labels=lids, conn=conn)
+    return {
+        **saved,
+        "space_id": space_id,
+        "epoch": epoch,
+        "label_ids": lids,
+        "parent_artifact_id": revises["artifact_id"] if revises else None,
+        "message_id": message_id,
+    }
+
+
 def _store_new_version(
     conn,
     file: StoredFile,
@@ -241,20 +289,7 @@ def _store_new_version(
             text_hash,
         ),
     )
-    store_text(
-        conn,
-        {
-            "artifact_id": artifact_id,
-            "space_id": space_id,
-            "epoch": epoch,
-            "label_ids": lids,
-            "kind": kind,
-            "uploaded_by": saved_by,
-        },
-        file.chunks,
-        pending=file.text_pending,
-        notice=file.notice,
-    )
+    _store_file_text(conn, file, saved_by, space_id, epoch, lids, kind, artifact_id)
     saved = {
         "artifact_id": artifact_id,
         "series_id": series_id,
@@ -267,32 +302,23 @@ def _store_new_version(
         "size_bytes": file.size_bytes,
         "page_count": file.page_count,
     }
-    message_id = None
-    if message is not None:
-        message = message.replace("{version}", str(version))
-        message_id = new_id("msg")
-        conn.execute(
-            """insert into message (message_id, space_id, epoch, author, kind, body, label_ids)
-               values (%s, %s, %s, %s, 'chat', %s, %s)""",
-            (
-                message_id,
-                space_id,
-                epoch,
-                saved_by,
-                json.dumps({"text": message, "attachments": [saved]}),
-                lids,
-            ),
-        )
-        hub.publish_space_event(space_id, "message", epoch=epoch, vis_epoch=epoch, vis_labels=lids, conn=conn)
-    hub.publish_space_event(space_id, "artifact", epoch=epoch, vis_epoch=epoch, vis_labels=lids, conn=conn)
-    return {
-        **saved,
-        "space_id": space_id,
-        "epoch": epoch,
-        "label_ids": lids,
-        "parent_artifact_id": revises["artifact_id"] if revises else None,
-        "message_id": message_id,
-    }
+    return _announce_saved_file(conn, saved_by, revises, message, space_id, epoch, lids, version, saved)
+
+
+def _words_in_meta(file: StoredFile, key: str) -> list[str]:
+    found = file.meta.get(key)
+    return [str(x) for x in found if isinstance(x, str)] if isinstance(found, list) else []
+
+
+def _refuse_restricted_copy(conn, space_id: str, epoch: int, hidden_labels: set[int]) -> None:
+    from session_svc.spaces.epochs import epoch_info
+
+    if not hidden_labels:
+        return
+    ep_info = epoch_info(conn, space_id, epoch)
+    ep_perm = set(ep_info["permitted_label_ids"]) if ep_info else set()
+    if not label_set_readable(sorted(hidden_labels), ep_perm):
+        raise HTTPException(403, "This content is restricted and cannot be shared in this room.")
 
 
 def save_artifact(
@@ -318,10 +344,10 @@ def save_artifact(
     ``{"feature": "grid", "ref": "grd_1"}``. ``inline_content`` is for text kept in the database instead of a stored file; the
     caller has already checked it. ``message`` posts the file to the room with that text; ``{version}`` in it becomes the version number.
     """
+
     from session_svc.files.uploads.known_files import _division_upload_labels
     from session_svc.governance.content_guard.checking import classify_and_check_room_content
     from session_svc.governance.content_guard.normalizing import chunk_texts_for_hash, normalized_text_sha256
-    from session_svc.spaces.epochs import epoch_info
 
     if space.get("archived_at") is not None:
         raise HTTPException(409, "This session is archived.")
@@ -336,15 +362,13 @@ def save_artifact(
     title = title or (revises or {}).get("title") or name
     sha = str(file.meta.get("raw_sha256") or "")
     chunk_texts = chunk_texts_for_hash(file.chunks or [])
-    raw_sheets = file.meta.get("sheets")
-    sheet_names = [str(x) for x in raw_sheets if isinstance(x, str)] if isinstance(raw_sheets, list) else []
     scan_texts = [
         name,
         title,
         note or "",
         message or "",
         inline_content or "",
-        *sheet_names,
+        *_words_in_meta(file, "sheets"),
         *chunk_texts,
     ]
     text_hash = normalized_text_sha256([inline_content or "", *chunk_texts])
@@ -354,20 +378,14 @@ def save_artifact(
     base_existing = sorted(
         {*label_ids, *_division_upload_labels(conn, space), *((revises or {}).get("label_ids") or [])}
     )
-    if prior_hash_labels - set(base_existing):
-        ep_info = epoch_info(conn, space_id, epoch)
-        ep_perm = set(ep_info["permitted_label_ids"]) if ep_info else set()
-        if not label_set_readable(sorted(prior_hash_labels - set(base_existing)), ep_perm):
-            raise HTTPException(403, "This content is restricted and cannot be shared in this room.")
+    _refuse_restricted_copy(conn, space_id, epoch, prior_hash_labels - set(base_existing))
 
-    meta_mips = file.meta.get("sensitivity_labels")
-    mip_labels = [str(s) for s in meta_mips if isinstance(s, str)] if isinstance(meta_mips, list) else []
     lids = classify_and_check_room_content(
         conn,
         space=space,
         actor=saved_by,
         texts=scan_texts,
-        sensitivity_labels=mip_labels,
+        sensitivity_labels=_words_in_meta(file, "sensitivity_labels"),
         existing_label_ids=sorted(set(base_existing) | prior_hash_labels),
         epoch=epoch,
         enforce_actor=True,

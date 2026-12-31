@@ -22,65 +22,7 @@ from session_svc.claims.code_check.syntax import (
 
 
 class Expressions:
-    def eval_expr(self, node: ast.AST) -> _Taint:
-        if self.rejected or not self._tick():
-            return "none"
-        if isinstance(node, ast.Constant):
-            return "none"
-        if isinstance(node, ast.Name):
-            if node.id in self.assigned:
-                return self.taint.get(node.id, "none")
-            if node.id in self.imported or node.id in _PY_BUILTINS or node.id in self.helper_fns:
-                return "none"
-            return "data"
-        if isinstance(node, ast.UnaryOp):
-            if isinstance(node.op, (ast.UAdd, ast.USub, ast.Invert)):
-                t = self.eval_expr(node.operand)
-                if t == "expr":
-                    return "expr"
-                if isinstance(node.op, (ast.UAdd, ast.USub)) and t in _USABLE_TAINT:
-                    return t
-            return "none"
-        if isinstance(node, ast.Attribute):
-            if node.attr in _SANDBOX_FORBIDDEN_ATTRS:
-                self.rejected = True
-                return "none"
-            if node.attr in _SANDBOX_STRICT_MUTATOR_ATTRS:
-                r = _root_name(node.value)
-                if r in self.imported or r in _PY_BUILTINS:
-                    self.rejected = True
-                else:
-                    for sym in self._collect_all_roots(node.value):
-                        self._untaint_with_aliases(sym)
-                return "none"
-            return "data" if self.eval_expr(node.value) in _USABLE_TAINT else "none"
-        if isinstance(node, ast.Subscript):
-            self.eval_expr(node.slice)
-            return "data" if self.eval_expr(node.value) in _USABLE_TAINT else "none"
-        if isinstance(node, ast.IfExp):
-            self.eval_expr(node.test)
-            bt, ot = self.eval_expr(node.body), self.eval_expr(node.orelse)
-            return "data" if (bt in _USABLE_TAINT and ot in _USABLE_TAINT) else "none"
-        if isinstance(node, ast.BoolOp):
-            vals = [self.eval_expr(v) for v in node.values]
-            return "data" if vals and all(v in _USABLE_TAINT for v in vals) else "none"
-        if isinstance(node, ast.Compare):
-            lt_c = self.eval_expr(node.left)
-            comp_ts = [self.eval_expr(comp) for comp in node.comparators]
-            if lt_c == "expr" or any(ct == "expr" for ct in comp_ts):
-                all_ok_c = True
-                for nd, nt in ((node.left, lt_c), *zip(node.comparators, comp_ts, strict=True)):
-                    if nt in ("expr", *_USABLE_TAINT):
-                        continue
-                    if isinstance(nd, ast.Constant) and (
-                        nd.value is None or isinstance(nd.value, (bool, str, int, float))
-                    ):
-                        continue
-                    all_ok_c = False
-                    break
-                if all_ok_c:
-                    return "expr"
-            return "none"
+    def _eval_compound_expr(self, node: ast.AST) -> _Taint:
         if isinstance(node, (ast.List, ast.Tuple, ast.Set)):
             if not node.elts:
                 return "none"
@@ -168,6 +110,67 @@ class Expressions:
             return self._eval_call(node)
         return "none"
 
+    def eval_expr(self, node: ast.AST) -> _Taint:
+        if self.rejected or not self._tick():
+            return "none"
+        if isinstance(node, ast.Constant):
+            return "none"
+        if isinstance(node, ast.Name):
+            if node.id in self.assigned:
+                return self.taint.get(node.id, "none")
+            if node.id in self.imported or node.id in _PY_BUILTINS or node.id in self.helper_fns:
+                return "none"
+            return "data"
+        if isinstance(node, ast.UnaryOp):
+            if isinstance(node.op, (ast.UAdd, ast.USub, ast.Invert)):
+                t = self.eval_expr(node.operand)
+                if t == "expr":
+                    return "expr"
+                if isinstance(node.op, (ast.UAdd, ast.USub)) and t in _USABLE_TAINT:
+                    return t
+            return "none"
+        if isinstance(node, ast.Attribute):
+            if node.attr in _SANDBOX_FORBIDDEN_ATTRS:
+                self.rejected = True
+                return "none"
+            if node.attr in _SANDBOX_STRICT_MUTATOR_ATTRS:
+                r = _root_name(node.value)
+                if r in self.imported or r in _PY_BUILTINS:
+                    self.rejected = True
+                else:
+                    for sym in self._collect_all_roots(node.value):
+                        self._untaint_with_aliases(sym)
+                return "none"
+            return "data" if self.eval_expr(node.value) in _USABLE_TAINT else "none"
+        if isinstance(node, ast.Subscript):
+            self.eval_expr(node.slice)
+            return "data" if self.eval_expr(node.value) in _USABLE_TAINT else "none"
+        if isinstance(node, ast.IfExp):
+            self.eval_expr(node.test)
+            bt, ot = self.eval_expr(node.body), self.eval_expr(node.orelse)
+            return "data" if (bt in _USABLE_TAINT and ot in _USABLE_TAINT) else "none"
+        if isinstance(node, ast.BoolOp):
+            vals = [self.eval_expr(v) for v in node.values]
+            return "data" if vals and all(v in _USABLE_TAINT for v in vals) else "none"
+        if isinstance(node, ast.Compare):
+            lt_c = self.eval_expr(node.left)
+            comp_ts = [self.eval_expr(comp) for comp in node.comparators]
+            if lt_c == "expr" or any(ct == "expr" for ct in comp_ts):
+                all_ok_c = True
+                for nd, nt in ((node.left, lt_c), *zip(node.comparators, comp_ts, strict=True)):
+                    if nt in ("expr", *_USABLE_TAINT):
+                        continue
+                    if isinstance(nd, ast.Constant) and (
+                        nd.value is None or isinstance(nd.value, (bool, str, int, float))
+                    ):
+                        continue
+                    all_ok_c = False
+                    break
+                if all_ok_c:
+                    return "expr"
+            return "none"
+        return self._eval_compound_expr(node)
+
     def _eval_comp(
         self, elt: ast.AST, generators: list[ast.comprehension], *, key: ast.AST | None = None
     ) -> _Taint:
@@ -208,58 +211,7 @@ class Expressions:
             return "data"
         return "none"
 
-    def _eval_binop(self, node: ast.BinOp) -> _Taint:
-        if isinstance(node.op, (ast.Sub, ast.Div, ast.FloorDiv)) and self._canon_key(
-            node.left
-        ) == self._canon_key(node.right):
-            return "none"
-        if isinstance(node.op, ast.Add) and (self._is_str_expr(node.left) or self._is_str_expr(node.right)):
-            parts = _flatten_add_chain(node)
-            has_tainted_part = False
-            for idx_p, part in enumerate(parts):
-                is_lit = _is_plain_str_decoration(part)
-                if is_lit:
-                    adj_l = idx_p > 0 and not _is_plain_str_decoration(parts[idx_p - 1])
-                    adj_r = idx_p + 1 < len(parts) and not _is_plain_str_decoration(parts[idx_p + 1])
-                    if isinstance(part, ast.Constant) and isinstance(part.value, str):
-                        if adj_l and adj_r and part.value in ("", ".", ","):
-                            return "none"
-                        if _fmt_str_has_bad_digits(part.value, adj_left=adj_l, adj_right=adj_r):
-                            return "none"
-                else:
-                    if idx_p > 0 and not _is_plain_str_decoration(parts[idx_p - 1]):
-                        return "none"
-                    if self.eval_expr(part) not in _USABLE_TAINT:
-                        return "none"
-                    has_tainted_part = True
-            return "data" if has_tainted_part else "none"
-        lt, rt = self.eval_expr(node.left), self.eval_expr(node.right)
-        ln, rn = _num_literal(node.left), _num_literal(node.right)
-
-        if (
-            isinstance(node.op, ast.Mod)
-            and isinstance(node.left, ast.Constant)
-            and isinstance(node.left.value, str)
-        ):
-            fmt_s = node.left.value
-            if len(fmt_s) > 8_192:
-                return "none"
-            real_specs = [m for m in _FMT_SPEC_MOD_RE.finditer(fmt_s) if m.group(0) != "%%"]
-            if not real_specs:
-                return "none"
-            cur_p = 0
-            for idx_s, m_s in enumerate(real_specs):
-                seg = fmt_s[cur_p : m_s.start()].replace("%%", "%")
-                if idx_s > 0 and seg in ("", ".", ","):
-                    return "none"
-                if _fmt_str_has_bad_digits(seg, adj_left=idx_s > 0, adj_right=True):
-                    return "none"
-                cur_p = m_s.end()
-            tail_seg = fmt_s[cur_p:].replace("%%", "%")
-            if _fmt_str_has_bad_digits(tail_seg, adj_left=True, adj_right=False):
-                return "none"
-            return "data" if rt in _USABLE_TAINT else "none"
-
+    def _combine_operand_taints(self, node: ast.BinOp, lt, rt, ln, rn) -> _Taint:
         if isinstance(node.op, (ast.Add, ast.Sub)):
             if lt == "expr" or rt == "expr":
                 if (lt in ("expr", *_USABLE_TAINT) and rt in ("expr", *_USABLE_TAINT)) or (
@@ -327,3 +279,57 @@ class Expressions:
             return "data" if lt in _USABLE_TAINT else "none"
 
         return "none"
+
+    def _eval_binop(self, node: ast.BinOp) -> _Taint:
+        if isinstance(node.op, (ast.Sub, ast.Div, ast.FloorDiv)) and self._canon_key(
+            node.left
+        ) == self._canon_key(node.right):
+            return "none"
+        if isinstance(node.op, ast.Add) and (self._is_str_expr(node.left) or self._is_str_expr(node.right)):
+            parts = _flatten_add_chain(node)
+            has_tainted_part = False
+            for idx_p, part in enumerate(parts):
+                is_lit = _is_plain_str_decoration(part)
+                if is_lit:
+                    adj_l = idx_p > 0 and not _is_plain_str_decoration(parts[idx_p - 1])
+                    adj_r = idx_p + 1 < len(parts) and not _is_plain_str_decoration(parts[idx_p + 1])
+                    if isinstance(part, ast.Constant) and isinstance(part.value, str):
+                        if adj_l and adj_r and part.value in ("", ".", ","):
+                            return "none"
+                        if _fmt_str_has_bad_digits(part.value, adj_left=adj_l, adj_right=adj_r):
+                            return "none"
+                else:
+                    if idx_p > 0 and not _is_plain_str_decoration(parts[idx_p - 1]):
+                        return "none"
+                    if self.eval_expr(part) not in _USABLE_TAINT:
+                        return "none"
+                    has_tainted_part = True
+            return "data" if has_tainted_part else "none"
+        lt, rt = self.eval_expr(node.left), self.eval_expr(node.right)
+        ln, rn = _num_literal(node.left), _num_literal(node.right)
+
+        if (
+            isinstance(node.op, ast.Mod)
+            and isinstance(node.left, ast.Constant)
+            and isinstance(node.left.value, str)
+        ):
+            fmt_s = node.left.value
+            if len(fmt_s) > 8_192:
+                return "none"
+            real_specs = [m for m in _FMT_SPEC_MOD_RE.finditer(fmt_s) if m.group(0) != "%%"]
+            if not real_specs:
+                return "none"
+            cur_p = 0
+            for idx_s, m_s in enumerate(real_specs):
+                seg = fmt_s[cur_p : m_s.start()].replace("%%", "%")
+                if idx_s > 0 and seg in ("", ".", ","):
+                    return "none"
+                if _fmt_str_has_bad_digits(seg, adj_left=idx_s > 0, adj_right=True):
+                    return "none"
+                cur_p = m_s.end()
+            tail_seg = fmt_s[cur_p:].replace("%%", "%")
+            if _fmt_str_has_bad_digits(tail_seg, adj_left=True, adj_right=False):
+                return "none"
+            return "data" if rt in _USABLE_TAINT else "none"
+
+        return self._combine_operand_taints(node, lt, rt, ln, rn)

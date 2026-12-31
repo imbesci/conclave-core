@@ -91,6 +91,18 @@ def _reject_nul(*values: Any) -> None:
             _validate_clean_strings(v)
 
 
+def _safe_float(val: Any, label: str) -> float:
+    if isinstance(val, bool):
+        raise HTTPException(400, f"non-numeric value for {label}")
+    try:
+        f = float(val)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise HTTPException(400, f"invalid numeric value for {label}") from exc
+    if not math.isfinite(f):
+        raise HTTPException(400, f"non-finite numeric value for {label}")
+    return round(f, 6)
+
+
 def _validate_chart_spec(raw: str) -> str:
     """Validate and canonicalize a structured Conclave Chart JSON spec (rejects NaN/Infinity/deep nesting/huge ints)."""
     try:
@@ -154,17 +166,6 @@ def _validate_chart_spec(raw: str) -> str:
             "label",
         )
         x_key = inferred or "label"
-
-    def _safe_float(val: Any, label: str) -> float:
-        if isinstance(val, bool):
-            raise HTTPException(400, f"non-numeric value for {label}")
-        try:
-            f = float(val)
-        except (TypeError, ValueError, OverflowError) as exc:
-            raise HTTPException(400, f"invalid numeric value for {label}") from exc
-        if not math.isfinite(f):
-            raise HTTPException(400, f"non-finite numeric value for {label}")
-        return round(f, 6)
 
     clean_data: list[dict[str, Any]] = []
     for row in raw_data:

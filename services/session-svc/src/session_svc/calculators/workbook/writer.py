@@ -139,6 +139,61 @@ class Writer:
             )
         return self._call(node[1], node[2], t, about)
 
+    def _write_special_call(
+        self, fn: str, args: tuple[Node, ...], t: int | None, about: Any, w
+    ) -> tuple[str, int]:
+        if fn == "edate":
+            d, m = w[0], w[1]
+            rm = _as_whole(args[1], m)
+            core = f"EDATE(INT({d}),{rm})"
+            checks = [f"({d})<{_MIN_DAY}", f"({d})>={_MAX_DAY + 1}"]
+            if c := _not_whole(args[1], m):
+                checks.append(c)
+            checks.extend([f"{core}<{_MIN_DAY}", f"{core}>{_MAX_DAY}"])
+            return f"IF(OR({','.join(checks)}),NA(),{core})", _ATOM
+        guess = f",{about:.6g}" if isinstance(about, float) and -0.999 < about < 1e6 else ""
+        if fn == "irr":
+            spot = self.plain_row(args[0]) if len(args) == 1 else None
+            core = f"IRR({self.across(spot or self.helpers[('flows', args)])}{guess})"
+            return f"IF(OR({core}<-0.99-1E-9,{core}>9999+1E-4),NA(),{core})", _ATOM
+        if fn == "xirr":
+            flows, days = self.row_of(args[0]), self.row_of(args[1])
+            fr, dr = self.across(flows), self.across(days)
+            f0 = self.cell(Spot(flows.sheet, flows.row, flows.col))
+            d0 = self.cell(Spot(days.sheet, days.row, days.col))
+            first_nz = f"MATCH(TRUE,INDEX({fr}<>0,0),0)"
+            sf = f"OFFSET({f0},0,{first_nz}-1,1,{flows.length + 1}-{first_nz})"
+            sd = f"OFFSET({d0},0,{first_nz}-1,1,{days.length + 1}-{first_nz})"
+            core = f"XIRR({sf},{sd}{guess})"
+            bad_days = f"OR(MIN({dr})<{_MIN_DAY},MAX({dr})>={_MAX_DAY + 1},INT(MIN({dr}))<INT({d0}))"
+            return f"IF({bad_days},NA(),IF(OR({core}<-0.99-1E-9,{core}>9999+1E-4),NA(),{core}))", _ATOM
+        if fn in ("first", "last"):
+            return self.cell(self.row_of(args[0]), 1 if fn == "first" else self.model.periods), _ATOM
+        if fn == "at":
+            row, n = self.row_of(args[0]), args[1]
+            if n[0] == "num" and n[1].is_integer() and 1 <= n[1] <= self.model.periods:
+                return self.cell(row, int(n[1])), _ATOM
+            idx = self.write(n, t)
+            checked = (
+                _as_whole(n, idx)
+                if _int_literal(n) is not None
+                else f"IF(ABS(({idx})-ROUND({idx},0))<=1E-12*MAX(1,ABS({idx})),ROUND({idx},0),NA())"
+            )
+            return f"INDEX({self.across(row)},MATCH({checked},{self.across(self.spots['period'])},0))", _ATOM
+        table = self.model.tables[args[0][1]]
+        spot = self.spots[table["name"]]
+        size = len(table["keys"]) - 1
+        ref = f"'{spot.sheet}'!" if " " in spot.sheet else f"{spot.sheet}!"
+        keys, values = (
+            f"{ref}${column(c)}${spot.row}:${column(c)}${spot.row + size}" for c in (spot.col, spot.col + 1)
+        )
+        key = self.write(args[1], t)
+        text = isinstance(table["keys"][0], str)
+        found = (
+            f"INDEX({values},MATCH({key if text else f'({key})+1E-12*ABS({key})'},{keys},{0 if text else 1}))"
+        )
+        return (f"{found}/10000", 3) if table["type"] == "bps" else (found, _ATOM)
+
     def _call(self, fn: str, args: tuple[Node, ...], t: int | None, about: Any) -> tuple[str, int]:
         w = (
             [self.write(a, t) for a in args]
@@ -197,54 +252,4 @@ class Writer:
                 ]
             )
             return f"IF(OR({','.join(checks)}),NA(),{core})", _ATOM
-        if fn == "edate":
-            d, m = w[0], w[1]
-            rm = _as_whole(args[1], m)
-            core = f"EDATE(INT({d}),{rm})"
-            checks = [f"({d})<{_MIN_DAY}", f"({d})>={_MAX_DAY + 1}"]
-            if c := _not_whole(args[1], m):
-                checks.append(c)
-            checks.extend([f"{core}<{_MIN_DAY}", f"{core}>{_MAX_DAY}"])
-            return f"IF(OR({','.join(checks)}),NA(),{core})", _ATOM
-        guess = f",{about:.6g}" if isinstance(about, float) and -0.999 < about < 1e6 else ""
-        if fn == "irr":
-            spot = self.plain_row(args[0]) if len(args) == 1 else None
-            core = f"IRR({self.across(spot or self.helpers[('flows', args)])}{guess})"
-            return f"IF(OR({core}<-0.99-1E-9,{core}>9999+1E-4),NA(),{core})", _ATOM
-        if fn == "xirr":
-            flows, days = self.row_of(args[0]), self.row_of(args[1])
-            fr, dr = self.across(flows), self.across(days)
-            f0 = self.cell(Spot(flows.sheet, flows.row, flows.col))
-            d0 = self.cell(Spot(days.sheet, days.row, days.col))
-            first_nz = f"MATCH(TRUE,INDEX({fr}<>0,0),0)"
-            sf = f"OFFSET({f0},0,{first_nz}-1,1,{flows.length + 1}-{first_nz})"
-            sd = f"OFFSET({d0},0,{first_nz}-1,1,{days.length + 1}-{first_nz})"
-            core = f"XIRR({sf},{sd}{guess})"
-            bad_days = f"OR(MIN({dr})<{_MIN_DAY},MAX({dr})>={_MAX_DAY + 1},INT(MIN({dr}))<INT({d0}))"
-            return f"IF({bad_days},NA(),IF(OR({core}<-0.99-1E-9,{core}>9999+1E-4),NA(),{core}))", _ATOM
-        if fn in ("first", "last"):
-            return self.cell(self.row_of(args[0]), 1 if fn == "first" else self.model.periods), _ATOM
-        if fn == "at":
-            row, n = self.row_of(args[0]), args[1]
-            if n[0] == "num" and n[1].is_integer() and 1 <= n[1] <= self.model.periods:
-                return self.cell(row, int(n[1])), _ATOM
-            idx = self.write(n, t)
-            checked = (
-                _as_whole(n, idx)
-                if _int_literal(n) is not None
-                else f"IF(ABS(({idx})-ROUND({idx},0))<=1E-12*MAX(1,ABS({idx})),ROUND({idx},0),NA())"
-            )
-            return f"INDEX({self.across(row)},MATCH({checked},{self.across(self.spots['period'])},0))", _ATOM
-        table = self.model.tables[args[0][1]]
-        spot = self.spots[table["name"]]
-        size = len(table["keys"]) - 1
-        ref = f"'{spot.sheet}'!" if " " in spot.sheet else f"{spot.sheet}!"
-        keys, values = (
-            f"{ref}${column(c)}${spot.row}:${column(c)}${spot.row + size}" for c in (spot.col, spot.col + 1)
-        )
-        key = self.write(args[1], t)
-        text = isinstance(table["keys"][0], str)
-        found = (
-            f"INDEX({values},MATCH({key if text else f'({key})+1E-12*ABS({key})'},{keys},{0 if text else 1}))"
-        )
-        return (f"{found}/10000", 3) if table["type"] == "bps" else (found, _ATOM)
+        return self._write_special_call(fn, args, t, about, w)

@@ -11,27 +11,13 @@ def _filter_diff_sources(src_list: list[str]) -> list[str]:
     return [s for s in src_list if not any(s.startswith(f"{srv}:") for srv in _NON_DIFF_SOURCE_SERVERS)]
 
 
-def compute_run_diff(
+def _compare_metrics(
     prev_metrics: dict[str, Any] | None,
     cur_metrics: dict[str, Any],
-    threshold_pct: float = 5.0,
+    threshold_pct: float,
+    cur_items,
+    cur_sources,
 ) -> dict[str, Any]:
-    """Compare current brief metrics against the prior completed run and decide if a material change occurred."""
-    cur_items = list(cur_metrics.get("items") or [])
-    cur_sources = _filter_diff_sources(list(cur_metrics.get("sources") or []))
-    if not prev_metrics:
-        return {
-            "baseline": True,
-            "changed": True,
-            "material": True,
-            "reasons": ["Initial baseline brief generated"],
-            "added_items": cur_items[:10],
-            "removed_items": [],
-            "added_sources": cur_sources[:10],
-            "removed_sources": [],
-            "numeric_deltas": [],
-        }
-
     prev_items = list(prev_metrics.get("items") or [])
     prev_sources = _filter_diff_sources(list(prev_metrics.get("sources") or []))
     prev_nums: dict[str, float] = dict(prev_metrics.get("numbers") or {})
@@ -119,32 +105,39 @@ def compute_run_diff(
     }
 
 
-def finalize_playbook_run(
+def compute_run_diff(
+    prev_metrics: dict[str, Any] | None,
+    cur_metrics: dict[str, Any],
+    threshold_pct: float = 5.0,
+) -> dict[str, Any]:
+    """Compare current brief metrics against the prior completed run and decide if a material change occurred."""
+    cur_items = list(cur_metrics.get("items") or [])
+    cur_sources = _filter_diff_sources(list(cur_metrics.get("sources") or []))
+    if not prev_metrics:
+        return {
+            "baseline": True,
+            "changed": True,
+            "material": True,
+            "reasons": ["Initial baseline brief generated"],
+            "added_items": cur_items[:10],
+            "removed_items": [],
+            "added_sources": cur_sources[:10],
+            "removed_sources": [],
+            "numeric_deltas": [],
+        }
+
+    return _compare_metrics(prev_metrics, cur_metrics, threshold_pct, cur_items, cur_sources)
+
+
+def _store_run_diff(
     conn,
-    task_id: str,
-    *,
-    status: Literal["done", "failed", "cancelled"],
-    message_id: str | None = None,
-    summary_text: str | None = None,
-    sources: list[dict[str, Any]] | None = None,
-    epoch: int | None = None,
-    label_ids: list[int] | None = None,
+    message_id: str | None,
+    summary_text: str | None,
+    sources: list[dict[str, Any]] | None,
+    epoch: int | None,
+    label_ids: list[int] | None,
+    run,
 ) -> dict[str, Any] | None:
-    """Atomically finalize a playbook_run when its task delivers or terminates, computing the run-over-run diff."""
-    run = conn.execute(
-        "select * from playbook_run where task_id = %s and status = 'running' for update", (task_id,)
-    ).fetchone()
-    if not run:
-        return None
-
-    if status != "done":
-        return conn.execute(
-            """update playbook_run
-               set status = %s, completed_at = clock_timestamp(), epoch = coalesce(%s, epoch)
-               where run_id = %s returning *""",
-            (status, epoch, run["run_id"]),
-        ).fetchone()
-
     pb = conn.execute(
         "select playbook_id, slug, name, diff_threshold_pct from playbook where playbook_id = %s",
         (run["playbook_id"],),
@@ -223,3 +216,32 @@ def finalize_playbook_run(
             )
 
     return updated
+
+
+def finalize_playbook_run(
+    conn,
+    task_id: str,
+    *,
+    status: Literal["done", "failed", "cancelled"],
+    message_id: str | None = None,
+    summary_text: str | None = None,
+    sources: list[dict[str, Any]] | None = None,
+    epoch: int | None = None,
+    label_ids: list[int] | None = None,
+) -> dict[str, Any] | None:
+    """Atomically finalize a playbook_run when its task delivers or terminates, computing the run-over-run diff."""
+    run = conn.execute(
+        "select * from playbook_run where task_id = %s and status = 'running' for update", (task_id,)
+    ).fetchone()
+    if not run:
+        return None
+
+    if status != "done":
+        return conn.execute(
+            """update playbook_run
+               set status = %s, completed_at = clock_timestamp(), epoch = coalesce(%s, epoch)
+               where run_id = %s returning *""",
+            (status, epoch, run["run_id"]),
+        ).fetchone()
+
+    return _store_run_diff(conn, message_id, summary_text, sources, epoch, label_ids, run)

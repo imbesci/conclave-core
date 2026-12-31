@@ -210,6 +210,120 @@ class DiagramLiveHub:
             self._prune_cursors_locked(room, now)
             return [c.to_wire() for c in room.collaborators.values()]
 
+    def _apply_leave(
+        self, room: _DiagramPresenceRoom, series_id: str, cid: str, pid: str, now: float
+    ) -> dict[str, Any] | None:
+        existing = room.collaborators.get(cid)
+        removed = room.collaborators.pop(cid, None) if (existing and existing.principal_id == pid) else None
+        expired = self._prune_cursors_locked(room, now)
+        if removed is not None or expired:
+            return {
+                "type": "diagram_collaborators",
+                "series_id": series_id,
+                "collaborators": [c.to_wire() for c in room.collaborators.values()],
+                "_vis_epoch": room.vis_epoch,
+                "_vis_labels": list(room.vis_labels),
+            }
+        return None
+
+    def _apply_cursor(
+        self,
+        op: dict[str, Any],
+        room: _DiagramPresenceRoom,
+        series_id: str,
+        cid: str,
+        pid: str,
+        dname: str,
+        now: float,
+    ) -> dict[str, Any] | None:
+        self._prune_cursors_locked(room, now)
+        cur = room.collaborators.get(cid)
+        if cur is not None and cur.principal_id != pid:
+            return None
+        elif cur is not None or len(room.collaborators) < MAX_COLLABORATORS_PER_ROOM:
+            if cur is None:
+                cur = _CollabCursor(
+                    client_id=cid,
+                    principal_id=pid,
+                    display_name=dname,
+                    color=color_for_principal(pid),
+                )
+                room.collaborators[cid] = cur
+            cur.last_seen = now
+            if dname:
+                cur.display_name = dname
+            ptr = sanitize_pointer(op.get("pointer"))
+            if ptr is not None:
+                cur.pointer = ptr
+            if isinstance(op.get("button"), str):
+                cur.button = "down" if op["button"] == "down" else "up"
+            if isinstance(op.get("selectedElementIds"), dict):
+                cur.selected_ids = {
+                    str(k)[:80]: True for k, v in list(op["selectedElementIds"].items())[:100] if v
+                }
+            return {
+                "type": "diagram_cursor",
+                "series_id": series_id,
+                "sender_client_id": cid,
+                "collaborator": cur.to_wire(),
+                "_vis_epoch": room.vis_epoch,
+                "_vis_labels": list(room.vis_labels),
+            }
+        return None
+
+    def _apply_elements(
+        self,
+        op: dict[str, Any],
+        room: _DiagramPresenceRoom,
+        series_id: str,
+        cid: str,
+        pid: str,
+        dname: str,
+        now: float,
+        visible_to: tuple[int, list[int]],
+    ) -> dict[str, Any] | None:
+        vis_ep, vis_lbls = visible_to
+        emit: dict[str, Any] | None = None
+        changed = op.get("elements")
+        if isinstance(changed, list) and changed:
+            emit = {
+                "type": "diagram_elements",
+                "series_id": series_id,
+                "seq": int(op.get("seq") or 0),
+                "sender_client_id": cid,
+                "actor": pid,
+                "actor_name": dname,
+                "elements": changed,
+                "dirty": True,
+                "_vis_epoch": vis_ep,
+                "_vis_labels": list(vis_lbls),
+            }
+        if cid and cid in room.collaborators and room.collaborators[cid].principal_id == pid:
+            room.collaborators[cid].last_seen = now
+        return emit
+
+    @staticmethod
+    def _version_saved_event(
+        op: dict[str, Any], series_id: str, vis_ep: int, vis_lbls: list[int]
+    ) -> dict[str, Any]:
+        return {
+            "type": "diagram_version",
+            "series_id": series_id,
+            "seq": int(op.get("seq") or 0),
+            "artifact_id": str(op.get("artifact_id") or ""),
+            "version": int(op.get("version") or 1),
+            "title": str(op.get("title") or ""),
+            "saved_by": str(op.get("saved_by") or ""),
+            "saved_by_name": str(op.get("saved_by_name") or ""),
+            "author_role": op.get("author_role"),
+            "save_note": str(op.get("save_note") or ""),
+            "sender_client_id": str(op.get("sender_client_id") or ""),
+            "replace": bool(op.get("replace", False)),
+            "elements": op.get("elements") if isinstance(op.get("elements"), list) else [],
+            "_vis_epoch": vis_ep,
+            "_vis_labels": list(vis_lbls),
+        }
+
     def _apply_local_op(self, op: dict[str, Any]) -> None:
         if not isinstance(op, dict):
             return
@@ -268,92 +382,13 @@ class DiagramLiveHub:
                             "_vis_labels": list(room.vis_labels),
                         }
                 elif kind == "leave" and cid and pid:
-                    existing = room.collaborators.get(cid)
-                    removed = (
-                        room.collaborators.pop(cid, None)
-                        if (existing and existing.principal_id == pid)
-                        else None
-                    )
-                    expired = self._prune_cursors_locked(room, now)
-                    if removed is not None or expired:
-                        emit = {
-                            "type": "diagram_collaborators",
-                            "series_id": series_id,
-                            "collaborators": [c.to_wire() for c in room.collaborators.values()],
-                            "_vis_epoch": room.vis_epoch,
-                            "_vis_labels": list(room.vis_labels),
-                        }
+                    emit = self._apply_leave(room, series_id, cid, pid, now)
                 elif kind == "cursor" and cid and pid:
-                    self._prune_cursors_locked(room, now)
-                    cur = room.collaborators.get(cid)
-                    if cur is not None and cur.principal_id != pid:
-                        emit = None
-                    elif cur is not None or len(room.collaborators) < MAX_COLLABORATORS_PER_ROOM:
-                        if cur is None:
-                            cur = _CollabCursor(
-                                client_id=cid,
-                                principal_id=pid,
-                                display_name=dname,
-                                color=color_for_principal(pid),
-                            )
-                            room.collaborators[cid] = cur
-                        cur.last_seen = now
-                        if dname:
-                            cur.display_name = dname
-                        ptr = sanitize_pointer(op.get("pointer"))
-                        if ptr is not None:
-                            cur.pointer = ptr
-                        if isinstance(op.get("button"), str):
-                            cur.button = "down" if op["button"] == "down" else "up"
-                        if isinstance(op.get("selectedElementIds"), dict):
-                            cur.selected_ids = {
-                                str(k)[:80]: True
-                                for k, v in list(op["selectedElementIds"].items())[:100]
-                                if v
-                            }
-                        emit = {
-                            "type": "diagram_cursor",
-                            "series_id": series_id,
-                            "sender_client_id": cid,
-                            "collaborator": cur.to_wire(),
-                            "_vis_epoch": room.vis_epoch,
-                            "_vis_labels": list(room.vis_labels),
-                        }
+                    emit = self._apply_cursor(op, room, series_id, cid, pid, dname, now)
                 elif kind == "elements":
-                    changed = op.get("elements")
-                    if isinstance(changed, list) and changed:
-                        emit = {
-                            "type": "diagram_elements",
-                            "series_id": series_id,
-                            "seq": int(op.get("seq") or 0),
-                            "sender_client_id": cid,
-                            "actor": pid,
-                            "actor_name": dname,
-                            "elements": changed,
-                            "dirty": True,
-                            "_vis_epoch": vis_ep,
-                            "_vis_labels": list(vis_lbls),
-                        }
-                    if cid and cid in room.collaborators and room.collaborators[cid].principal_id == pid:
-                        room.collaborators[cid].last_seen = now
+                    emit = self._apply_elements(op, room, series_id, cid, pid, dname, now, (vis_ep, vis_lbls))
                 elif kind == "version_saved":
-                    emit = {
-                        "type": "diagram_version",
-                        "series_id": series_id,
-                        "seq": int(op.get("seq") or 0),
-                        "artifact_id": str(op.get("artifact_id") or ""),
-                        "version": int(op.get("version") or 1),
-                        "title": str(op.get("title") or ""),
-                        "saved_by": str(op.get("saved_by") or ""),
-                        "saved_by_name": str(op.get("saved_by_name") or ""),
-                        "author_role": op.get("author_role"),
-                        "save_note": str(op.get("save_note") or ""),
-                        "sender_client_id": str(op.get("sender_client_id") or ""),
-                        "replace": bool(op.get("replace", False)),
-                        "elements": op.get("elements") if isinstance(op.get("elements"), list) else [],
-                        "_vis_epoch": vis_ep,
-                        "_vis_labels": list(vis_lbls),
-                    }
+                    emit = self._version_saved_event(op, series_id, vis_ep, vis_lbls)
             targets = list(self._subs.get(series_id, ()))
 
         for nt_targets, nt_ev in notes:

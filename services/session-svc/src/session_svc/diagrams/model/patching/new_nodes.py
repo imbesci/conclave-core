@@ -10,14 +10,13 @@ from session_svc.diagrams.model.shapes import _auto_shape_size, _base_element, _
 from session_svc.diagrams.model.styling import _num, _resolve_colors, _resolve_font_family
 
 
-def _normalize_added_nodes(
+def _lay_out_added_nodes(
     add_nodes: list[dict[str, Any]] | None,
     elements: list[dict[str, Any]],
     by_id: dict[str, dict[str, Any]],
     used_ids: set[str],
     problems: list[str],
-    touched_frames: set[str],
-) -> list[dict[str, Any]]:
+):
     active_boxes = [
         e
         for e in elements
@@ -102,6 +101,20 @@ def _normalize_added_nodes(
                 "frameId": fid,
             }
         )
+    return added_nodes_norm, pending_new_frames
+
+
+def _normalize_added_nodes(
+    add_nodes: list[dict[str, Any]] | None,
+    elements: list[dict[str, Any]],
+    by_id: dict[str, dict[str, Any]],
+    used_ids: set[str],
+    problems: list[str],
+    touched_frames: set[str],
+) -> list[dict[str, Any]]:
+    added_nodes_norm, pending_new_frames = _lay_out_added_nodes(
+        add_nodes, elements, by_id, used_ids, problems
+    )
 
     valid_frames = pending_new_frames | {
         el["id"] for el in elements if el.get("type") == "frame" and not el.get("isDeleted")

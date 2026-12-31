@@ -51,6 +51,44 @@ def _text_lines(text: str) -> tuple[list[dict[str, Any]], bool]:
     return out, truncated
 
 
+def _emit_removed_line(left_lines: list[dict[str, Any]], emit, rows: list[dict[str, Any]], i1, i2) -> None:
+    if emit:
+        for li in range(i1, i2):
+            lrec = left_lines[li]
+            rows.append(
+                {
+                    "kind": "delete",
+                    "left_line": li + 1,
+                    "right_line": None,
+                    "left_text": lrec["text"],
+                    "right_text": "",
+                    "left_page": lrec["page"],
+                    "right_page": None,
+                    "left_chunk_id": lrec["chunk_id"],
+                    "right_chunk_id": None,
+                }
+            )
+
+
+def _emit_added_line(right_lines: list[dict[str, Any]], emit, rows: list[dict[str, Any]], j1, j2) -> None:
+    if emit:
+        for ri in range(j1, j2):
+            rrec = right_lines[ri]
+            rows.append(
+                {
+                    "kind": "insert",
+                    "left_line": None,
+                    "right_line": ri + 1,
+                    "left_text": "",
+                    "right_text": rrec["text"],
+                    "left_page": None,
+                    "right_page": rrec["page"],
+                    "left_chunk_id": None,
+                    "right_chunk_id": rrec["chunk_id"],
+                }
+            )
+
+
 def _build_hunks(
     left_lines: list[dict[str, Any]], right_lines: list[dict[str, Any]]
 ) -> tuple[list[dict[str, Any]], dict[str, int], bool]:
@@ -120,40 +158,10 @@ def _build_hunks(
                         )
             elif tag == "delete":
                 removed += i2 - i1
-                if emit:
-                    for li in range(i1, i2):
-                        lrec = left_lines[li]
-                        rows.append(
-                            {
-                                "kind": "delete",
-                                "left_line": li + 1,
-                                "right_line": None,
-                                "left_text": lrec["text"],
-                                "right_text": "",
-                                "left_page": lrec["page"],
-                                "right_page": None,
-                                "left_chunk_id": lrec["chunk_id"],
-                                "right_chunk_id": None,
-                            }
-                        )
+                _emit_removed_line(left_lines, emit, rows, i1, i2)
             elif tag == "insert":
                 added += j2 - j1
-                if emit:
-                    for ri in range(j1, j2):
-                        rrec = right_lines[ri]
-                        rows.append(
-                            {
-                                "kind": "insert",
-                                "left_line": None,
-                                "right_line": ri + 1,
-                                "left_text": "",
-                                "right_text": rrec["text"],
-                                "left_page": None,
-                                "right_page": rrec["page"],
-                                "left_chunk_id": None,
-                                "right_chunk_id": rrec["chunk_id"],
-                            }
-                        )
+                _emit_added_line(right_lines, emit, rows, j1, j2)
         if emit:
             hunks.append(
                 {

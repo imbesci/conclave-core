@@ -68,6 +68,25 @@ def _deliver_workflow_to_inbox(
     return result
 
 
+def _delivery_result(space, wf, eff_labels, message_id, pb_run):
+    result = {
+        "delivered_to": "space",
+        "space_id": space["space_id"],
+        "message_id": message_id,
+        "label_ids": eff_labels,
+        **(
+            {
+                "playbook_run_id": pb_run["run_id"],
+                "material_change": pb_run["material_change"],
+            }
+            if pb_run
+            else {}
+        ),
+        **({"workflow_run_id": wf["workflow_run_id"]} if wf else {}),
+    }
+    return result
+
+
 def _deliver_answer_message(
     task_id: str,
     payload: DeliverIn,
@@ -152,21 +171,7 @@ def _deliver_answer_message(
                 sources=sources,
                 diff=pb_run["diff_summary"] if pb_run else None,
             )
-    result = {
-        "delivered_to": "space",
-        "space_id": space["space_id"],
-        "message_id": message_id,
-        "label_ids": eff_labels,
-        **(
-            {
-                "playbook_run_id": pb_run["run_id"],
-                "material_change": pb_run["material_change"],
-            }
-            if pb_run
-            else {}
-        ),
-        **({"workflow_run_id": wf["workflow_run_id"]} if wf else {}),
-    }
+    result = _delivery_result(space, wf, eff_labels, message_id, pb_run)
     return result
 
 

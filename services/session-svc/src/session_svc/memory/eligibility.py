@@ -212,6 +212,40 @@ def _add_personal_and_shared_memories(
         seen_ids.add(rd["memory_id"])
 
 
+def _add_division_memories(
+    conn, eff_permitted, now, allowed_divs: set[str], eligible: list[dict[str, Any]], seen_ids: set[str]
+) -> None:
+    if allowed_divs:
+        div_rows = conn.execute(
+            """
+            select m.*, d.display_name as division_name,
+                   coalesce(p.display_name, m.created_by) as created_by_name,
+                   coalesce(u.hit_count, 0) as hit_count, u.last_used_at
+            from memory m
+            left join division d on d.division_id = m.division_id
+            left join principal p on p.principal_id = m.created_by
+            left join memory_usage u on u.memory_id = m.memory_id
+            where m.scope = 'division'
+              and m.division_id = any(%s)
+              and m.status = 'active'
+            order by m.updated_at desc
+            limit 300
+            """,
+            (sorted(allowed_divs),),
+        ).fetchall()
+        for r in div_rows:
+            rd = dict(r)
+            if rd["memory_id"] in seen_ids:
+                continue
+            if rd.get("valid_until") and rd["valid_until"] <= now:
+                continue
+            if not label_set_readable(rd.get("label_ids") or [], eff_permitted):
+                continue
+            rd["effective_scope"] = "division"
+            eligible.append(rd)
+            seen_ids.add(rd["memory_id"])
+
+
 def eligible_memories_for_context(
     conn,
     *,
@@ -295,34 +329,6 @@ def eligible_memories_for_context(
         conn, acting_user, sp_kind, eff_permitted, has_bridge, now, eligible, seen_ids, _add_exclusion
     )
 
-    if allowed_divs:
-        div_rows = conn.execute(
-            """
-            select m.*, d.display_name as division_name,
-                   coalesce(p.display_name, m.created_by) as created_by_name,
-                   coalesce(u.hit_count, 0) as hit_count, u.last_used_at
-            from memory m
-            left join division d on d.division_id = m.division_id
-            left join principal p on p.principal_id = m.created_by
-            left join memory_usage u on u.memory_id = m.memory_id
-            where m.scope = 'division'
-              and m.division_id = any(%s)
-              and m.status = 'active'
-            order by m.updated_at desc
-            limit 300
-            """,
-            (sorted(allowed_divs),),
-        ).fetchall()
-        for r in div_rows:
-            rd = dict(r)
-            if rd["memory_id"] in seen_ids:
-                continue
-            if rd.get("valid_until") and rd["valid_until"] <= now:
-                continue
-            if not label_set_readable(rd.get("label_ids") or [], eff_permitted):
-                continue
-            rd["effective_scope"] = "division"
-            eligible.append(rd)
-            seen_ids.add(rd["memory_id"])
+    _add_division_memories(conn, eff_permitted, now, allowed_divs, eligible, seen_ids)
 
     return eligible, exclusions

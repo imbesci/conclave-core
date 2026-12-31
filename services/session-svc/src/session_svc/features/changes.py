@@ -29,6 +29,35 @@ def _serialize_rule_snapshot(rule: dict[str, Any] | None) -> dict[str, Any] | No
     }
 
 
+def _switch_on_globally(conn, actor: str, fkey, flag):
+    prev_global = conn.execute(
+        "select * from feature_flag_rule where feature_key = %s and scope_kind = 'global' and scope_id = '*'",
+        (fkey,),
+    ).fetchone()
+    prior_state = {
+        "default_enabled": bool(flag["default_enabled"]),
+        "global_rule": _serialize_rule_snapshot(prev_global),
+    }
+    res = conn.execute(
+        """
+            update feature_flag
+            set default_enabled = true,
+                version = version + 1,
+                updated_by = %s,
+                updated_at = now()
+            where feature_key = %s
+            returning version
+            """,
+        (actor, fkey),
+    ).fetchone()
+    new_version = int(res["version"])
+    conn.execute(
+        "delete from feature_flag_rule where feature_key = %s and scope_kind = 'global' and scope_id = '*' and effect = 'deny'",
+        (fkey,),
+    )
+    return prior_state, new_version
+
+
 def _apply_enable_or_rule(
     conn,
     req_row: dict[str, Any],
@@ -42,31 +71,7 @@ def _apply_enable_or_rule(
     new_version,
 ):
     if action == "enable":
-        prev_global = conn.execute(
-            "select * from feature_flag_rule where feature_key = %s and scope_kind = 'global' and scope_id = '*'",
-            (fkey,),
-        ).fetchone()
-        prior_state = {
-            "default_enabled": bool(flag["default_enabled"]),
-            "global_rule": _serialize_rule_snapshot(prev_global),
-        }
-        res = conn.execute(
-            """
-            update feature_flag
-            set default_enabled = true,
-                version = version + 1,
-                updated_by = %s,
-                updated_at = now()
-            where feature_key = %s
-            returning version
-            """,
-            (actor, fkey),
-        ).fetchone()
-        new_version = int(res["version"])
-        conn.execute(
-            "delete from feature_flag_rule where feature_key = %s and scope_kind = 'global' and scope_id = '*' and effect = 'deny'",
-            (fkey,),
-        )
+        prior_state, new_version = _switch_on_globally(conn, actor, fkey, flag)
     elif action == "disable":
         prev_global = conn.execute(
             "select * from feature_flag_rule where feature_key = %s and scope_kind = 'global' and scope_id = '*'",

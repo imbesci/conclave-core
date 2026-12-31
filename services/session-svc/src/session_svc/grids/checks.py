@@ -255,6 +255,74 @@ def value_in(value: Any, column: dict, source: str, *, context: HeaderContext | 
     return None
 
 
+def _flag_missing_quotes(text: FileText, task_id: str | None, out, missing: list[str]) -> Checked:
+    out.check_flag = NOT_FOUND if missing else "No supporting quote was given"
+    out.confidence = "low"
+    out.reasons.append(
+        "The words the agent quoted aren't in the file."
+        if missing
+        else "The agent gave no words from the file to back this up."
+    )
+    out.evidence = [
+        {
+            "server": "room_files",
+            "object_ref": text.artifact_id,
+            "task_id": task_id,
+            "artifact_id": text.artifact_id,
+            "page": None,
+            "sheet": None,
+            "cell": None,
+            "quote": q,
+            "missing": True,
+        }
+        for q in missing[:1]
+    ]
+    return out
+
+
+def _judge_match(out: Checked, level: int, places: list[Place], missing: list[str], moved: bool) -> int:
+    if all(p.match == "exact" for p in places):
+        out.reasons.append("The quoted words are in the file.")
+    else:
+        level = min(level, 1)
+        out.reasons.append("The quoted words are in the file with small differences.")
+    if moved:
+        out.reasons.append("The agent gave the wrong page, so the page number was corrected.")
+    if missing:
+        level = min(level, 1)
+        out.reasons.append("One of the quotes couldn't be found and was left out.")
+    return level
+
+
+def _judge_value(out: Checked, level: int, column: dict, value: Any, places: list[Place]) -> int:
+    kind, unit = column["answer_type"], column.get("unit") or ""
+    quoted = "\n".join(e["quote"] for e in out.evidence)
+    noun = {"number": "number", "date": "date"}.get(kind, "figure")
+    table_hdr = HeaderContext()
+    for p in places:
+        table_hdr = table_hdr.merge(p.table.header)
+    supported = value_in(value, column, quoted, context=table_hdr or None)
+    if supported:
+        out.reasons.append(f"The {noun} is in the quoted words.")
+    elif supported is False:
+        other_cur = wrong_currency(value, column, quoted, context=table_hdr or None)
+        if other_cur:
+            level = 0
+            ours_cur = unit_currency(unit)
+            out.check_flag = "The number is in another currency"
+            out.reasons.append(f"The quoted words give this number in {other_cur}, not {ours_cur}.")
+        elif value_in(value, column, "\n".join(p.source for p in places), context=table_hdr or None):
+            level = min(level, 1)
+            out.reasons.append(f"The {noun} is next to the quoted words, not in them.")
+        else:
+            level = 0
+            out.check_flag = f"The {noun} isn't in the quoted words"
+            out.reasons.append(
+                f"The {noun} isn't in the quoted words, so it may have been worked out or misread."
+            )
+    return level
+
+
 def check_answer(
     text: FileText, column: dict, answer: dict[str, Any], *, task_id: str | None, notice: str = ""
 ) -> Checked:
@@ -307,63 +375,10 @@ def check_answer(
         )
 
     if not places:
-        out.check_flag = NOT_FOUND if missing else "No supporting quote was given"
-        out.confidence = "low"
-        out.reasons.append(
-            "The words the agent quoted aren't in the file."
-            if missing
-            else "The agent gave no words from the file to back this up."
-        )
-        out.evidence = [
-            {
-                "server": "room_files",
-                "object_ref": text.artifact_id,
-                "task_id": task_id,
-                "artifact_id": text.artifact_id,
-                "page": None,
-                "sheet": None,
-                "cell": None,
-                "quote": q,
-                "missing": True,
-            }
-            for q in missing[:1]
-        ]
-        return out
+        return _flag_missing_quotes(text, task_id, out, missing)
 
-    quoted = "\n".join(e["quote"] for e in out.evidence)
-    if all(p.match == "exact" for p in places):
-        out.reasons.append("The quoted words are in the file.")
-    else:
-        level = min(level, 1)
-        out.reasons.append("The quoted words are in the file with small differences.")
-    if moved:
-        out.reasons.append("The agent gave the wrong page, so the page number was corrected.")
-    if missing:
-        level = min(level, 1)
-        out.reasons.append("One of the quotes couldn't be found and was left out.")
-    noun = {"number": "number", "date": "date"}.get(kind, "figure")
-    table_hdr = HeaderContext()
-    for p in places:
-        table_hdr = table_hdr.merge(p.table.header)
-    supported = value_in(value, column, quoted, context=table_hdr or None)
-    if supported:
-        out.reasons.append(f"The {noun} is in the quoted words.")
-    elif supported is False:
-        other_cur = wrong_currency(value, column, quoted, context=table_hdr or None)
-        if other_cur:
-            level = 0
-            ours_cur = unit_currency(unit)
-            out.check_flag = "The number is in another currency"
-            out.reasons.append(f"The quoted words give this number in {other_cur}, not {ours_cur}.")
-        elif value_in(value, column, "\n".join(p.source for p in places), context=table_hdr or None):
-            level = min(level, 1)
-            out.reasons.append(f"The {noun} is next to the quoted words, not in them.")
-        else:
-            level = 0
-            out.check_flag = f"The {noun} isn't in the quoted words"
-            out.reasons.append(
-                f"The {noun} isn't in the quoted words, so it may have been worked out or misread."
-            )
+    level = _judge_match(out, level, places, missing, moved)
+    level = _judge_value(out, level, column, value, places)
     out.reasons.append(
         {
             "high": "The agent was sure of this answer.",

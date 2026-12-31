@@ -86,21 +86,9 @@ def _extract_doc_framing_kv(
     return kv
 
 
-def _extract_doc_framing_tokens(
-    doc_texts: Sequence[str],
-    hit_source_text: str,
-    exclude_bounds: tuple[int, int],
-    *,
-    strip_dates: bool,
-    ignore_stems: frozenset[str] = frozenset(),
-) -> frozenset[str]:
-    """M-2 + M-3: Generic non-hit narrative AND non-metric table framing tokens across ALL chunks of a document.
-    Never drops an entire framing row just because a cell contains a formatted figure: preserves words (`TLB`,
-    `RCF`, `Base`, `Downside`) and identifier-like values (`12,001`, `4.1`, `5B`, `100%`) while skipping only
-    pure standalone currency-amount rows (`| EBITDA | $100M |`)."""
-    ex_lo, ex_hi = exclude_bounds
-    out: set[str] = set()
-    chunks = doc_texts if doc_texts else (hit_source_text,)
+def _collect_framing_tokens(
+    hit_source_text: str, strip_dates: bool, ignore_stems: frozenset[str], ex_lo, ex_hi, out: set[str], chunks
+) -> None:
     for blk in chunks:
         if not blk:
             continue
@@ -188,6 +176,24 @@ def _extract_doc_framing_tokens(
                     if low in ignore_stems or st in ignore_stems:
                         continue
                     out.add(st)
+
+
+def _extract_doc_framing_tokens(
+    doc_texts: Sequence[str],
+    hit_source_text: str,
+    exclude_bounds: tuple[int, int],
+    *,
+    strip_dates: bool,
+    ignore_stems: frozenset[str] = frozenset(),
+) -> frozenset[str]:
+    """M-2 + M-3: Generic non-hit narrative AND non-metric table framing tokens across ALL chunks of a document.
+    Never drops an entire framing row just because a cell contains a formatted figure: preserves words (`TLB`,
+    `RCF`, `Base`, `Downside`) and identifier-like values (`12,001`, `4.1`, `5B`, `100%`) while skipping only
+    pure standalone currency-amount rows (`| EBITDA | $100M |`)."""
+    ex_lo, ex_hi = exclude_bounds
+    out: set[str] = set()
+    chunks = doc_texts if doc_texts else (hit_source_text,)
+    _collect_framing_tokens(hit_source_text, strip_dates, ignore_stems, ex_lo, ex_hi, out, chunks)
     return frozenset(out)
 
 

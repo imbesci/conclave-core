@@ -124,28 +124,14 @@ def _unwrap_zero_div_guard(ast_node: Any) -> tuple[Any, Literal["", "rhs_gt_0", 
     return ast_node, ""
 
 
-def identities_from_calculator(
-    doc: dict[str, Any],
-    *,
-    calc_id: str = "",
-    calc_db_id: str = "",
-    label_ids: Sequence[int] = (),
-) -> list[CalculatorIdentity]:
-    """Compile binary ``target = lhs op rhs`` identities from a Calculator document using ``calculators.formula.parser.parse``."""
-    from session_svc.calculators.formula import grammar, parser
-
-    if not isinstance(doc, dict):
-        return []
-    raw_inputs = doc.get("inputs")
-    raw_formulas = doc.get("formulas")
-    inputs_list = raw_inputs if isinstance(raw_inputs, list) else []
-    formulas_list = [f for f in raw_formulas if isinstance(f, dict)] if isinstance(raw_formulas, list) else []
-
-    sym_tokens: dict[str, frozenset[frozenset[str]]] = {}
-    sym_kind: dict[str, str] = {}
-    sym_annual: dict[str, bool] = {}
-    sym_subannual: dict[str, bool] = {}
-
+def _collect_names_and_units(
+    inputs_list,
+    formulas_list,
+    sym_tokens: dict[str, frozenset[frozenset[str]]],
+    sym_kind: dict[str, str],
+    sym_annual: dict[str, bool],
+    sym_subannual: dict[str, bool],
+) -> None:
     for item in inputs_list:
         if not isinstance(item, dict):
             continue
@@ -177,6 +163,31 @@ def identities_from_calculator(
             meta_txt = f"{nm.replace('_', ' ')} {lbl} {note}"
             sym_annual[nm] = bool(_INLINE_ANNUAL_CUE_RE.search(meta_txt))
             sym_subannual[nm] = bool(_INLINE_SUBANNUAL_WORD_RE.search(meta_txt))
+
+
+def identities_from_calculator(
+    doc: dict[str, Any],
+    *,
+    calc_id: str = "",
+    calc_db_id: str = "",
+    label_ids: Sequence[int] = (),
+) -> list[CalculatorIdentity]:
+    """Compile binary ``target = lhs op rhs`` identities from a Calculator document using ``calculators.formula.parser.parse``."""
+    from session_svc.calculators.formula import grammar, parser
+
+    if not isinstance(doc, dict):
+        return []
+    raw_inputs = doc.get("inputs")
+    raw_formulas = doc.get("formulas")
+    inputs_list = raw_inputs if isinstance(raw_inputs, list) else []
+    formulas_list = [f for f in raw_formulas if isinstance(f, dict)] if isinstance(raw_formulas, list) else []
+
+    sym_tokens: dict[str, frozenset[frozenset[str]]] = {}
+    sym_kind: dict[str, str] = {}
+    sym_annual: dict[str, bool] = {}
+    sym_subannual: dict[str, bool] = {}
+
+    _collect_names_and_units(inputs_list, formulas_list, sym_tokens, sym_kind, sym_annual, sym_subannual)
 
     out: list[CalculatorIdentity] = []
     cid = calc_id or str(doc.get("title") or "calculator")

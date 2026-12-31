@@ -103,16 +103,9 @@ def publish_space_answer_to_bridges(
     return out
 
 
-def publish_approval_to_bridges(
-    conn,
-    *,
-    space: dict,
-    epoch: int,
-    approval: dict,
-    is_update: bool = False,
-    task_label_ids: list[int] | None = None,
+def _publish_to_bindings(
+    conn, space: dict, epoch: int, approval: dict, is_update: bool, task_label_ids: list[int] | None
 ) -> list[dict]:
-    """Emit an interactive Adaptive Card for an approval to every enabled bridge on `space`."""
     from session_svc.features.evaluation import is_firm_feature_enabled
 
     if approval["tool"] in FOR_THE_PERSON or not is_firm_feature_enabled(conn, "microsoft_teams"):
@@ -203,3 +196,17 @@ def publish_approval_to_bridges(
         )
         out.append(rec)
     return out
+
+
+def publish_approval_to_bridges(
+    conn,
+    *,
+    space: dict,
+    epoch: int,
+    approval: dict,
+    is_update: bool = False,
+    task_label_ids: list[int] | None = None,
+) -> list[dict]:
+    """Emit an interactive Adaptive Card for an approval to every enabled bridge on `space`."""
+
+    return _publish_to_bindings(conn, space, epoch, approval, is_update, task_label_ids)

@@ -94,22 +94,7 @@ def _dispatch_events(conn) -> int:
     return launched
 
 
-def dispatch_event_bus(conn) -> int:
-    """Match event triggers, flush due debounce batches, and fire due cron triggers."""
-    launched = _dispatch_events(conn)
-
-    batches = conn.execute(
-        """
-        select t.trigger_id, t.workflow_id, t.kind, t.max_runs_per_hour, t.concurrency_mode,
-               t.batch_event_ids as event_ids, t.batch_max_chain_depth as max_chain_depth,
-               t.batch_untrusted as untrusted, t.batch_attempts as attempts
-        from workflow_trigger t
-        where t.batch_due_at <= now()
-        order by t.batch_due_at
-        limit 25
-        for update of t skip locked
-        """
-    ).fetchall()
+def _launch_batches_and_crons(conn, launched, batches) -> int:
     for batch in batches:
         skip_reason = _check_trigger_limits(conn, batch, batch["workflow_id"])
         if skip_reason == "coalesce_active":
@@ -197,6 +182,25 @@ def dispatch_event_bus(conn) -> int:
         )
 
     return launched
+
+
+def dispatch_event_bus(conn) -> int:
+    """Match event triggers, flush due debounce batches, and fire due cron triggers."""
+    launched = _dispatch_events(conn)
+
+    batches = conn.execute(
+        """
+        select t.trigger_id, t.workflow_id, t.kind, t.max_runs_per_hour, t.concurrency_mode,
+               t.batch_event_ids as event_ids, t.batch_max_chain_depth as max_chain_depth,
+               t.batch_untrusted as untrusted, t.batch_attempts as attempts
+        from workflow_trigger t
+        where t.batch_due_at <= now()
+        order by t.batch_due_at
+        limit 25
+        for update of t skip locked
+        """
+    ).fetchall()
+    return _launch_batches_and_crons(conn, launched, batches)
 
 
 def _pass_over_events(conn) -> None:

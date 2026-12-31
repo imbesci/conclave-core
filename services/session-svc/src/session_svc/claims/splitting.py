@@ -80,6 +80,50 @@ def _fence_has_claims(tag: str, body: str) -> bool:
     return any(_TABLE_RULE_RE.match(ln) for ln in body.split("\n"))
 
 
+def _cell_header(
+    col_hdr: HeaderContext, lbl_hdr: HeaderContext, banner_hdr: HeaderContext, own_words: str, head_words: str
+) -> HeaderContext:
+    order = (
+        (col_hdr, lbl_hdr, banner_hdr)
+        if col_hdr.kinds and not col_hdr.scales
+        else (lbl_hdr, col_hdr, banner_hdr)
+    )
+    eff_hdr = next((h for h in order if h.scales or h.kinds), HeaderContext())
+    if (eff_hdr is not lbl_hdr and is_unscaled(own_words)) or (
+        eff_hdr is banner_hdr and is_unscaled(head_words)
+    ):
+        eff_hdr = replace(eff_hdr, scales=eff_hdr.scales & {-2})
+    if own_cur := lbl_hdr.currencies or col_hdr.currencies:
+        eff_hdr = replace(eff_hdr, currencies=own_cur)
+    return eff_hdr
+
+
+def _table_cells(
+    text: str, head_line: tuple[int, str], rows: list[tuple[int, str]], banner_hdr: HeaderContext
+) -> Iterable[tuple[int, int, str, str, HeaderContext | None]]:
+    at, line = head_line
+    heads = [text[a:b] for a, b in _cells(line, at)]
+    head_hdrs = [header_context(_plain(h)) for h in heads]
+    for row_at, row_line in rows:
+        cells = _cells(row_line, row_at)
+        row = text[cells[0][0] : cells[0][1]] if cells else ""
+        row_hdr = header_context(_plain(row))
+        for c, (a, b) in enumerate(cells):
+            head = heads[c] if c < len(heads) else ""
+            if b <= a:
+                continue
+            if c == 0 and len(cells) > 1:
+                label = next((text[oa:ob] for oa, ob in cells[1:] if ob > oa), "")
+                ctx = " · ".join(x for x in (_plain(label), _plain(head)) if x)
+                lbl_hdr, own_words = header_context(_plain(label)), _plain(label)
+            else:
+                ctx = " · ".join(x for x in (_plain(row), _plain(head)) if x)
+                lbl_hdr, own_words = row_hdr, _plain(row)
+            col_hdr = head_hdrs[c] if c < len(head_hdrs) else HeaderContext()
+            eff_hdr = _cell_header(col_hdr, lbl_hdr, banner_hdr, own_words, _plain(head))
+            yield a, b, "cell", ctx, eff_hdr
+
+
 def _blocks(
     text: str, *, include_fenced: bool = False
 ) -> Iterable[tuple[int, int, str, str, HeaderContext | None]]:
@@ -132,39 +176,11 @@ def _blocks(
             and _TABLE_RULE_RE.match(lines[i + 1][1])
         ):
             yield from flush()
-            heads = [text[a:b] for a, b in _cells(line, at)]
-            head_hdrs = [header_context(_plain(h)) for h in heads]
-            i += 2
-            while i < len(lines) and "|" in lines[i][1] and lines[i][1].strip():
-                cells = _cells(lines[i][1], lines[i][0])
-                row = text[cells[0][0] : cells[0][1]] if cells else ""
-                row_hdr = header_context(_plain(row))
-                for c, (a, b) in enumerate(cells):
-                    head = heads[c] if c < len(heads) else ""
-                    if b <= a:
-                        continue
-                    if c == 0 and len(cells) > 1:
-                        label = next((text[oa:ob] for oa, ob in cells[1:] if ob > oa), "")
-                        ctx = " · ".join(x for x in (_plain(label), _plain(head)) if x)
-                        lbl_hdr = header_context(_plain(label))
-                    else:
-                        ctx = " · ".join(x for x in (_plain(row), _plain(head)) if x)
-                        lbl_hdr = row_hdr
-                    col_hdr = head_hdrs[c] if c < len(head_hdrs) else HeaderContext()
-                    order = (
-                        (col_hdr, lbl_hdr, banner_hdr)
-                        if col_hdr.kinds and not col_hdr.scales
-                        else (lbl_hdr, col_hdr, banner_hdr)
-                    )
-                    eff_hdr = next((h for h in order if h.scales or h.kinds), HeaderContext())
-                    if (eff_hdr is not lbl_hdr and is_unscaled(_plain(row if c else label))) or (
-                        eff_hdr is banner_hdr and is_unscaled(_plain(head))
-                    ):
-                        eff_hdr = replace(eff_hdr, scales=eff_hdr.scales & {-2})
-                    if own_cur := lbl_hdr.currencies or col_hdr.currencies:
-                        eff_hdr = replace(eff_hdr, currencies=own_cur)
-                    yield a, b, "cell", ctx, eff_hdr
-                i += 1
+            table_end = i + 2
+            while table_end < len(lines) and "|" in lines[table_end][1] and lines[table_end][1].strip():
+                table_end += 1
+            yield from _table_cells(text, lines[i], lines[i + 2 : table_end], banner_hdr)
+            i = table_end
             banner_hdr = HeaderContext()
             continue
         if not stripped or re.fullmatch(r"[-*_=\s]{3,}", stripped):

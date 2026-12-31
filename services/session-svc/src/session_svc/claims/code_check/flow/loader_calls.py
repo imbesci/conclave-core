@@ -14,114 +14,117 @@ from session_svc.claims.code_check.syntax import _num_literal
 
 
 class LoaderAndDatabaseCalls:
+    def _is_loader_arg_blocked(self, node: ast.Call, fn_name, has_stringio_arg: bool) -> bool:
+        if self.has_exported_file or has_stringio_arg:
+            return True
+        if fn_name == "connect" and self._is_memory_connect(node) and not self._is_duckdb_connect_call(node):
+            return True
+        if any(self._is_loader_option_blocked(kw, fn_name) for kw in node.keywords):
+            return True
+        for a in node.args[1:]:
+            if isinstance(a, ast.Lambda) or (
+                isinstance(a, ast.Name) and (a.id in self.helper_fns or a.id in self.lambda_fns)
+            ):
+                self._inspect_callback(a)
+                return True
+        if fn_name in ("read_json", "read_html"):
+            src_arg = (
+                node.args[0]
+                if node.args
+                else next((kw.value for kw in node.keywords if kw.arg in ("path_or_buf", "io")), None)
+            )
+            if src_arg is None or not _is_safe_file_path_arg(src_arg, self):
+                return True
+        return fn_name in ("read_sql", "read_sql_query", "read_sql_table") and self._is_sql_read_blocked(
+            node, fn_name
+        )
+
+    def _is_loader_option_blocked(self, kw: ast.keyword, fn_name) -> bool:
+        if kw.arg in ("converters", "true_values", "false_values", "date_parser", "dialect"):
+            self._ast_has_forged_literal(kw.value)
+            return True
+        if kw.arg == "header":
+            hn = _num_literal(kw.value)
+            if isinstance(kw.value, ast.Constant) and (
+                kw.value.value is None or isinstance(kw.value.value, bool)
+            ):
+                return False
+            if hn is not None and hn == int(hn) and 0 <= int(hn) <= 50:
+                return False
+            return not (
+                isinstance(kw.value, (ast.List, ast.Tuple))
+                and all(
+                    (en := _num_literal(e)) is not None and en == int(en) and 0 <= int(en) <= 20
+                    for e in kw.value.elts
+                )
+            )
+        if kw.arg in ("names", "columns"):
+            self._record_unit_fields_in_ast(kw.value)
+            if self._ast_has_forged_literal(kw.value, allow_ident_str=True):
+                return True
+        if (
+            kw.arg == "params"
+            and fn_name not in ("read_sql", "read_sql_query")
+            and self._ast_has_forged_literal(kw.value)
+        ):
+            return True
+        if isinstance(kw.value, ast.Lambda) or (
+            isinstance(kw.value, ast.Name)
+            and (kw.value.id in self.helper_fns or kw.value.id in self.lambda_fns)
+        ):
+            self._inspect_callback(kw.value)
+            return True
+        return False
+
+    def _is_sql_read_blocked(self, node: ast.Call, fn_name) -> bool:
+        q_arg = (
+            node.args[0] if node.args else next((kw.value for kw in node.keywords if kw.arg == "sql"), None)
+        )
+        con_arg = (
+            node.args[1]
+            if len(node.args) >= 2
+            else next((kw.value for kw in node.keywords if kw.arg == "con"), None)
+        )
+        is_duck_con = con_arg is None or not self._is_safe_sqlite_conn_expr(con_arg)
+        is_inmem_duck = con_arg is not None and self._is_inmem_duckdb_expr(con_arg)
+        has_proj_ph = False
+        if fn_name != "read_sql_table":
+            if q_arg is None:
+                return True
+            sql_ok, sql_txt, has_proj_ph = _is_safe_sql_literal(
+                q_arg, flow=self, is_duckdb=is_duck_con, is_mod_duckdb=is_inmem_duck
+            )
+            if not sql_ok:
+                return True
+            if _SQL_UNIT_ALIAS_RE.search(sql_txt):
+                self.mutated_unit_fields.add("*")
+        if con_arg is None or self.eval_expr(con_arg) not in _USABLE_TAINT:
+            return True
+        params_kw = next((kw.value for kw in node.keywords if kw.arg == "params"), None)
+        if params_kw is not None:
+            if has_proj_ph and self._ast_has_forged_literal(params_kw):
+                return True
+            if not has_proj_ph and not self._is_safe_sql_filter_params(params_kw):
+                return True
+        for extra_a in node.args[2:]:
+            if self._ast_has_forged_literal(extra_a):
+                return True
+        return False
+
     def _check_loader_call(self, node: ast.Call, fn_name):
         all_call_args = [*node.args, *(kw.value for kw in node.keywords)]
         has_stringio_arg = any(self._is_stringio_expr(a) for a in all_call_args)
-
-        def _loader_arg_blocked() -> bool:
-            if self.has_exported_file or has_stringio_arg:
-                return True
-            if (
-                fn_name == "connect"
-                and self._is_memory_connect(node)
-                and not self._is_duckdb_connect_call(node)
-            ):
-                return True
-            for kw in node.keywords:
-                if kw.arg in ("converters", "true_values", "false_values", "date_parser", "dialect"):
-                    self._ast_has_forged_literal(kw.value)
-                    return True
-                if kw.arg == "header":
-                    hn = _num_literal(kw.value)
-                    if isinstance(kw.value, ast.Constant) and (
-                        kw.value.value is None or isinstance(kw.value.value, bool)
-                    ):
-                        continue
-                    if hn is not None and hn == int(hn) and 0 <= int(hn) <= 50:
-                        continue
-                    if isinstance(kw.value, (ast.List, ast.Tuple)) and all(
-                        (en := _num_literal(e)) is not None and en == int(en) and 0 <= int(en) <= 20
-                        for e in kw.value.elts
-                    ):
-                        continue
-                    return True
-                if kw.arg in ("names", "columns"):
-                    self._record_unit_fields_in_ast(kw.value)
-                    if self._ast_has_forged_literal(kw.value, allow_ident_str=True):
-                        return True
-                if (
-                    kw.arg == "params"
-                    and fn_name not in ("read_sql", "read_sql_query")
-                    and self._ast_has_forged_literal(kw.value)
-                ):
-                    return True
-                if isinstance(kw.value, ast.Lambda) or (
-                    isinstance(kw.value, ast.Name)
-                    and (kw.value.id in self.helper_fns or kw.value.id in self.lambda_fns)
-                ):
-                    self._inspect_callback(kw.value)
-                    return True
-            for a in node.args[1:]:
-                if isinstance(a, ast.Lambda) or (
-                    isinstance(a, ast.Name) and (a.id in self.helper_fns or a.id in self.lambda_fns)
-                ):
-                    self._inspect_callback(a)
-                    return True
-            if fn_name in ("read_json", "read_html"):
-                src_arg = (
-                    node.args[0]
-                    if node.args
-                    else next((kw.value for kw in node.keywords if kw.arg in ("path_or_buf", "io")), None)
-                )
-                if src_arg is None or not _is_safe_file_path_arg(src_arg, self):
-                    return True
-            if fn_name in ("read_sql", "read_sql_query", "read_sql_table"):
-                q_arg = (
-                    node.args[0]
-                    if node.args
-                    else next((kw.value for kw in node.keywords if kw.arg == "sql"), None)
-                )
-                con_arg = (
-                    node.args[1]
-                    if len(node.args) >= 2
-                    else next((kw.value for kw in node.keywords if kw.arg == "con"), None)
-                )
-                is_duck_con = con_arg is None or not self._is_safe_sqlite_conn_expr(con_arg)
-                is_inmem_duck = con_arg is not None and self._is_inmem_duckdb_expr(con_arg)
-                has_proj_ph = False
-                if fn_name != "read_sql_table":
-                    if q_arg is None:
-                        return True
-                    sql_ok, sql_txt, has_proj_ph = _is_safe_sql_literal(
-                        q_arg, flow=self, is_duckdb=is_duck_con, is_mod_duckdb=is_inmem_duck
-                    )
-                    if not sql_ok:
-                        return True
-                    if _SQL_UNIT_ALIAS_RE.search(sql_txt):
-                        self.mutated_unit_fields.add("*")
-                if con_arg is None or self.eval_expr(con_arg) not in _USABLE_TAINT:
-                    return True
-                params_kw = next((kw.value for kw in node.keywords if kw.arg == "params"), None)
-                if params_kw is not None:
-                    if has_proj_ph and self._ast_has_forged_literal(params_kw):
-                        return True
-                    if not has_proj_ph and not self._is_safe_sql_filter_params(params_kw):
-                        return True
-                for extra_a in node.args[2:]:
-                    if self._ast_has_forged_literal(extra_a):
-                        return True
-            return False
 
         if isinstance(node.func, ast.Name):
             if fn_name in self.trusted_loader_fns or (
                 fn_name in ("open", "load") and fn_name not in self.assigned and fn_name not in self.imported
             ):
-                return "none" if _loader_arg_blocked() else "data"
+                return "none" if self._is_loader_arg_blocked(node, fn_name, has_stringio_arg) else "data"
         elif isinstance(node.func, ast.Attribute):
             if isinstance(node.func.value, ast.Name) and node.func.value.id in self.trusted_mod_aliases:
                 mod = self.trusted_mod_aliases[node.func.value.id]
                 if fn_name in _TRUSTED_LOADER_MODULES.get(mod, ()):
-                    return "none" if _loader_arg_blocked() else "data"
+                    return "none" if self._is_loader_arg_blocked(node, fn_name, has_stringio_arg) else "data"
             if fn_name in ("read_text", "read_bytes", "open") and self._is_path_expr(node.func.value):
                 return "none" if self.has_exported_file else "data"
 

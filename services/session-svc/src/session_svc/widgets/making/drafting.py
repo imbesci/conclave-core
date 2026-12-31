@@ -17,35 +17,7 @@ from session_svc.widgets.making.field_checks import (
 from session_svc.widgets.spec import WidgetQuery, WidgetSpec
 
 
-def draft_from(evidence: dict[str, Any], read_at: datetime) -> dict[str, Any]:
-    """The widget that asks a warehouse question again. ``notes`` say where it differs from what the answer was about."""
-    asked = dict(evidence["query"])
-    notes: list[str] = []
-    today = read_at.astimezone(UTC).date()
-    on = _date(asked.pop("as_of")) if asked.get("as_of") else today
-    if on < today:
-        notes.append(
-            f"The answer was about {on.isoformat()}. This shows the latest figures, and keeps up with them."
-        )
-
-    since, until = asked.pop("start_date", None), asked.pop("end_date", None)
-    if asked.get("series_by"):
-        end = _date(until) if until else today
-        asked["last_days"] = min(max((end - _date(since)).days, 1), 1100) if since else 365
-        if since and end < today:
-            notes.append(
-                f"The answer covered {since} to {until}. This covers the same length of time up to today."
-            )
-        elif not since:
-            notes.append("This covers the last year.")
-    if earlier := asked.pop("compare_to", None):
-        days = (on - _date(earlier)).days
-        if days < 1:
-            raise CantKeep("It compares with a later day, which a widget can't do.")
-        asked["compare_days"] = min(days, 366)
-        if days > 366:
-            notes.append("This compares with a year earlier, the furthest back a widget goes.")
-
+def _build_draft(evidence: dict[str, Any], asked, notes: list[str]) -> dict[str, Any]:
     percent: list[str] = [f"{s}_share" for s in asked.get("share_of_total", [])]
     ratios = []
     for r in asked.get("ratios", []):
@@ -119,3 +91,35 @@ def draft_from(evidence: dict[str, Any], read_at: datetime) -> dict[str, Any]:
         "refresh_minutes": 15,
         "notes": notes,
     }
+
+
+def draft_from(evidence: dict[str, Any], read_at: datetime) -> dict[str, Any]:
+    """The widget that asks a warehouse question again. ``notes`` say where it differs from what the answer was about."""
+    asked = dict(evidence["query"])
+    notes: list[str] = []
+    today = read_at.astimezone(UTC).date()
+    on = _date(asked.pop("as_of")) if asked.get("as_of") else today
+    if on < today:
+        notes.append(
+            f"The answer was about {on.isoformat()}. This shows the latest figures, and keeps up with them."
+        )
+
+    since, until = asked.pop("start_date", None), asked.pop("end_date", None)
+    if asked.get("series_by"):
+        end = _date(until) if until else today
+        asked["last_days"] = min(max((end - _date(since)).days, 1), 1100) if since else 365
+        if since and end < today:
+            notes.append(
+                f"The answer covered {since} to {until}. This covers the same length of time up to today."
+            )
+        elif not since:
+            notes.append("This covers the last year.")
+    if earlier := asked.pop("compare_to", None):
+        days = (on - _date(earlier)).days
+        if days < 1:
+            raise CantKeep("It compares with a later day, which a widget can't do.")
+        asked["compare_days"] = min(days, 366)
+        if days > 366:
+            notes.append("This compares with a year earlier, the furthest back a widget goes.")
+
+    return _build_draft(evidence, asked, notes)

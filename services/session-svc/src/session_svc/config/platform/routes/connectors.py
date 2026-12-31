@@ -27,6 +27,54 @@ from session_svc.config.secrets.store import drop_secret, load_secret
 from session_svc.config.tool_policy import _NEVER_REPLAY_SAFE
 
 
+def _check_access_change(body: ConnectorIn, conn, sid, clean_url, eff_auth_type, prev) -> None:
+    if prev:
+        origin_changed = bool(prev.get("url")) and connector_url_origin(prev["url"]) != connector_url_origin(
+            clean_url
+        )
+        auth_left_bearer = prev.get("auth_type") == "bearer_secret" and eff_auth_type != "bearer_secret"
+        auth_left_user_oauth = prev.get("auth_type") == "user_oauth" and eff_auth_type != "user_oauth"
+        if origin_changed or auth_left_bearer:
+            deleted = drop_secret(conn, "connector", connector_id=sid)
+            if deleted:
+                conn.execute(
+                    """
+                            insert into audit_event (stream, record_id, op, record)
+                            values ('connector_secret', %s, 'revoke_on_repoint', %s)
+                            """,
+                    (
+                        sid,
+                        json.dumps(
+                            {
+                                "server_id": sid,
+                                "actor": body.actor,
+                                "reason": "origin_changed" if origin_changed else "auth_type_changed",
+                            }
+                        ),
+                    ),
+                )
+        if origin_changed or auth_left_user_oauth:
+            deleted_users = drop_secret(conn, "connector_user", connector_id=sid)
+            if deleted_users:
+                conn.execute(
+                    """
+                            insert into audit_event (stream, record_id, op, record)
+                            values ('connector_user_secret', %s, 'revoke_on_repoint', %s)
+                            """,
+                    (
+                        sid,
+                        json.dumps(
+                            {
+                                "server_id": sid,
+                                "actor": body.actor,
+                                "revoked_count": len(deleted_users),
+                                "reason": "origin_changed" if origin_changed else "auth_type_changed",
+                            }
+                        ),
+                    ),
+                )
+
+
 def _check_connector_access(body: ConnectorIn, conn, sid, clean_url, eff_auth_type, prev):
     if body.label_groups is not None:
         clean_label_groups = sorted({g.strip() for g in body.label_groups if g and g.strip()})
@@ -85,51 +133,7 @@ def _check_connector_access(body: ConnectorIn, conn, sid, clean_url, eff_auth_ty
         missing_g = sorted(set(clean_label_groups) - known_g)
         if missing_g:
             raise HTTPException(400, "unknown group in label_groups")
-    if prev:
-        origin_changed = bool(prev.get("url")) and connector_url_origin(prev["url"]) != connector_url_origin(
-            clean_url
-        )
-        auth_left_bearer = prev.get("auth_type") == "bearer_secret" and eff_auth_type != "bearer_secret"
-        auth_left_user_oauth = prev.get("auth_type") == "user_oauth" and eff_auth_type != "user_oauth"
-        if origin_changed or auth_left_bearer:
-            deleted = drop_secret(conn, "connector", connector_id=sid)
-            if deleted:
-                conn.execute(
-                    """
-                            insert into audit_event (stream, record_id, op, record)
-                            values ('connector_secret', %s, 'revoke_on_repoint', %s)
-                            """,
-                    (
-                        sid,
-                        json.dumps(
-                            {
-                                "server_id": sid,
-                                "actor": body.actor,
-                                "reason": "origin_changed" if origin_changed else "auth_type_changed",
-                            }
-                        ),
-                    ),
-                )
-        if origin_changed or auth_left_user_oauth:
-            deleted_users = drop_secret(conn, "connector_user", connector_id=sid)
-            if deleted_users:
-                conn.execute(
-                    """
-                            insert into audit_event (stream, record_id, op, record)
-                            values ('connector_user_secret', %s, 'revoke_on_repoint', %s)
-                            """,
-                    (
-                        sid,
-                        json.dumps(
-                            {
-                                "server_id": sid,
-                                "actor": body.actor,
-                                "revoked_count": len(deleted_users),
-                                "reason": "origin_changed" if origin_changed else "auth_type_changed",
-                            }
-                        ),
-                    ),
-                )
+    _check_access_change(body, conn, sid, clean_url, eff_auth_type, prev)
     return clean_label_groups, eff_is_public, clean_ro_tools
 
 
@@ -217,136 +221,128 @@ def _save_connector(
     return row
 
 
-def add_connectors_routes(router: APIRouter, db: Database) -> None:
-    @router.get("/v1/connectors")
-    def list_connectors(_=ServiceCaller) -> list[dict]:
-        with db.tx() as conn:
-            return _select_connectors_with_secret_meta(conn)
-
-    @router.post("/v1/connectors")
-    def upsert_connector(body: ConnectorIn, caller: ServiceIdentity = EdgeOrCoreCaller) -> dict:
-        sid = body.server_id.strip().lower()
-        if not is_valid_server_id(sid):
-            raise HTTPException(
-                400,
-                f"invalid server_id {body.server_id!r}: use 2-24 lowercase letters, digits, '-' or '_' (no '__'), and avoid built-in namespaces",
-            )
-        clean_url = validate_connector_url(body.url)
-        if body.auth_type is not None:
-            eff_auth_type = body.auth_type
-        else:
-            host = (urlparse(clean_url).hostname or "").strip().lower().rstrip(".") if clean_url else ""
-            eff_auth_type = (
-                "broker_jwt" if (sid in _BUILTIN_MCP_SERVERS or is_cluster_internal_host(host)) else "none"
-            )
-        clean_replay: list[str] = []
-        for raw_t in body.replay_safe_tools:
-            t = raw_t.strip()
-            if not t:
-                continue
-            full_t = t if "." in t else f"{sid}.{t}"
-            if full_t.startswith("actions.") or full_t in _NEVER_REPLAY_SAFE or sid == "actions":
-                raise HTTPException(400, f"tool {t!r} cannot be marked replay_safe")
-            if full_t not in clean_replay:
-                clean_replay.append(full_t)
-        with db.tx() as conn:
-            if not _is_internal_system_caller(caller, body.actor):
-                require_permission(conn, body.actor, "connectors.manage")
-            prev = conn.execute(
-                """select url, auth_type, label_groups, is_public_data, read_only_tools
-                   from connector_config where server_id = %s for update""",
-                (sid,),
-            ).fetchone()
-            if (
-                not _is_internal_system_caller(caller, body.actor)
-                and sid not in _BUILTIN_MCP_SERVERS
-                and (prev is None or body.enabled is not False)
-            ):
-                from session_svc.features.evaluation import is_feature_enabled
-
-                if not is_feature_enabled(conn, "custom_connectors", body.actor):
-                    raise HTTPException(403, "Custom MCP connectors are disabled by feature flag policy.")
-            clean_label_groups, eff_is_public, clean_ro_tools = _check_connector_access(
-                body, conn, sid, clean_url, eff_auth_type, prev
-            )
-            row = _save_connector(
-                body,
-                conn,
-                sid,
-                clean_url,
-                eff_auth_type,
-                clean_replay,
-                clean_label_groups,
-                eff_is_public,
-                clean_ro_tools,
-            )
-        return row
-
-    @router.delete("/v1/connectors/{server_id}")
-    def delete_connector(server_id: str, actor: str, _=EdgeOrCoreCaller) -> dict:
-        if server_id in _BUILTIN_MCP_SERVERS:
-            raise HTTPException(
-                400,
-                f"built-in connector {server_id!r} cannot be deleted; disable it instead",
-            )
-        with db.tx() as conn:
-            require_permission(conn, actor, "connectors.manage")
-            cur = conn.execute(
-                "delete from connector_config where server_id = %s returning server_id", (server_id,)
-            ).fetchone()
-            if not cur:
-                raise HTTPException(404, f"unknown connector {server_id!r}")
-        return {"deleted": True, "server_id": server_id}
-
-    @router.post("/v1/connectors/{server_id}/refresh")
-    def refresh_connector_catalog(server_id: str, body: ConnectorRefreshIn, _=EdgeOrCoreCaller) -> dict:
-        """Probe the connector's MCP endpoint via a pinned IP, refresh its cached tool catalog, and bump catalog_version."""
-        with db.tx() as conn:
+def _upsert_connector(body: ConnectorIn, caller: ServiceIdentity, db: Database) -> dict:
+    sid = body.server_id.strip().lower()
+    if not is_valid_server_id(sid):
+        raise HTTPException(
+            400,
+            f"invalid server_id {body.server_id!r}: use 2-24 lowercase letters, digits, '-' or '_' (no '__'), and avoid built-in namespaces",
+        )
+    clean_url = validate_connector_url(body.url)
+    if body.auth_type is not None:
+        eff_auth_type = body.auth_type
+    else:
+        host = (urlparse(clean_url).hostname or "").strip().lower().rstrip(".") if clean_url else ""
+        eff_auth_type = (
+            "broker_jwt" if (sid in _BUILTIN_MCP_SERVERS or is_cluster_internal_host(host)) else "none"
+        )
+    clean_replay: list[str] = []
+    for raw_t in body.replay_safe_tools:
+        t = raw_t.strip()
+        if not t:
+            continue
+        full_t = t if "." in t else f"{sid}.{t}"
+        if full_t.startswith("actions.") or full_t in _NEVER_REPLAY_SAFE or sid == "actions":
+            raise HTTPException(400, f"tool {t!r} cannot be marked replay_safe")
+        if full_t not in clean_replay:
+            clean_replay.append(full_t)
+    with db.tx() as conn:
+        if not _is_internal_system_caller(caller, body.actor):
             require_permission(conn, body.actor, "connectors.manage")
-            if server_id not in _BUILTIN_MCP_SERVERS:
-                from session_svc.features.evaluation import is_feature_enabled
+        prev = conn.execute(
+            """select url, auth_type, label_groups, is_public_data, read_only_tools
+                   from connector_config where server_id = %s for update""",
+            (sid,),
+        ).fetchone()
+        if (
+            not _is_internal_system_caller(caller, body.actor)
+            and sid not in _BUILTIN_MCP_SERVERS
+            and (prev is None or body.enabled is not False)
+        ):
+            from session_svc.features.evaluation import is_feature_enabled
 
-                if not is_feature_enabled(conn, "custom_connectors", body.actor):
-                    raise HTTPException(403, "Custom MCP connectors are disabled by feature flag policy.")
-            cc = conn.execute("select * from connector_config where server_id = %s", (server_id,)).fetchone()
-            if not cc:
-                raise HTTPException(404, f"unknown connector {server_id!r}")
-            url = (cc.get("url") or "").strip()
-            if not url:
-                raise HTTPException(400, f"connector {server_id!r} has no endpoint URL configured")
-            url = validate_connector_url(url, resolve_dns=False)
-            auth_header: str | None = None
-            if cc.get("auth_type") == "bearer_secret":
-                sec = load_secret(conn, "connector", connector_id=server_id)
-                if not sec:
-                    raise HTTPException(
-                        400,
-                        f"connector {server_id!r} uses bearer_secret authentication but no secret is stored",
-                    )
-                auth_header = f"Bearer {decrypt_connector_secret(server_id, sec['ciphertext'], sec['nonce'])}"
-            timeout_seconds = int(cc.get("timeout_seconds") or 30)
+            if not is_feature_enabled(conn, "custom_connectors", body.actor):
+                raise HTTPException(403, "Custom MCP connectors are disabled by feature flag policy.")
+        clean_label_groups, eff_is_public, clean_ro_tools = _check_connector_access(
+            body, conn, sid, clean_url, eff_auth_type, prev
+        )
+        row = _save_connector(
+            body,
+            conn,
+            sid,
+            clean_url,
+            eff_auth_type,
+            clean_replay,
+            clean_label_groups,
+            eff_is_public,
+            clean_ro_tools,
+        )
+    return row
 
-        _host, _port, ips = resolve_connector_ips(url)
-        try:
-            tools = _probe_mcp_tools(
-                url,
-                pinned_ip=ips[0],
-                auth_header=auth_header,
-                timeout_seconds=timeout_seconds,
-            )
-            error_text = ""
-        except (httpx.HTTPError, ValueError, TypeError, TimeoutError, OSError) as exc:
-            tools = None
-            error_text = (
-                str(exc)[:240]
-                if isinstance(exc, (ValueError, TypeError, TimeoutError))
-                else f"MCP probe error ({type(exc).__name__})"
-            )
 
-        with db.tx() as conn:
-            if tools is not None:
-                row = conn.execute(
-                    """
+def _delete_connector(server_id: str, actor: str, db: Database) -> dict:
+    if server_id in _BUILTIN_MCP_SERVERS:
+        raise HTTPException(
+            400,
+            f"built-in connector {server_id!r} cannot be deleted; disable it instead",
+        )
+    with db.tx() as conn:
+        require_permission(conn, actor, "connectors.manage")
+        cur = conn.execute(
+            "delete from connector_config where server_id = %s returning server_id", (server_id,)
+        ).fetchone()
+        if not cur:
+            raise HTTPException(404, f"unknown connector {server_id!r}")
+    return {"deleted": True, "server_id": server_id}
+
+
+def _refresh_connector_catalog(server_id: str, body: ConnectorRefreshIn, db: Database) -> dict:
+    with db.tx() as conn:
+        require_permission(conn, body.actor, "connectors.manage")
+        if server_id not in _BUILTIN_MCP_SERVERS:
+            from session_svc.features.evaluation import is_feature_enabled
+
+            if not is_feature_enabled(conn, "custom_connectors", body.actor):
+                raise HTTPException(403, "Custom MCP connectors are disabled by feature flag policy.")
+        cc = conn.execute("select * from connector_config where server_id = %s", (server_id,)).fetchone()
+        if not cc:
+            raise HTTPException(404, f"unknown connector {server_id!r}")
+        url = (cc.get("url") or "").strip()
+        if not url:
+            raise HTTPException(400, f"connector {server_id!r} has no endpoint URL configured")
+        url = validate_connector_url(url, resolve_dns=False)
+        auth_header: str | None = None
+        if cc.get("auth_type") == "bearer_secret":
+            sec = load_secret(conn, "connector", connector_id=server_id)
+            if not sec:
+                raise HTTPException(
+                    400,
+                    f"connector {server_id!r} uses bearer_secret authentication but no secret is stored",
+                )
+            auth_header = f"Bearer {decrypt_connector_secret(server_id, sec['ciphertext'], sec['nonce'])}"
+        timeout_seconds = int(cc.get("timeout_seconds") or 30)
+
+    _host, _port, ips = resolve_connector_ips(url)
+    try:
+        tools = _probe_mcp_tools(
+            url,
+            pinned_ip=ips[0],
+            auth_header=auth_header,
+            timeout_seconds=timeout_seconds,
+        )
+        error_text = ""
+    except (httpx.HTTPError, ValueError, TypeError, TimeoutError, OSError) as exc:
+        tools = None
+        error_text = (
+            str(exc)[:240]
+            if isinstance(exc, (ValueError, TypeError, TimeoutError))
+            else f"MCP probe error ({type(exc).__name__})"
+        )
+
+    with db.tx() as conn:
+        if tools is not None:
+            row = conn.execute(
+                """
                     update connector_config
                     set catalog_tools = %s::jsonb,
                         catalog_version = catalog_version + 1,
@@ -356,35 +352,55 @@ def add_connectors_routes(router: APIRouter, db: Database) -> None:
                     where server_id = %s
                     returning server_id, catalog_version, catalog_tools, catalog_synced_at, catalog_error
                     """,
-                    (json.dumps(tools), server_id),
-                ).fetchone()
-                if not row:
-                    raise HTTPException(404, f"connector {server_id!r} was deleted during refresh")
-                return {
-                    "ok": True,
-                    "server_id": row["server_id"],
-                    "catalog_version": row["catalog_version"],
-                    "tools": row["catalog_tools"],
-                    "catalog_synced_at": row["catalog_synced_at"],
-                    "error": "",
-                }
-            row = conn.execute(
-                """
+                (json.dumps(tools), server_id),
+            ).fetchone()
+            if not row:
+                raise HTTPException(404, f"connector {server_id!r} was deleted during refresh")
+            return {
+                "ok": True,
+                "server_id": row["server_id"],
+                "catalog_version": row["catalog_version"],
+                "tools": row["catalog_tools"],
+                "catalog_synced_at": row["catalog_synced_at"],
+                "error": "",
+            }
+        row = conn.execute(
+            """
                 update connector_config
                 set catalog_error = %s,
                     updated_at = now()
                 where server_id = %s
                 returning server_id, catalog_version, catalog_tools, catalog_synced_at, catalog_error
                 """,
-                (error_text, server_id),
-            ).fetchone()
-            if not row:
-                raise HTTPException(404, f"connector {server_id!r} was deleted during refresh")
-            return {
-                "ok": False,
-                "server_id": row["server_id"],
-                "catalog_version": row["catalog_version"],
-                "tools": row["catalog_tools"] or [],
-                "catalog_synced_at": row["catalog_synced_at"],
-                "error": error_text,
-            }
+            (error_text, server_id),
+        ).fetchone()
+        if not row:
+            raise HTTPException(404, f"connector {server_id!r} was deleted during refresh")
+        return {
+            "ok": False,
+            "server_id": row["server_id"],
+            "catalog_version": row["catalog_version"],
+            "tools": row["catalog_tools"] or [],
+            "catalog_synced_at": row["catalog_synced_at"],
+            "error": error_text,
+        }
+
+
+def add_connectors_routes(router: APIRouter, db: Database) -> None:
+    @router.get("/v1/connectors")
+    def list_connectors(_=ServiceCaller) -> list[dict]:
+        with db.tx() as conn:
+            return _select_connectors_with_secret_meta(conn)
+
+    @router.post("/v1/connectors")
+    def upsert_connector(body: ConnectorIn, caller: ServiceIdentity = EdgeOrCoreCaller) -> dict:
+        return _upsert_connector(body, caller, db)
+
+    @router.delete("/v1/connectors/{server_id}")
+    def delete_connector(server_id: str, actor: str, _=EdgeOrCoreCaller) -> dict:
+        return _delete_connector(server_id, actor, db)
+
+    @router.post("/v1/connectors/{server_id}/refresh")
+    def refresh_connector_catalog(server_id: str, body: ConnectorRefreshIn, _=EdgeOrCoreCaller) -> dict:
+        """Probe the connector's MCP endpoint via a pinned IP, refresh its cached tool catalog, and bump catalog_version."""
+        return _refresh_connector_catalog(server_id, body, db)

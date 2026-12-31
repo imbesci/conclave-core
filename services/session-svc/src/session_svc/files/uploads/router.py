@@ -14,7 +14,7 @@ How a file's text is read and stored is in ``files.text``; how agents search and
 from __future__ import annotations
 
 import json
-from typing import Literal
+from typing import Literal, NamedTuple
 
 from conclave_labels import label_set_readable
 from conclave_service import EdgeOrCoreCaller, new_id
@@ -114,6 +114,85 @@ def _classify_upload(space_id: str, body: SpaceUploadIn, conn, filename, space, 
     return sha, text_hash, label_ids
 
 
+class _StoredUpload(NamedTuple):
+    artifact_id: str
+    epoch: int
+    name: str
+    sha: str
+    label_ids: list[int]
+    render_mode: str
+    mime_type: str
+
+
+def _announce_upload(space_id: str, body: SpaceUploadIn, conn, stored: _StoredUpload) -> dict:
+    state = store_text(
+        conn,
+        {
+            "artifact_id": stored.artifact_id,
+            "space_id": space_id,
+            "epoch": stored.epoch,
+            "label_ids": stored.label_ids,
+            "kind": body.kind,
+            "uploaded_by": body.uploaded_by,
+        },
+        [c.model_dump() for c in body.chunks],
+        pending=body.text_pending,
+        notice=body.notice,
+    )
+    message_id: str | None = None
+    if body.post_message:
+        message_id = new_id("msg")
+        att = {
+            "artifact_id": stored.artifact_id,
+            "series_id": stored.artifact_id,
+            "version": 1,
+            "name": stored.name,
+            "title": stored.name,
+            "kind": body.kind,
+            "render_mode": stored.render_mode,
+            "mime_type": stored.mime_type,
+            "size_bytes": body.size_bytes,
+            "page_count": body.page_count,
+            "chunk_count": len(body.chunks),
+            "meta": body.meta,
+        }
+        msg_body = {
+            "text": (body.caption or "").strip() or f"Shared {stored.name}",
+            "attachments": [att],
+        }
+        conn.execute(
+            """
+                    insert into message (message_id, space_id, epoch, author, kind, body, label_ids)
+                    values (%s, %s, %s, %s, 'chat', %s, %s)
+                    """,
+            (message_id, space_id, stored.epoch, body.uploaded_by, json.dumps(msg_body), stored.label_ids),
+        )
+    hub.publish_space_event(space_id, "upload", epoch=stored.epoch, conn=conn)
+    return {
+        "artifact_id": stored.artifact_id,
+        "series_id": stored.artifact_id,
+        "version": 1,
+        "space_id": space_id,
+        "epoch": stored.epoch,
+        "name": stored.name,
+        "title": stored.name,
+        "kind": body.kind,
+        "render_mode": stored.render_mode,
+        "mime_type": stored.mime_type,
+        "content_sha256": stored.sha,
+        "size_bytes": body.size_bytes,
+        "page_count": body.page_count,
+        "chunk_count": len(body.chunks),
+        "text_state": state,
+        "notice": body.notice,
+        "meta": body.meta,
+        "label_ids": stored.label_ids,
+        "uploaded_by": body.uploaded_by,
+        "message_id": message_id,
+        "already_here": False,
+    }
+
+
 def _save_upload(
     space_id: str, body: SpaceUploadIn, conn, filename, space, sha, text_hash, label_ids
 ) -> dict:
@@ -158,128 +237,163 @@ def _save_upload(
             text_hash,
         ),
     )
-    state = store_text(
-        conn,
-        {
-            "artifact_id": artifact_id,
-            "space_id": space_id,
-            "epoch": epoch,
-            "label_ids": label_ids,
-            "kind": body.kind,
-            "uploaded_by": body.uploaded_by,
-        },
-        [c.model_dump() for c in body.chunks],
-        pending=body.text_pending,
-        notice=body.notice,
-    )
-    message_id: str | None = None
-    if body.post_message:
-        message_id = new_id("msg")
-        att = {
-            "artifact_id": artifact_id,
-            "series_id": artifact_id,
-            "version": 1,
-            "name": filename,
-            "title": filename,
-            "kind": body.kind,
-            "render_mode": rmode,
-            "mime_type": mime,
-            "size_bytes": body.size_bytes,
-            "page_count": body.page_count,
-            "chunk_count": len(body.chunks),
-            "meta": body.meta,
-        }
-        msg_body = {
-            "text": (body.caption or "").strip() or f"Shared {filename}",
-            "attachments": [att],
-        }
-        conn.execute(
-            """
-                    insert into message (message_id, space_id, epoch, author, kind, body, label_ids)
-                    values (%s, %s, %s, %s, 'chat', %s, %s)
-                    """,
-            (message_id, space_id, epoch, body.uploaded_by, json.dumps(msg_body), label_ids),
+    stored = _StoredUpload(artifact_id, epoch, filename, sha, label_ids, rmode, mime)
+    return _announce_upload(space_id, body, conn, stored)
+
+
+def _member(conn, space_id: str, principal_id: str) -> dict | None:
+    return conn.execute(
+        "select joined_epoch from space_member where space_id = %s and principal_id = %s",
+        (space_id, principal_id),
+    ).fetchone()
+
+
+def _register_upload(space_id: str, body: SpaceUploadIn, db) -> dict:
+    filename = clean_name(body.name, "upload")
+    with db.tx() as conn:
+        from session_svc.access.viewer_access.rooms import room_scope
+
+        space, _min_epoch, _mine = room_scope(
+            conn, space_id, body.uploaded_by, not_member_status=403, not_member_detail="not a member"
         )
-    hub.publish_space_event(space_id, "upload", epoch=epoch, conn=conn)
-    return {
-        "artifact_id": artifact_id,
-        "series_id": artifact_id,
-        "version": 1,
-        "space_id": space_id,
-        "epoch": epoch,
-        "name": filename,
-        "title": filename,
-        "kind": body.kind,
-        "render_mode": rmode,
-        "mime_type": mime,
-        "content_sha256": sha,
-        "size_bytes": body.size_bytes,
-        "page_count": body.page_count,
-        "chunk_count": len(body.chunks),
-        "text_state": state,
-        "notice": body.notice,
-        "meta": body.meta,
-        "label_ids": label_ids,
-        "uploaded_by": body.uploaded_by,
-        "message_id": message_id,
-        "already_here": False,
-    }
+
+        idem_key = (body.idempotency_key or str(body.meta.get("import_idempotency_key") or "")).strip()
+        if idem_key:
+            body.meta["import_idempotency_key"] = idem_key
+            conn.execute(
+                "select pg_advisory_xact_lock(hashtextextended(%s, 0))",
+                (f"upload_idem:{space_id}:{idem_key}",),
+            )
+            existing_idem = conn.execute(
+                """select artifact_id, name from artifact
+                       where space_id = %s and deleted_at is null
+                         and meta->>'import_idempotency_key' = %s
+                       order by created_at limit 1""",
+                (space_id, idem_key),
+            ).fetchone()
+            if existing_idem:
+                return {
+                    "artifact_id": existing_idem["artifact_id"],
+                    "name": existing_idem["name"],
+                    "space_id": space_id,
+                    "already_here": True,
+                }
+
+        sha, text_hash, label_ids = _classify_upload(space_id, body, conn, filename, space, _mine)
+        if body.skip_known and sha:
+            known = known_files(conn, space, body.uploaded_by, [sha]).get(sha)
+            if known:
+                if label_ids:
+                    conn.execute(
+                        """update artifact
+                                  set label_ids = array(select distinct unnest(label_ids || %s::int[]) order by 1)
+                                where artifact_id = %s""",
+                        (label_ids, known["artifact_id"]),
+                    )
+                return {**known, "space_id": space_id, "already_here": True}
+        return _save_upload(space_id, body, conn, filename, space, sha, text_hash, label_ids)
+
+
+def _list_files(
+    space_id: str,
+    viewer: str,
+    q: str,
+    state: Literal["", "waiting", "reading", "ready", "no_text", "failed"],
+    usable: bool,
+    limit: int,
+    offset: int,
+    db,
+) -> dict:
+    limit, offset = max(1, min(limit, MAX_FILES_LISTED)), max(0, min(offset, 1_000_000))
+    with db.tx() as conn:
+        from session_svc.access.viewer_access.rooms import room_scope
+
+        space, floor, mine = room_scope(conn, space_id, viewer)
+        if usable:
+            floor = max(floor, _room_file_min_epoch(conn, space))
+        readable = sorted(mine)
+        seen = """
+                from artifact a left join file_text f using (artifact_id)
+                where a.space_id = %(space)s and a.uploaded_by is not null and a.inline_content is null
+                  and a.deleted_at is null
+                  and (a.classification_state = 'ready' or a.uploaded_by = %(viewer)s)
+                  and a.epoch >= %(floor)s and a.label_ids <@ %(readable)s::int[]
+            """
+        args = {
+            "space": space_id,
+            "viewer": viewer,
+            "floor": floor,
+            "readable": readable,
+            "state": state,
+            "limit": limit,
+            "offset": offset,
+            "q": f"%{_escape_ilike(q.strip()[:200].replace(chr(0), ''))}%",
+        }
+        counts = {
+            r["state"]: r["n"]
+            for r in conn.execute(
+                f"select coalesce(f.state, 'ready') as state, count(*)::int as n {seen} group by 1", args
+            ).fetchall()
+        }
+        rows = conn.execute(
+            f"""
+                select a.artifact_id, a.name, a.kind, a.size_bytes, a.page_count, a.uploaded_by, a.created_at, a.version,
+                       coalesce(f.state, 'ready') as text_state, coalesce(f.error, '') as error,
+                       coalesce(f.notice, '') as notice, coalesce(f.pages_read, 0) as pages_read
+                {seen} and (%(state)s = '' or coalesce(f.state, 'ready') = %(state)s) and a.name ilike %(q)s escape '\'
+                order by a.created_at desc, a.artifact_id limit %(limit)s offset %(offset)s
+                """,
+            args,
+        ).fetchall()
+        return {"files": rows, "counts": counts, "total": sum(counts.values())}
+
+
+def _get_upload_preview(
+    space_id: str, artifact_id: str, viewer: str, page: int | None, db, _space_fn
+) -> dict:
+    with db.tx() as conn:
+        art = readable_file(conn, _space_fn(conn, space_id, for_update=False), artifact_id, viewer)
+        start_ord = 0
+        if page is not None and page >= 1:
+            first_row = conn.execute(
+                "select min(ord) as min_ord from space_file_chunk where artifact_id = %s and page >= %s",
+                (artifact_id, page),
+            ).fetchone()
+            start_ord = max(0, int(first_row["min_ord"]) - 2) if first_row["min_ord"] is not None else 0
+        chunks = conn.execute(
+            """
+                select chunk_id, page, ord, heading, text
+                from space_file_chunk
+                where artifact_id = %s and ord >= %s
+                order by ord
+                limit 80
+                """,
+            (artifact_id, start_ord),
+        ).fetchall()
+        status = text_status(conn, artifact_id)
+        return {
+            "artifact_id": art["artifact_id"],
+            "space_id": art["space_id"],
+            "epoch": art["epoch"],
+            "name": art["name"],
+            "kind": art["kind"],
+            "size_bytes": art["size_bytes"],
+            "page_count": art.get("page_count"),
+            "uploaded_by": art.get("uploaded_by"),
+            "meta": art.get("meta") or {},
+            "created_at": art["created_at"],
+            "text_state": status["state"],
+            "notice": status["error"] or status["notice"],
+            "chunks": chunks,
+        }
 
 
 def build_uploads_router(db, _space_fn) -> APIRouter:
     router = APIRouter()
 
-    def _member(conn, space_id: str, principal_id: str) -> dict | None:
-        return conn.execute(
-            "select joined_epoch from space_member where space_id = %s and principal_id = %s",
-            (space_id, principal_id),
-        ).fetchone()
-
     @router.post("/v1/spaces/{space_id}/uploads", status_code=201)
     def register_upload(space_id: str, body: SpaceUploadIn, _=EdgeOrCoreCaller) -> dict:
-        filename = clean_name(body.name, "upload")
-        with db.tx() as conn:
-            from session_svc.access.viewer_access.rooms import room_scope
-
-            space, _min_epoch, _mine = room_scope(
-                conn, space_id, body.uploaded_by, not_member_status=403, not_member_detail="not a member"
-            )
-
-            idem_key = (body.idempotency_key or str(body.meta.get("import_idempotency_key") or "")).strip()
-            if idem_key:
-                body.meta["import_idempotency_key"] = idem_key
-                conn.execute(
-                    "select pg_advisory_xact_lock(hashtextextended(%s, 0))",
-                    (f"upload_idem:{space_id}:{idem_key}",),
-                )
-                existing_idem = conn.execute(
-                    """select artifact_id, name from artifact
-                       where space_id = %s and deleted_at is null
-                         and meta->>'import_idempotency_key' = %s
-                       order by created_at limit 1""",
-                    (space_id, idem_key),
-                ).fetchone()
-                if existing_idem:
-                    return {
-                        "artifact_id": existing_idem["artifact_id"],
-                        "name": existing_idem["name"],
-                        "space_id": space_id,
-                        "already_here": True,
-                    }
-
-            sha, text_hash, label_ids = _classify_upload(space_id, body, conn, filename, space, _mine)
-            if body.skip_known and sha:
-                known = known_files(conn, space, body.uploaded_by, [sha]).get(sha)
-                if known:
-                    if label_ids:
-                        conn.execute(
-                            """update artifact
-                                  set label_ids = array(select distinct unnest(label_ids || %s::int[]) order by 1)
-                                where artifact_id = %s""",
-                            (label_ids, known["artifact_id"]),
-                        )
-                    return {**known, "space_id": space_id, "already_here": True}
-            return _save_upload(space_id, body, conn, filename, space, sha, text_hash, label_ids)
+        return _register_upload(space_id, body, db)
 
     @router.post("/v1/spaces/{space_id}/files/known")
     def which_are_known(space_id: str, body: KnownFilesIn, _=EdgeOrCoreCaller) -> dict:
@@ -306,48 +420,7 @@ def build_uploads_router(db, _space_fn) -> APIRouter:
 
         ``usable`` leaves out files from before the newest member joined, which agents here can't read.
         """
-        limit, offset = max(1, min(limit, MAX_FILES_LISTED)), max(0, min(offset, 1_000_000))
-        with db.tx() as conn:
-            from session_svc.access.viewer_access.rooms import room_scope
-
-            space, floor, mine = room_scope(conn, space_id, viewer)
-            if usable:
-                floor = max(floor, _room_file_min_epoch(conn, space))
-            readable = sorted(mine)
-            seen = """
-                from artifact a left join file_text f using (artifact_id)
-                where a.space_id = %(space)s and a.uploaded_by is not null and a.inline_content is null
-                  and a.deleted_at is null
-                  and (a.classification_state = 'ready' or a.uploaded_by = %(viewer)s)
-                  and a.epoch >= %(floor)s and a.label_ids <@ %(readable)s::int[]
-            """
-            args = {
-                "space": space_id,
-                "viewer": viewer,
-                "floor": floor,
-                "readable": readable,
-                "state": state,
-                "limit": limit,
-                "offset": offset,
-                "q": f"%{_escape_ilike(q.strip()[:200].replace(chr(0), ''))}%",
-            }
-            counts = {
-                r["state"]: r["n"]
-                for r in conn.execute(
-                    f"select coalesce(f.state, 'ready') as state, count(*)::int as n {seen} group by 1", args
-                ).fetchall()
-            }
-            rows = conn.execute(
-                f"""
-                select a.artifact_id, a.name, a.kind, a.size_bytes, a.page_count, a.uploaded_by, a.created_at, a.version,
-                       coalesce(f.state, 'ready') as text_state, coalesce(f.error, '') as error,
-                       coalesce(f.notice, '') as notice, coalesce(f.pages_read, 0) as pages_read
-                {seen} and (%(state)s = '' or coalesce(f.state, 'ready') = %(state)s) and a.name ilike %(q)s escape '\'
-                order by a.created_at desc, a.artifact_id limit %(limit)s offset %(offset)s
-                """,
-                args,
-            ).fetchall()
-            return {"files": rows, "counts": counts, "total": sum(counts.values())}
+        return _list_files(space_id, viewer, q, state, usable, limit, offset, db)
 
     @router.get("/v1/spaces/{space_id}/uploads/{artifact_id}")
     def get_upload_preview(
@@ -357,40 +430,6 @@ def build_uploads_router(db, _space_fn) -> APIRouter:
         page: int | None = None,
         _=EdgeOrCoreCaller,
     ) -> dict:
-        with db.tx() as conn:
-            art = readable_file(conn, _space_fn(conn, space_id, for_update=False), artifact_id, viewer)
-            start_ord = 0
-            if page is not None and page >= 1:
-                first_row = conn.execute(
-                    "select min(ord) as min_ord from space_file_chunk where artifact_id = %s and page >= %s",
-                    (artifact_id, page),
-                ).fetchone()
-                start_ord = max(0, int(first_row["min_ord"]) - 2) if first_row["min_ord"] is not None else 0
-            chunks = conn.execute(
-                """
-                select chunk_id, page, ord, heading, text
-                from space_file_chunk
-                where artifact_id = %s and ord >= %s
-                order by ord
-                limit 80
-                """,
-                (artifact_id, start_ord),
-            ).fetchall()
-            status = text_status(conn, artifact_id)
-            return {
-                "artifact_id": art["artifact_id"],
-                "space_id": art["space_id"],
-                "epoch": art["epoch"],
-                "name": art["name"],
-                "kind": art["kind"],
-                "size_bytes": art["size_bytes"],
-                "page_count": art.get("page_count"),
-                "uploaded_by": art.get("uploaded_by"),
-                "meta": art.get("meta") or {},
-                "created_at": art["created_at"],
-                "text_state": status["state"],
-                "notice": status["error"] or status["notice"],
-                "chunks": chunks,
-            }
+        return _get_upload_preview(space_id, artifact_id, viewer, page, db, _space_fn)
 
     return router

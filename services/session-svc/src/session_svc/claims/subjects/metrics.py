@@ -19,6 +19,24 @@ from session_svc.claims.subjects.words import (
 )
 
 
+def _compare_measure_words(ignore: Collection[str], my_words, reach, in_range):
+    for w in my_words:
+        if (
+            len(w) <= 2
+            or w in _LIGHT
+            or w in _MOVES
+            or w in _GLUE
+            or w in _MONTHS
+            or w in ignore
+            or any(w in s for s in _STANDING)
+        ):
+            continue
+        if in_range and w in ("upper", "lower"):
+            continue
+        if w not in ("total", "operating") and _stem(w) not in reach:
+            return False
+
+
 def same_metric(
     mine: str,
     theirs: str,
@@ -55,21 +73,9 @@ def same_metric(
         or re.match(r"\s*[-–—]", after)
         or re.search(r"\d\s*[-–—]\s*\$?\d", theirs)
     )
-    for w in my_words:
-        if (
-            len(w) <= 2
-            or w in _LIGHT
-            or w in _MOVES
-            or w in _GLUE
-            or w in _MONTHS
-            or w in ignore
-            or any(w in s for s in _STANDING)
-        ):
-            continue
-        if in_range and w in ("upper", "lower"):
-            continue
-        if w not in ("total", "operating") and _stem(w) not in reach:
-            return False
+    decided = _compare_measure_words(ignore, my_words, reach, in_range)
+    if decided is not None:
+        return decided
     extra = set(their_words) & _MODIFIERS - {"total"} - set(my_words)
     if "leverage" in my_words:
         extra.discard("net")

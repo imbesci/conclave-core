@@ -159,96 +159,149 @@ def _post_message_from_channel(
     return res
 
 
+def _handle_bridge_callback(
+    provider: Literal["teams"], body: BridgeCallbackIn, db: Database, decide_approval_in_tx
+) -> dict:
+    try:
+        ts_int = int(body.timestamp)
+    except ValueError as exc:
+        raise HTTPException(401, "invalid bridge signature") from exc
+    if abs(int(time.time()) - ts_int) > 300:
+        raise HTTPException(401, "bridge webhook timestamp expired")
+
+    with db.tx() as conn:
+        binding = conn.execute(
+            "select * from channel_binding where binding_id = %s and provider = %s and deleted_at is null",
+            (body.binding_id, provider),
+        ).fetchone()
+        if not binding or not binding.get("enabled"):
+            raise HTTPException(401, "invalid bridge webhook signature")
+
+        expected_sig = sign_bridge_payload(
+            binding["signing_secret"], body.timestamp, body.raw_body.encode("utf-8")
+        )
+        if not hmac.compare_digest(expected_sig.encode("ascii"), body.signature.strip().encode("utf-8")):
+            raise HTTPException(401, "invalid bridge webhook signature")
+
+        sig_hash = hashlib.sha256(
+            f"{body.timestamp}.{body.signature.strip()}.{body.raw_body}".encode()
+        ).hexdigest()
+        if not first_time(conn, f"bridge:{binding['binding_id']}", sig_hash, keep_seconds=600):
+            raise HTTPException(401, "replayed bridge webhook callback")
+
+        from session_svc.features.evaluation import is_firm_feature_enabled
+
+        if not is_firm_feature_enabled(conn, "microsoft_teams"):
+            raise HTTPException(403, "Microsoft Teams integration is disabled by feature flag policy.")
+
+        try:
+            signed = json.loads(body.raw_body)
+        except ValueError as exc:
+            raise HTTPException(400, "invalid signed JSON payload") from exc
+        if not isinstance(signed, dict) or signed.get("binding_id") != binding["binding_id"]:
+            raise HTTPException(401, "signed payload binding_id mismatch")
+
+        ext_user_id = str(signed.get("external_user_id") or "").strip()
+        action = str(signed.get("action") or "message")
+        if action not in ("approval_decide", "message", "ask"):
+            raise HTTPException(400, "unsupported bridge action")
+
+        user_map = binding.get("allowed_external_users") or {}
+        principal_id = user_map.get(ext_user_id)
+        if not principal_id:
+            raise HTTPException(403, "external user is not mapped to an authorized Conclave principal")
+
+        confirmed = conn.execute(
+            """select 1 from channel_user_link
+                   where binding_id = %s and external_user_id = %s and principal_id = %s""",
+            (binding["binding_id"], ext_user_id, principal_id),
+        ).fetchone()
+        if not confirmed:
+            raise HTTPException(
+                403,
+                "external user link has not been self-confirmed by the mapped Conclave principal",
+            )
+
+        person = _require_active(conn, principal_id)
+        if person.get("is_service"):
+            raise HTTPException(403, "service principals cannot act via channel bridges")
+
+        space_id = binding["space_id"]
+        from session_svc.features.evaluation import is_feature_enabled
+
+        if not is_feature_enabled(conn, "microsoft_teams", principal_id, space_id=space_id):
+            raise HTTPException(403, "Microsoft Teams integration is disabled by feature flag policy.")
+        expire_wall_crossings(conn, space_id=space_id, principal_id=principal_id)
+        space = conn.execute("select * from space where space_id = %s", (space_id,)).fetchone()
+        if not space:
+            raise HTTPException(404, "unknown space")
+
+        if action == "approval_decide":
+            res = _decide_approval_from_channel(
+                provider, decide_approval_in_tx, conn, binding, signed, principal_id, space_id, space
+            )
+        else:
+            res = _post_message_from_channel(
+                provider, conn, binding, signed, action, principal_id, space_id, space
+            )
+
+    return res
+
+
+def _verify_space_channel_binding(
+    space_id: str, binding_id: str, provider: str, label_ids: str, db: Database
+) -> dict:
+    parsed_lids: list[int] = []
+    if label_ids.strip():
+        try:
+            parsed_lids = sorted({int(x.strip()) for x in label_ids.split(",") if x.strip()})
+        except ValueError as exc:
+            raise HTTPException(400, "invalid label_ids") from exc
+    with db.tx() as conn:
+        row = conn.execute(
+            """select * from channel_binding
+                   where binding_id = %s and space_id = %s and provider = %s and enabled = true and deleted_at is null""",
+            (binding_id, space_id, provider),
+        ).fetchone()
+        if not row:
+            raise HTTPException(404, "unknown or disabled channel binding for this room")
+        space = conn.execute("select * from space where space_id = %s", (space_id,)).fetchone()
+        if not space:
+            raise HTTPException(404, "unknown space")
+        from session_svc.features.evaluation import is_firm_feature_enabled
+        from session_svc.spaces.epochs import epoch_info
+
+        if not is_firm_feature_enabled(conn, "microsoft_teams"):
+            raise HTTPException(403, "Teams channel bridges are disabled by feature flag policy")
+        ep = epoch_info(conn, space_id, int(space["current_epoch"]))
+        permitted = list(ep["permitted_label_ids"]) if ep else []
+        egress_err = _check_bridge_egress(
+            conn,
+            binding=dict(row),
+            space=dict(space),
+            label_ids=parsed_lids,
+            permitted_label_ids=permitted,
+            is_approval=False,
+        )
+        if egress_err:
+            raise HTTPException(403, egress_err)
+        return {
+            "binding_id": row["binding_id"],
+            "space_id": row["space_id"],
+            "provider": row["provider"],
+            "external_channel_id": row["external_channel_id"],
+            "display_name": row["display_name"],
+            "enabled": row["enabled"],
+        }
+
+
 def add_callbacks_routes(router: APIRouter, db: Database, decide_approval_in_tx) -> None:
     @router.post("/v1/bridges/{provider}/callback")
     def handle_bridge_callback(
         provider: Literal["teams"], body: BridgeCallbackIn, _=EdgeOrCoreCaller
     ) -> dict:
         """Verify HMAC signature + replay nonce + self-confirmed mapping and execute through conclave-core."""
-        try:
-            ts_int = int(body.timestamp)
-        except ValueError as exc:
-            raise HTTPException(401, "invalid bridge signature") from exc
-        if abs(int(time.time()) - ts_int) > 300:
-            raise HTTPException(401, "bridge webhook timestamp expired")
-
-        with db.tx() as conn:
-            binding = conn.execute(
-                "select * from channel_binding where binding_id = %s and provider = %s and deleted_at is null",
-                (body.binding_id, provider),
-            ).fetchone()
-            if not binding or not binding.get("enabled"):
-                raise HTTPException(401, "invalid bridge webhook signature")
-
-            expected_sig = sign_bridge_payload(
-                binding["signing_secret"], body.timestamp, body.raw_body.encode("utf-8")
-            )
-            if not hmac.compare_digest(expected_sig.encode("ascii"), body.signature.strip().encode("utf-8")):
-                raise HTTPException(401, "invalid bridge webhook signature")
-
-            sig_hash = hashlib.sha256(
-                f"{body.timestamp}.{body.signature.strip()}.{body.raw_body}".encode()
-            ).hexdigest()
-            if not first_time(conn, f"bridge:{binding['binding_id']}", sig_hash, keep_seconds=600):
-                raise HTTPException(401, "replayed bridge webhook callback")
-
-            from session_svc.features.evaluation import is_firm_feature_enabled
-
-            if not is_firm_feature_enabled(conn, "microsoft_teams"):
-                raise HTTPException(403, "Microsoft Teams integration is disabled by feature flag policy.")
-
-            try:
-                signed = json.loads(body.raw_body)
-            except ValueError as exc:
-                raise HTTPException(400, "invalid signed JSON payload") from exc
-            if not isinstance(signed, dict) or signed.get("binding_id") != binding["binding_id"]:
-                raise HTTPException(401, "signed payload binding_id mismatch")
-
-            ext_user_id = str(signed.get("external_user_id") or "").strip()
-            action = str(signed.get("action") or "message")
-            if action not in ("approval_decide", "message", "ask"):
-                raise HTTPException(400, "unsupported bridge action")
-
-            user_map = binding.get("allowed_external_users") or {}
-            principal_id = user_map.get(ext_user_id)
-            if not principal_id:
-                raise HTTPException(403, "external user is not mapped to an authorized Conclave principal")
-
-            confirmed = conn.execute(
-                """select 1 from channel_user_link
-                   where binding_id = %s and external_user_id = %s and principal_id = %s""",
-                (binding["binding_id"], ext_user_id, principal_id),
-            ).fetchone()
-            if not confirmed:
-                raise HTTPException(
-                    403,
-                    "external user link has not been self-confirmed by the mapped Conclave principal",
-                )
-
-            person = _require_active(conn, principal_id)
-            if person.get("is_service"):
-                raise HTTPException(403, "service principals cannot act via channel bridges")
-
-            space_id = binding["space_id"]
-            from session_svc.features.evaluation import is_feature_enabled
-
-            if not is_feature_enabled(conn, "microsoft_teams", principal_id, space_id=space_id):
-                raise HTTPException(403, "Microsoft Teams integration is disabled by feature flag policy.")
-            expire_wall_crossings(conn, space_id=space_id, principal_id=principal_id)
-            space = conn.execute("select * from space where space_id = %s", (space_id,)).fetchone()
-            if not space:
-                raise HTTPException(404, "unknown space")
-
-            if action == "approval_decide":
-                res = _decide_approval_from_channel(
-                    provider, decide_approval_in_tx, conn, binding, signed, principal_id, space_id, space
-                )
-            else:
-                res = _post_message_from_channel(
-                    provider, conn, binding, signed, action, principal_id, space_id, space
-                )
-
-        return res
+        return _handle_bridge_callback(provider, body, db, decide_approval_in_tx)
 
     @router.get("/v1/spaces/{space_id}/channel-bindings/{binding_id}")
     def verify_space_channel_binding(
@@ -260,45 +313,4 @@ def add_callbacks_routes(router: APIRouter, db: Database, decide_approval_in_tx)
     ) -> dict:
         """Internal service-authenticated lookup confirming a channel binding exists, is enabled, belongs to ``space_id``,
         and satisfies all live bridge egress rules (feature switch, mapped users, creator membership, flow_allowed — H8/M-8)."""
-        parsed_lids: list[int] = []
-        if label_ids.strip():
-            try:
-                parsed_lids = sorted({int(x.strip()) for x in label_ids.split(",") if x.strip()})
-            except ValueError as exc:
-                raise HTTPException(400, "invalid label_ids") from exc
-        with db.tx() as conn:
-            row = conn.execute(
-                """select * from channel_binding
-                   where binding_id = %s and space_id = %s and provider = %s and enabled = true and deleted_at is null""",
-                (binding_id, space_id, provider),
-            ).fetchone()
-            if not row:
-                raise HTTPException(404, "unknown or disabled channel binding for this room")
-            space = conn.execute("select * from space where space_id = %s", (space_id,)).fetchone()
-            if not space:
-                raise HTTPException(404, "unknown space")
-            from session_svc.features.evaluation import is_firm_feature_enabled
-            from session_svc.spaces.epochs import epoch_info
-
-            if not is_firm_feature_enabled(conn, "microsoft_teams"):
-                raise HTTPException(403, "Teams channel bridges are disabled by feature flag policy")
-            ep = epoch_info(conn, space_id, int(space["current_epoch"]))
-            permitted = list(ep["permitted_label_ids"]) if ep else []
-            egress_err = _check_bridge_egress(
-                conn,
-                binding=dict(row),
-                space=dict(space),
-                label_ids=parsed_lids,
-                permitted_label_ids=permitted,
-                is_approval=False,
-            )
-            if egress_err:
-                raise HTTPException(403, egress_err)
-            return {
-                "binding_id": row["binding_id"],
-                "space_id": row["space_id"],
-                "provider": row["provider"],
-                "external_channel_id": row["external_channel_id"],
-                "display_name": row["display_name"],
-                "enabled": row["enabled"],
-            }
+        return _verify_space_channel_binding(space_id, binding_id, provider, label_ids, db)

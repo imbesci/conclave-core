@@ -15,6 +15,61 @@ _READABLE_ANSWER = """ans.display <> ''
                 and ans.label_ids <@ %(labels)s::int[]"""
 
 
+def _search_readable_grids(conn, ask: Ask, hits: list[Hit], readable_grids) -> None:
+    if readable_grids:
+        gids = [g["grid_id"] for g in readable_grids]
+        labels_by_grid = {g["grid_id"]: set(g["label_ids"] or []) for g in readable_grids}
+        cols_by_grid: dict[str, list[str]] = {}
+        for c in conn.execute(
+            """select grid_id, space_id, epoch, label_ids, title, question
+                   from grid_column where grid_id = any(%s) order by position""",
+            (gids,),
+        ).fetchall():
+            if ask.viewer.can_read(c["space_id"], c["epoch"], c["label_ids"]):
+                cols_by_grid.setdefault(c["grid_id"], []).append(f"{c['title']}: {c['question']}")
+                labels_by_grid[c["grid_id"]].update(c["label_ids"] or [])
+        ans_by_grid: dict[str, list[str]] = {}
+        unwanted = ask.query.unwanted_patterns()
+        words = [p for g in ask.query.name_patterns() for p in g] + unwanted
+        first = "conclave_search_name(ans.display) like any(%(unwanted)s) desc, " if unwanted else ""
+        for a in conn.execute(
+            f"""select grid_id, display, label_ids from (
+                     select c.grid_id, ans.display, r.label_ids || ans.label_ids as label_ids,
+                            row_number() over (partition by c.grid_id order by {first}r.position, c.column_id) as n
+                     from grid_cell c
+                     join grid_row r on r.row_id = c.row_id
+                     join grid_answer ans on ans.answer_id = coalesce(c.correction_id, c.answer_id)
+                     where c.grid_id = any(%(gids)s) and {_READABLE_ANSWER}
+                       {"and conclave_search_name(ans.display) like any(%(words)s)" if words else ""}
+                   ) x where n <= 30 order by grid_id, n""",
+            {**ask.params(), "gids": gids, "words": words, "unwanted": unwanted},
+        ).fetchall():
+            ans_by_grid.setdefault(a["grid_id"], []).append(a["display"])
+            labels_by_grid[a["grid_id"]].update(a["label_ids"] or [])
+        for g in readable_grids:
+            title = g["title"]
+            parts = [*cols_by_grid.get(g["grid_id"], []), *ans_by_grid.get(g["grid_id"], [])]
+            text = plain_text(" · ".join(parts))
+            if ask.query and not ask.query.in_name(f"{title} {text}"):
+                continue
+            hits.append(
+                Hit(
+                    kind="grid",
+                    id=g["grid_id"],
+                    title=title,
+                    text=text,
+                    link=f"/grids/{g['grid_id']}",
+                    space_id=g["space_id"],
+                    author_id=g["created_by"],
+                    author_name=g["author_name"],
+                    created_at=g["created_at"],
+                    rank=ask.query.rank(title, text) if ask.query else 0.0,
+                    key=(g["created_at"], "", g["grid_id"]),
+                    labels=frozenset(labels_by_grid[g["grid_id"]]),
+                )
+            )
+
+
 def _find_grids(conn, ask: Ask) -> Found:
     """Data-room review grids: title, readable questions, and readable cell answers."""
     by_time = ask.newest or not ask.query
@@ -64,58 +119,7 @@ def _find_grids(conn, ask: Ask) -> Found:
             more = None
             break
         readable_grids = [g for g in grids if ask.viewer.can_read(g["space_id"], g["epoch"], g["label_ids"])]
-        if readable_grids:
-            gids = [g["grid_id"] for g in readable_grids]
-            labels_by_grid = {g["grid_id"]: set(g["label_ids"] or []) for g in readable_grids}
-            cols_by_grid: dict[str, list[str]] = {}
-            for c in conn.execute(
-                """select grid_id, space_id, epoch, label_ids, title, question
-                   from grid_column where grid_id = any(%s) order by position""",
-                (gids,),
-            ).fetchall():
-                if ask.viewer.can_read(c["space_id"], c["epoch"], c["label_ids"]):
-                    cols_by_grid.setdefault(c["grid_id"], []).append(f"{c['title']}: {c['question']}")
-                    labels_by_grid[c["grid_id"]].update(c["label_ids"] or [])
-            ans_by_grid: dict[str, list[str]] = {}
-            unwanted = ask.query.unwanted_patterns()
-            words = [p for g in ask.query.name_patterns() for p in g] + unwanted
-            first = "conclave_search_name(ans.display) like any(%(unwanted)s) desc, " if unwanted else ""
-            for a in conn.execute(
-                f"""select grid_id, display, label_ids from (
-                     select c.grid_id, ans.display, r.label_ids || ans.label_ids as label_ids,
-                            row_number() over (partition by c.grid_id order by {first}r.position, c.column_id) as n
-                     from grid_cell c
-                     join grid_row r on r.row_id = c.row_id
-                     join grid_answer ans on ans.answer_id = coalesce(c.correction_id, c.answer_id)
-                     where c.grid_id = any(%(gids)s) and {_READABLE_ANSWER}
-                       {"and conclave_search_name(ans.display) like any(%(words)s)" if words else ""}
-                   ) x where n <= 30 order by grid_id, n""",
-                {**ask.params(), "gids": gids, "words": words, "unwanted": unwanted},
-            ).fetchall():
-                ans_by_grid.setdefault(a["grid_id"], []).append(a["display"])
-                labels_by_grid[a["grid_id"]].update(a["label_ids"] or [])
-            for g in readable_grids:
-                title = g["title"]
-                parts = [*cols_by_grid.get(g["grid_id"], []), *ans_by_grid.get(g["grid_id"], [])]
-                text = plain_text(" · ".join(parts))
-                if ask.query and not ask.query.in_name(f"{title} {text}"):
-                    continue
-                hits.append(
-                    Hit(
-                        kind="grid",
-                        id=g["grid_id"],
-                        title=title,
-                        text=text,
-                        link=f"/grids/{g['grid_id']}",
-                        space_id=g["space_id"],
-                        author_id=g["created_by"],
-                        author_name=g["author_name"],
-                        created_at=g["created_at"],
-                        rank=ask.query.rank(title, text) if ask.query else 0.0,
-                        key=(g["created_at"], "", g["grid_id"]),
-                        labels=frozenset(labels_by_grid[g["grid_id"]]),
-                    )
-                )
+        _search_readable_grids(conn, ask, hits, readable_grids)
         if len(grids) < batch_size:
             more = None
             break

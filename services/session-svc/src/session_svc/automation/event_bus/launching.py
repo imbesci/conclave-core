@@ -184,44 +184,7 @@ def _record_failed_run(
         log.exception("could not record the failed launch of workflow %s", wf["workflow_id"])
 
 
-def _launch(
-    conn,
-    workflow_id: str,
-    *,
-    trigger_id: str,
-    trigger_kind: str,
-    event_ids: list[str],
-    chain_depth: int,
-    untrusted: bool,
-    attempts: int = 0,
-) -> bool:
-    """Queue the run a trigger asks for. What cannot work (the room is archived, the owner left it) is shown as a failed
-    run. After any other error the trigger's batch tries again later, so nothing that fired is lost."""
-    from contextlib import nullcontext
-
-    from conclave_db import set_tx_trace_context
-    from conclave_telemetry import current_trace_headers, current_trace_id, with_extracted_context
-
-    from session_svc.automation.workflows.runs import launch_workflow_run
-
-    wf = conn.execute(
-        "select * from workflow_agent where workflow_id = %s and enabled = true", (workflow_id,)
-    ).fetchone()
-    if not wf:
-        return False
-    from session_svc.features.evaluation import is_feature_enabled
-
-    wf_actor = wf.get("owner_id") or wf.get("created_by") or "system"
-    if not is_feature_enabled(conn, "workflows", wf_actor, space_id=wf.get("space_id")):
-        _record_skipped_run(
-            conn,
-            wf,
-            trigger_id=trigger_id,
-            trigger_kind=trigger_kind,
-            event_ids=event_ids,
-            reason="Autonomous workflows are disabled by feature flag policy",
-        )
-        return False
+def _parent_trace(conn, event_ids: list[str]):
     parent_row = (
         conn.execute(
             """select trace_id, traceparent from domain_event
@@ -235,45 +198,92 @@ def _launch(
     parent_carrier = (
         {"traceparent": parent_row["traceparent"]} if parent_row and parent_row.get("traceparent") else None
     )
+    return parent_row, parent_carrier
+
+
+def _join_waiting_run(
+    conn,
+    trigger_id: str,
+    trigger_kind: str,
+    event_ids: list[str],
+    chain_depth: int,
+    untrusted: bool,
+    wf,
+    parent_row,
+) -> None:
+    from conclave_db import set_tx_trace_context
+
+    from session_svc.automation.workflows.runs import launch_workflow_run
+
+    if parent_row:
+        set_tx_trace_context(
+            conn,
+            trace_id=parent_row.get("trace_id"),
+            traceparent=parent_row.get("traceparent"),
+        )
+    launch_workflow_run(
+        conn,
+        wf,
+        trigger_id=trigger_id,
+        trigger_kind=trigger_kind,
+        event_ids=event_ids,
+        chain_depth=chain_depth,
+        untrusted=untrusted,
+    )
+
+
+def _record_failed_launch(
+    conn, trigger_id: str, trigger_kind: str, event_ids: list[str], wf, parent_row, exc
+) -> None:
+    from conclave_db import set_tx_trace_context
+
+    if parent_row:
+        set_tx_trace_context(
+            conn,
+            trace_id=parent_row.get("trace_id"),
+            traceparent=parent_row.get("traceparent"),
+        )
+    _record_failed_run(
+        conn,
+        wf,
+        trigger_id=trigger_id,
+        trigger_kind=trigger_kind,
+        event_ids=event_ids,
+        reason=str(exc.detail),
+    )
+
+
+def _launch_claimed_event(
+    conn,
+    workflow_id: str,
+    trigger_id: str,
+    trigger_kind: str,
+    event_ids: list[str],
+    chain_depth: int,
+    untrusted: bool,
+    attempts: int,
+    wf,
+) -> bool:
+    from contextlib import nullcontext
+
+    from conclave_db import set_tx_trace_context
+    from conclave_telemetry import current_trace_headers, current_trace_id, with_extracted_context
+
+    parent_row, parent_carrier = _parent_trace(conn, event_ids)
     try:
         with (
             with_extracted_context(parent_carrier) if parent_carrier else nullcontext(),
             conn.transaction(),
         ):
-            if parent_row:
-                set_tx_trace_context(
-                    conn,
-                    trace_id=parent_row.get("trace_id"),
-                    traceparent=parent_row.get("traceparent"),
-                )
-            launch_workflow_run(
-                conn,
-                wf,
-                trigger_id=trigger_id,
-                trigger_kind=trigger_kind,
-                event_ids=event_ids,
-                chain_depth=chain_depth,
-                untrusted=untrusted,
+            _join_waiting_run(
+                conn, trigger_id, trigger_kind, event_ids, chain_depth, untrusted, wf, parent_row
             )
         return True
     except HTTPException as exc:
         if exc.status_code < 500 and exc.status_code != 429:
             log.warning("workflow %s can't run: %s", workflow_id, exc.detail)
             with with_extracted_context(parent_carrier) if parent_carrier else nullcontext():
-                if parent_row:
-                    set_tx_trace_context(
-                        conn,
-                        trace_id=parent_row.get("trace_id"),
-                        traceparent=parent_row.get("traceparent"),
-                    )
-                _record_failed_run(
-                    conn,
-                    wf,
-                    trigger_id=trigger_id,
-                    trigger_kind=trigger_kind,
-                    event_ids=event_ids,
-                    reason=str(exc.detail),
-                )
+                _record_failed_launch(conn, trigger_id, trigger_kind, event_ids, wf, parent_row, exc)
             return False
         error: Exception = exc
     except Exception as exc:
@@ -309,6 +319,43 @@ def _launch(
     delay = min(MAX_LAUNCH_DELAY_SECONDS, 15 * 2 ** min(attempts, 10))
     _enqueue_batch(conn, trigger_id, event_ids, chain_depth, untrusted, delay, attempts=attempts + 1)
     return False
+
+
+def _launch(
+    conn,
+    workflow_id: str,
+    *,
+    trigger_id: str,
+    trigger_kind: str,
+    event_ids: list[str],
+    chain_depth: int,
+    untrusted: bool,
+    attempts: int = 0,
+) -> bool:
+    """Queue the run a trigger asks for. What cannot work (the room is archived, the owner left it) is shown as a failed
+    run. After any other error the trigger's batch tries again later, so nothing that fired is lost."""
+
+    wf = conn.execute(
+        "select * from workflow_agent where workflow_id = %s and enabled = true", (workflow_id,)
+    ).fetchone()
+    if not wf:
+        return False
+    from session_svc.features.evaluation import is_feature_enabled
+
+    wf_actor = wf.get("owner_id") or wf.get("created_by") or "system"
+    if not is_feature_enabled(conn, "workflows", wf_actor, space_id=wf.get("space_id")):
+        _record_skipped_run(
+            conn,
+            wf,
+            trigger_id=trigger_id,
+            trigger_kind=trigger_kind,
+            event_ids=event_ids,
+            reason="Autonomous workflows are disabled by feature flag policy",
+        )
+        return False
+    return _launch_claimed_event(
+        conn, workflow_id, trigger_id, trigger_kind, event_ids, chain_depth, untrusted, attempts, wf
+    )
 
 
 def _enqueue_batch(

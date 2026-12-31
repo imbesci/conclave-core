@@ -98,6 +98,39 @@ def is_connector_write_tool(cc: dict[str, Any] | None, server: str, tool: str) -
     return not (tool in safe or leaf in safe)
 
 
+def _refuse_revoked_requester(
+    conn, task: dict, tool: str, check_scope: bool, for_approval_gate: bool, is_write_connector
+):
+    requester = conn.execute(
+        "select * from principal where principal_id = %s", (task["requested_by"],)
+    ).fetchone()
+    ep_row = conn.execute(
+        "select end_reason from epoch where space_id = %s and epoch = %s",
+        (task["space_id"], task["epoch"]),
+    ).fetchone()
+    if not requester or not requester.get("active", True):
+        return "requester account is inactive"
+    if ep_row and ep_row.get("end_reason") == "revocation":
+        return "epoch ended by an entitlement change"
+    if check_scope and not any(tool_matches(p, tool) for p in (task.get("scope") or [])):
+        return f"{tool} is outside this agent's scope"
+
+    wf = workflow_for_task(conn, task)
+    if wf and wf.get("write_policy") == "read_only" and is_write_connector:
+        return "this workflow agent is configured as read-only"
+
+    if not authorize_tool(requester, tool, writes=is_write_connector):
+        allow_service_workflow_gate = (
+            for_approval_gate
+            and bool(requester.get("is_service"))
+            and is_write_connector
+            and wf is not None
+            and wf.get("write_policy") in ("propose_writes", "auto_internal")
+        )
+        if not allow_service_workflow_gate:
+            return f"{task['requested_by']} may not use {tool}"
+
+
 def check_tool_policy_allowed(
     conn,
     task: dict,
@@ -152,34 +185,9 @@ def check_tool_policy_allowed(
     ):
         return f"custom connector {server} is disabled by feature flag policy"
 
-    requester = conn.execute(
-        "select * from principal where principal_id = %s", (task["requested_by"],)
-    ).fetchone()
-    ep_row = conn.execute(
-        "select end_reason from epoch where space_id = %s and epoch = %s",
-        (task["space_id"], task["epoch"]),
-    ).fetchone()
-    if not requester or not requester.get("active", True):
-        return "requester account is inactive"
-    if ep_row and ep_row.get("end_reason") == "revocation":
-        return "epoch ended by an entitlement change"
-    if check_scope and not any(tool_matches(p, tool) for p in (task.get("scope") or [])):
-        return f"{tool} is outside this agent's scope"
-
-    wf = workflow_for_task(conn, task)
-    if wf and wf.get("write_policy") == "read_only" and is_write_connector:
-        return "this workflow agent is configured as read-only"
-
-    if not authorize_tool(requester, tool, writes=is_write_connector):
-        allow_service_workflow_gate = (
-            for_approval_gate
-            and bool(requester.get("is_service"))
-            and is_write_connector
-            and wf is not None
-            and wf.get("write_policy") in ("propose_writes", "auto_internal")
-        )
-        if not allow_service_workflow_gate:
-            return f"{task['requested_by']} may not use {tool}"
+    decided = _refuse_revoked_requester(conn, task, tool, check_scope, for_approval_gate, is_write_connector)
+    if decided is not None:
+        return decided
 
     div_id = space.get("division_id") if space else None
     cd_denial = check_platform_connector_policy(

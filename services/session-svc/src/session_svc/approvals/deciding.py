@@ -36,62 +36,9 @@ def _mention_regex(principal_id: str, display_name: str | None) -> str:
     return rf"(?:^|[^[:alnum:]_.+@-])@(?:{alt})(?![[:alnum:]_@]|[.+@-][[:alnum:]_])"
 
 
-def _decide_approval_in_tx(
-    conn, approval_id: str, principal_id: str, allow: bool, *, reason: str | None = None
+def _record_stage_approval(
+    conn, approval_id: str, principal_id: str, allow: bool, person, task, row, clean_reason
 ) -> dict:
-    from session_svc.access.viewer_access.approvals import viewer_may_read_approval
-    from session_svc.access.viewer_access.rooms import require_active_principal
-
-    person = require_active_principal(conn, principal_id)
-    meta = conn.execute(
-        """select a.task_id, t.space_id from approval a
-           join task t using (task_id) where a.approval_id = %s""",
-        (approval_id,),
-    ).fetchone()
-    if not meta:
-        raise HTTPException(404, "unknown approval")
-    expire_wall_crossings(conn, space_id=meta["space_id"], principal_id=principal_id)
-    task = conn.execute("select * from task where task_id = %s for share", (meta["task_id"],)).fetchone()
-    if not task:
-        raise HTTPException(404, "unknown approval")
-    expire_pending_approvals(conn, approval_id=approval_id)
-    row = conn.execute("select * from approval where approval_id = %s for update", (approval_id,)).fetchone()
-    if not row:
-        raise HTTPException(404, "unknown approval")
-    if row["status"] != "pending":
-        if not viewer_may_read_approval(conn, row, principal_id, person=person, include_future_stages=True):
-            raise HTTPException(403, "not authorized to decide this approval stage")
-        if row["status"] == "expired":
-            raise HTTPException(409, "approval has expired")
-        said = "approved" if allow else "declined"
-        by_them = [s["status"] for s in row.get("stages") or [] if s.get("decided_by") == principal_id]
-        if not row.get("stages") and row["approver"] == principal_id:
-            by_them = [row["status"]]
-        if said not in by_them:
-            raise HTTPException(409, f"This was already {row['status']}, so your decision was not recorded.")
-        return row
-    if task["status"] != "running":
-        raise HTTPException(409, f"cannot decide approval for task in status {task['status']!r}")
-    ok, deny_reason = can_decide_approval_stage(conn, row, principal_id)
-    if not ok:
-        raise HTTPException(403, deny_reason or "not authorized to decide this approval stage")
-    if allow:
-        require_passed_approval(conn, row, task)
-    clean_reason = reason.strip()[:1000] if isinstance(reason, str) and reason.strip() else None
-    if clean_reason:
-        from session_svc.governance.content_guard.checking import classify_and_check_room_content
-
-        sp_row = _space(conn, task["space_id"], for_update=False)
-        classify_and_check_room_content(
-            conn,
-            space=sp_row,
-            actor=principal_id,
-            texts=[clean_reason],
-            existing_label_ids=[],
-            epoch=int(task["epoch"]),
-            enforce_actor=True,
-            enforce_epoch=True,
-        )
     stages = list(row.get("stages") or [])
     idx = int(row.get("current_stage") or 0)
     if not stages:
@@ -170,3 +117,62 @@ def _decide_approval_in_tx(
         conn=conn,
     )
     return updated
+
+
+def _decide_approval_in_tx(
+    conn, approval_id: str, principal_id: str, allow: bool, *, reason: str | None = None
+) -> dict:
+    from session_svc.access.viewer_access.approvals import viewer_may_read_approval
+    from session_svc.access.viewer_access.rooms import require_active_principal
+
+    person = require_active_principal(conn, principal_id)
+    meta = conn.execute(
+        """select a.task_id, t.space_id from approval a
+           join task t using (task_id) where a.approval_id = %s""",
+        (approval_id,),
+    ).fetchone()
+    if not meta:
+        raise HTTPException(404, "unknown approval")
+    expire_wall_crossings(conn, space_id=meta["space_id"], principal_id=principal_id)
+    task = conn.execute("select * from task where task_id = %s for share", (meta["task_id"],)).fetchone()
+    if not task:
+        raise HTTPException(404, "unknown approval")
+    expire_pending_approvals(conn, approval_id=approval_id)
+    row = conn.execute("select * from approval where approval_id = %s for update", (approval_id,)).fetchone()
+    if not row:
+        raise HTTPException(404, "unknown approval")
+    if row["status"] != "pending":
+        if not viewer_may_read_approval(conn, row, principal_id, person=person, include_future_stages=True):
+            raise HTTPException(403, "not authorized to decide this approval stage")
+        if row["status"] == "expired":
+            raise HTTPException(409, "approval has expired")
+        said = "approved" if allow else "declined"
+        by_them = [s["status"] for s in row.get("stages") or [] if s.get("decided_by") == principal_id]
+        if not row.get("stages") and row["approver"] == principal_id:
+            by_them = [row["status"]]
+        if said not in by_them:
+            raise HTTPException(409, f"This was already {row['status']}, so your decision was not recorded.")
+        return row
+    if task["status"] != "running":
+        raise HTTPException(409, f"cannot decide approval for task in status {task['status']!r}")
+    ok, deny_reason = can_decide_approval_stage(conn, row, principal_id)
+    if not ok:
+        raise HTTPException(403, deny_reason or "not authorized to decide this approval stage")
+    if allow:
+        require_passed_approval(conn, row, task)
+    clean_reason = reason.strip()[:1000] if isinstance(reason, str) and reason.strip() else None
+    if clean_reason:
+        from session_svc.governance.content_guard.checking import classify_and_check_room_content
+
+        sp_row = _space(conn, task["space_id"], for_update=False)
+        classify_and_check_room_content(
+            conn,
+            space=sp_row,
+            actor=principal_id,
+            texts=[clean_reason],
+            existing_label_ids=[],
+            epoch=int(task["epoch"]),
+            enforce_actor=True,
+            enforce_epoch=True,
+        )
+    return _record_stage_approval(conn, approval_id, principal_id, allow, person, task, row, clean_reason)

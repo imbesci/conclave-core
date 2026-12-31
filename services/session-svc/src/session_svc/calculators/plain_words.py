@@ -35,65 +35,66 @@ _LOANS = {
 }
 
 
-def in_words(tree: grammar.Node) -> list[Part]:
-    out: list[Part] = []
+class _Words:
+    def __init__(self) -> None:
+        self.out: list[Part] = []
 
-    def say(*parts: Any) -> None:
+    def say(self, *parts: Any) -> None:
         for p in parts:
             if isinstance(p, tuple):
-                walk(p, 0)
-            elif isinstance(p, str) and out and isinstance(out[-1], str):
-                out[-1] += p
+                self.walk(p, 0)
+            elif isinstance(p, str) and self.out and isinstance(self.out[-1], str):
+                self.out[-1] += p
             else:
-                out.append(p)
+                self.out.append(p)
 
-    def listed(args: Iterable[grammar.Node]) -> None:
-        say("(")
+    def listed(self, args: Iterable[grammar.Node]) -> None:
+        self.say("(")
         for k, a in enumerate(args):
-            say(", " if k else "", a)
-        say(")")
+            self.say(", " if k else "", a)
+        self.say(")")
 
-    def walk(node: grammar.Node, outside: int) -> None:
+    def walk(self, node: grammar.Node, outside: int) -> None:
         kind = node[0]
         if kind == "num":
-            say(node[2])
+            self.say(node[2])
         elif kind == "bool":
-            say("yes" if node[1] else "no")
+            self.say("yes" if node[1] else "no")
         elif kind == "text":
-            say(f"“{node[1]}”")
+            self.say(f"“{node[1]}”")
         elif kind == "period":
-            say("the period’s number")
+            self.say("the period’s number")
         elif kind == "periods":
-            say("the number of periods")
+            self.say("the number of periods")
         elif kind == "name":
-            say({"name": node[1]})
+            self.say({"name": node[1]})
         elif kind == "neg":
-            say("−")
-            walk(node[1], 7)
+            self.say("−")
+            self.walk(node[1], 7)
         elif kind == "op":
             level, sign = _OPS[node[1]]
             wrap = level < outside
-            say("(" if wrap else "")
-            walk(node[2], level + (1 if level in (4, 8) else 0))
-            say(sign)
-            walk(node[3], level + (0 if node[1] in "+*" else 1))
-            say(")" if wrap else "")
+            self.say("(" if wrap else "")
+            self.walk(node[2], level + (1 if level in (4, 8) else 0))
+            self.say(sign)
+            self.walk(node[3], level + (0 if node[1] in "+*" else 1))
+            self.say(")" if wrap else "")
         else:
-            call(node[1], node[2], outside)
+            self.call(node[1], node[2], outside)
 
-    def call(fn: str, args: tuple[grammar.Node, ...], outside: int) -> None:
+    def call(self, fn: str, args: tuple[grammar.Node, ...], outside: int) -> None:
         if fn in ("and", "or"):
             level = 2 if fn == "and" else 1
-            say("(" if level < outside else "")
+            self.say("(" if level < outside else "")
             for k, a in enumerate(args):
-                say(f" {fn} " if k else "")
-                walk(a, level + 1)
-            say(")" if level < outside else "")
+                self.say(f" {fn} " if k else "")
+                self.walk(a, level + 1)
+            self.say(")" if level < outside else "")
         elif fn == "not":
-            say("not ")
-            walk(args[0], 9)
+            self.say("not ")
+            self.walk(args[0], 9)
         elif fn == "if":
-            say(
+            self.say(
                 "(" if outside else "",
                 "if ",
                 args[0],
@@ -104,47 +105,50 @@ def in_words(tree: grammar.Node) -> list[Part]:
                 ")" if outside else "",
             )
         elif fn == "prev":
-            say(args[0], " in the period before (starting from ", args[1], ")")
+            self.say(args[0], " in the period before (starting from ", args[1], ")")
         elif fn == "at":
-            walk(args[0], 9)
-            say(" in period ")
-            walk(args[1], 9)
+            self.walk(args[0], 9)
+            self.say(" in period ")
+            self.walk(args[1], 9)
         elif fn in ("first", "last"):
-            walk(args[0], 9)
-            say(f" in the {fn} period")
+            self.walk(args[0], 9)
+            self.say(f" in the {fn} period")
         elif fn == "lookup":
-            say(args[0], " for ")
-            walk(args[1], 9)
+            self.say(args[0], " for ")
+            self.walk(args[1], 9)
         elif fn == "round":
-            say("(", args[0], ") rounded")
+            self.say("(", args[0], ") rounded")
             if len(args) == 2:
-                say(" to ", args[1], " decimals")
+                self.say(" to ", args[1], " decimals")
         elif fn == "pow":
-            walk(("op", "^", *args), outside)
+            self.walk(("op", "^", *args), outside)
         elif fn == "npv":
-            say("net present value at ")
-            walk(args[0], 9)
-            say(" of ")
-            listed(args[1:])
+            self.say("net present value at ")
+            self.walk(args[0], 9)
+            self.say(" of ")
+            self.listed(args[1:])
         elif fn == "xirr":
-            say("yearly return of (", args[0], ") received on (", args[1], ")")
+            self.say("yearly return of (", args[0], ") received on (", args[1], ")")
         elif fn == "edate":
-            walk(args[0], 9)
-            say(" moved on by ", args[1], " months")
+            self.walk(args[0], 9)
+            self.say(" moved on by ", args[1], " months")
         elif fn == "yearfrac":
-            say("years from ", args[0], " to ", args[1])
+            self.say("years from ", args[0], " to ", args[1])
         elif fn in _LOANS:
             title, names = _LOANS[fn]
-            say(f"{title} (")
+            self.say(f"{title} (")
             for k, (label, a) in enumerate(zip(names, args, strict=False)):
-                say(", " if k else "", f"{label}: ", a)
-            say(")")
+                self.say(", " if k else "", f"{label}: ", a)
+            self.say(")")
         else:
-            say(f"{_LISTS[fn]} ")
-            listed(args)
+            self.say(f"{_LISTS[fn]} ")
+            self.listed(args)
 
-    walk(tree, 0)
-    return [p for p in out if p != ""]
+
+def in_words(tree: grammar.Node) -> list[Part]:
+    words = _Words()
+    words.walk(tree, 0)
+    return [p for p in words.out if p != ""]
 
 
 def plain(parts: list[Part], model: Model) -> str:

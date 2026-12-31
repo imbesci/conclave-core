@@ -10,6 +10,49 @@ from session_svc.calculators.library.text_cleaning import VALID_SCOPES
 from session_svc.features.evaluation import is_feature_enabled
 
 
+def _division_and_group_reach(
+    conn, space: dict[str, Any], requester, sp_kind, sp_id, allowed_divs: set[str], allowed_groups: set[str]
+):
+    if sp_kind == "division":
+        div_id = space.get("division_id")
+        if div_id:
+            allowed_divs = {div_id}
+            d_row = conn.execute(
+                "select group_ids from division where division_id = %s", (div_id,)
+            ).fetchone()
+            div_groups = set(d_row["group_ids"] or []) if d_row else set()
+            if div_groups:
+                members = conn.execute(
+                    """
+                    select sm.principal_id
+                    from space_member sm
+                    join principal p on p.principal_id = sm.principal_id
+                    where sm.space_id = %s and p.active and not p.is_service
+                    """,
+                    (sp_id,),
+                ).fetchall()
+                member_ids = [m["principal_id"] for m in members] or [requester]
+                grp_sets = [set(groups_of(conn, mid)) for mid in member_ids]
+                common_groups = set.intersection(*grp_sets) if grp_sets else set()
+                allowed_groups = div_groups & common_groups
+    else:
+        members = conn.execute(
+            """
+            select sm.principal_id
+            from space_member sm
+            join principal p on p.principal_id = sm.principal_id
+            where sm.space_id = %s and p.active and not p.is_service
+            """,
+            (sp_id,),
+        ).fetchall()
+        member_ids = [m["principal_id"] for m in members] or [requester]
+        div_sets = [set(viewer_divisions(conn, mid)) for mid in member_ids]
+        grp_sets = [set(groups_of(conn, mid)) for mid in member_ids]
+        allowed_divs = set.intersection(*div_sets) if div_sets else set()
+        allowed_groups = set.intersection(*grp_sets) if grp_sets else set()
+    return allowed_divs, allowed_groups
+
+
 def visible_library_for_task(
     conn,
     task: dict[str, Any],
@@ -48,43 +91,10 @@ def visible_library_for_task(
         allow_personal = is_feature_enabled(conn, "calculators", requester, space_id=sp_id)
         allowed_divs = set(viewer_divisions(conn, requester))
         allowed_groups = set(groups_of(conn, requester))
-    elif sp_kind == "division":
-        div_id = space.get("division_id")
-        if div_id:
-            allowed_divs = {div_id}
-            d_row = conn.execute(
-                "select group_ids from division where division_id = %s", (div_id,)
-            ).fetchone()
-            div_groups = set(d_row["group_ids"] or []) if d_row else set()
-            if div_groups:
-                members = conn.execute(
-                    """
-                    select sm.principal_id
-                    from space_member sm
-                    join principal p on p.principal_id = sm.principal_id
-                    where sm.space_id = %s and p.active and not p.is_service
-                    """,
-                    (sp_id,),
-                ).fetchall()
-                member_ids = [m["principal_id"] for m in members] or [requester]
-                grp_sets = [set(groups_of(conn, mid)) for mid in member_ids]
-                common_groups = set.intersection(*grp_sets) if grp_sets else set()
-                allowed_groups = div_groups & common_groups
     else:
-        members = conn.execute(
-            """
-            select sm.principal_id
-            from space_member sm
-            join principal p on p.principal_id = sm.principal_id
-            where sm.space_id = %s and p.active and not p.is_service
-            """,
-            (sp_id,),
-        ).fetchall()
-        member_ids = [m["principal_id"] for m in members] or [requester]
-        div_sets = [set(viewer_divisions(conn, mid)) for mid in member_ids]
-        grp_sets = [set(groups_of(conn, mid)) for mid in member_ids]
-        allowed_divs = set.intersection(*div_sets) if div_sets else set()
-        allowed_groups = set.intersection(*grp_sets) if grp_sets else set()
+        allowed_divs, allowed_groups = _division_and_group_reach(
+            conn, space, requester, sp_kind, sp_id, allowed_divs, allowed_groups
+        )
 
     space_epoch_clause = "and c.created_epoch >= %(min_ep)s" if sp_kind == "private" else ""
     label_clause = "and c.label_ids <@ %(permitted)s::int[]" if permitted is not None else ""

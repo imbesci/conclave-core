@@ -247,6 +247,177 @@ def _scopes_answer(
     return {"scopes": out}
 
 
+def _record_sandbox_audit(body: SandboxAuditIn, db: Database) -> dict:
+    event_id = new_id("sbe")
+    with db.tx() as conn:
+        task = _task(conn, body.task_id)
+        added = conn.execute(
+            """insert into sandbox_audit_event (event_id, space_id, epoch, task_id, root_task_id, session_id,
+                                                    session_kind, sandbox_id, parent_session_id, event_kind, detail,
+                                                    source_event_id, occurred_at)
+                   values (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, coalesce(%s, now()))
+                   on conflict (session_id, source_event_id) where source_event_id is not null do nothing
+                   returning event_id""",
+            (
+                event_id, task["space_id"], task["epoch"], task["task_id"], task["root_task_id"], body.session_id,
+                body.session_kind, body.sandbox_id, body.parent_session_id, body.event_kind, json.dumps(body.detail),
+                body.source_event_id, body.occurred_at,
+            ),
+        ).fetchone()  # fmt: skip
+        if not added:
+            event_id = conn.execute(
+                "select event_id from sandbox_audit_event where session_id = %s and source_event_id = %s",
+                (body.session_id, body.source_event_id),
+            ).fetchone()["event_id"]
+    return {"event_id": event_id}
+
+
+def _reset_python(space_id: str, body: ResetIn, db: Database) -> dict:
+    if "\x00" in body.actor or (body.thread_root_id and "\x00" in body.thread_root_id):
+        raise HTTPException(400, "NUL bytes are not permitted in text fields")
+    with db.tx() as conn:
+        from session_svc.access.viewer_access.threads import effective_thread_visibility
+
+        space, _min_epoch, _mine = room_scope(conn, space_id, body.actor)
+        thread = None if space["kind"] == "personal" else body.thread_root_id
+        if thread:
+            visible_thread(conn, space_id, thread, body.actor)
+        vis_epoch, vis_labels, _rid = effective_thread_visibility(
+            conn, space, epoch=int(space["current_epoch"]), thread_root_id=thread
+        )
+        emit(
+            conn,
+            RESET_KIND,
+            ref_id=thread or "",
+            space_id=space_id,
+            epoch=vis_epoch,
+            actor=body.actor,
+            label_ids=vis_labels,
+        )
+        conn.execute(
+            """insert into message (message_id, space_id, epoch, author, kind, body, label_ids, thread_root_id)
+                   values (%s, %s, %s, 'system', 'event', %s, %s, %s)""",
+            (
+                new_id("msg"),
+                space_id,
+                vis_epoch,
+                json.dumps(
+                    {"text": "Python was started fresh · earlier variables and working files are gone"}
+                ),
+                vis_labels,
+                thread,
+            ),
+        )
+        hub.publish_space_event(
+            space_id,
+            "message",
+            epoch=vis_epoch,
+            thread_root_id=thread,
+            vis_epoch=vis_epoch,
+            vis_labels=vis_labels,
+            conn=conn,
+        )
+    return {"ok": True}
+
+
+def _load_subagent_owners(conn, sub_owner_ids: list[str]) -> dict[str, dict[str, Any]]:
+    sub_info: dict[str, dict[str, Any]] = {}
+    if sub_owner_ids:
+        for row in conn.execute(
+            """select c.task_id, c.parent_task_id, c.space_id, c.epoch, c.status as child_status,
+                              r.status as root_status, r.purpose as root_purpose,
+                              coalesce(p.is_service, false) as is_service,
+                              e.end_reason
+                       from task c
+                       join task r on r.task_id = c.root_task_id
+                       left join principal p on p.principal_id = r.requested_by
+                       left join epoch e on e.space_id = c.space_id and e.epoch = c.epoch
+                       where c.task_id = any(%s)""",
+            (sub_owner_ids,),
+        ).fetchall():
+            sub_info[row["task_id"]] = row
+    return sub_info
+
+
+def _load_run_statuses(conn, run_owner_ids: list[str]) -> dict[str, str]:
+    run_status: dict[str, str] = {}
+    if run_owner_ids:
+        for row in conn.execute(
+            "select task_id, status from task where task_id = any(%s)",
+            (run_owner_ids,),
+        ).fetchall():
+            run_status[row["task_id"]] = row["status"]
+    return run_status
+
+
+def _load_conversations(
+    conn, conv_refs
+) -> tuple[dict[tuple[str, int], dict[str, Any]], set[tuple[str, str]], set[tuple[str, int, str | None]]]:
+    conv_epochs: dict[tuple[str, int], dict[str, Any]] = {}
+    conv_threads: set[tuple[str, str]] = set()
+    stale_conv_running: set[tuple[str, int, str | None]] = set()
+    if not conv_refs:
+        return conv_epochs, conv_threads, stale_conv_running
+    conv_spaces = sorted({r.space_id for r in conv_refs})
+    conv_ep_nums = sorted({r.epoch for r in conv_refs})
+    wanted_ep_pairs = {(r.space_id, r.epoch) for r in conv_refs}
+    for row in conn.execute(
+        """select s.space_id, e.epoch, s.kind, s.current_epoch = e.epoch as current, e.end_reason
+                       from space s join epoch e using (space_id)
+                       where s.space_id = any(%s) and e.epoch = any(%s)""",
+        (conv_spaces, conv_ep_nums),
+    ).fetchall():
+        key = (row["space_id"], int(row["epoch"]))
+        if key in wanted_ep_pairs:
+            conv_epochs[key] = row
+
+    thread_ids = sorted({r.thread_root_id for r in conv_refs if r.thread_root_id})
+    if thread_ids:
+        for row in conn.execute(
+            "select space_id, message_id from message where space_id = any(%s) and message_id = any(%s)",
+            (conv_spaces, thread_ids),
+        ).fetchall():
+            conv_threads.add((row["space_id"], row["message_id"]))
+
+    stale_spaces = sorted(
+        {
+            r.space_id
+            for r in conv_refs
+            if (ep := conv_epochs.get((r.space_id, r.epoch))) is not None
+            and ep["end_reason"] != "revocation"
+            and not ep["current"]
+        }
+    )
+    if stale_spaces:
+        for row in conn.execute(
+            """select distinct space_id, epoch, thread_root_id
+                           from task
+                           where space_id = any(%s) and status = 'running' and purpose = 'chat'""",
+            (stale_spaces,),
+        ).fetchall():
+            stale_conv_running.add((row["space_id"], int(row["epoch"]), row["thread_root_id"]))
+            stale_conv_running.add((row["space_id"], int(row["epoch"]), "__any__"))
+    return conv_epochs, conv_threads, stale_conv_running
+
+
+def _check_scopes(body: ScopesIn, db: Database) -> dict:
+    refs = body.scopes
+    if not refs:
+        return {"scopes": []}
+    with db.tx(bind_trace=False) as conn:
+        sub_owner_ids = sorted({r.owner_task_id for r in refs if r.kind == "sub" and r.owner_task_id})
+        run_owner_ids = sorted(
+            {owner for r in refs if r.kind == "run" and (owner := (r.owner_task_id or r.root_task_id))}
+        )
+        conv_refs = [r for r in refs if r.kind == "conversation"]
+
+        sub_info = _load_subagent_owners(conn, sub_owner_ids)
+        run_status = _load_run_statuses(conn, run_owner_ids)
+        conv_epochs, conv_threads, stale_conv_running = _load_conversations(conn, conv_refs)
+
+        return _scopes_answer(conn, refs, sub_info, run_status, conv_epochs, conv_threads, stale_conv_running)
+
+
 def build_sandbox_router(db: Database) -> APIRouter:
     router = APIRouter()
 
@@ -259,162 +430,17 @@ def build_sandbox_router(db: Database) -> APIRouter:
     @router.post("/v1/sandbox-scopes/check")
     def check_scopes(body: ScopesIn, _=_SandboxCaller) -> dict:
         """For clean-up: which sessions still belong to something and which are at work, in the order they were asked about."""
-        refs = body.scopes
-        if not refs:
-            return {"scopes": []}
-        with db.tx(bind_trace=False) as conn:
-            sub_owner_ids = sorted({r.owner_task_id for r in refs if r.kind == "sub" and r.owner_task_id})
-            run_owner_ids = sorted(
-                {owner for r in refs if r.kind == "run" and (owner := (r.owner_task_id or r.root_task_id))}
-            )
-            conv_refs = [r for r in refs if r.kind == "conversation"]
-
-            sub_info: dict[str, dict[str, Any]] = {}
-            if sub_owner_ids:
-                for row in conn.execute(
-                    """select c.task_id, c.parent_task_id, c.space_id, c.epoch, c.status as child_status,
-                              r.status as root_status, r.purpose as root_purpose,
-                              coalesce(p.is_service, false) as is_service,
-                              e.end_reason
-                       from task c
-                       join task r on r.task_id = c.root_task_id
-                       left join principal p on p.principal_id = r.requested_by
-                       left join epoch e on e.space_id = c.space_id and e.epoch = c.epoch
-                       where c.task_id = any(%s)""",
-                    (sub_owner_ids,),
-                ).fetchall():
-                    sub_info[row["task_id"]] = row
-
-            run_status: dict[str, str] = {}
-            if run_owner_ids:
-                for row in conn.execute(
-                    "select task_id, status from task where task_id = any(%s)",
-                    (run_owner_ids,),
-                ).fetchall():
-                    run_status[row["task_id"]] = row["status"]
-
-            conv_epochs: dict[tuple[str, int], dict[str, Any]] = {}
-            conv_threads: set[tuple[str, str]] = set()
-            stale_conv_running: set[tuple[str, int, str | None]] = set()
-            if conv_refs:
-                conv_spaces = sorted({r.space_id for r in conv_refs})
-                conv_ep_nums = sorted({r.epoch for r in conv_refs})
-                wanted_ep_pairs = {(r.space_id, r.epoch) for r in conv_refs}
-                for row in conn.execute(
-                    """select s.space_id, e.epoch, s.kind, s.current_epoch = e.epoch as current, e.end_reason
-                       from space s join epoch e using (space_id)
-                       where s.space_id = any(%s) and e.epoch = any(%s)""",
-                    (conv_spaces, conv_ep_nums),
-                ).fetchall():
-                    key = (row["space_id"], int(row["epoch"]))
-                    if key in wanted_ep_pairs:
-                        conv_epochs[key] = row
-
-                thread_ids = sorted({r.thread_root_id for r in conv_refs if r.thread_root_id})
-                if thread_ids:
-                    for row in conn.execute(
-                        "select space_id, message_id from message where space_id = any(%s) and message_id = any(%s)",
-                        (conv_spaces, thread_ids),
-                    ).fetchall():
-                        conv_threads.add((row["space_id"], row["message_id"]))
-
-                stale_spaces = sorted(
-                    {
-                        r.space_id
-                        for r in conv_refs
-                        if (ep := conv_epochs.get((r.space_id, r.epoch))) is not None
-                        and ep["end_reason"] != "revocation"
-                        and not ep["current"]
-                    }
-                )
-                if stale_spaces:
-                    for row in conn.execute(
-                        """select distinct space_id, epoch, thread_root_id
-                           from task
-                           where space_id = any(%s) and status = 'running' and purpose = 'chat'""",
-                        (stale_spaces,),
-                    ).fetchall():
-                        stale_conv_running.add((row["space_id"], int(row["epoch"]), row["thread_root_id"]))
-                        stale_conv_running.add((row["space_id"], int(row["epoch"]), "__any__"))
-
-            return _scopes_answer(
-                conn, refs, sub_info, run_status, conv_epochs, conv_threads, stale_conv_running
-            )
+        return _check_scopes(body, db)
 
     @router.post("/v1/sandbox-audit")
     def record_sandbox_audit(body: SandboxAuditIn, _=_SandboxCaller) -> dict:
         """Keep a sandbox lifecycle event in the audit trail, once however often it is sent. Whose it is comes from the
         task's row, not the caller."""
-        event_id = new_id("sbe")
-        with db.tx() as conn:
-            task = _task(conn, body.task_id)
-            added = conn.execute(
-                """insert into sandbox_audit_event (event_id, space_id, epoch, task_id, root_task_id, session_id,
-                                                    session_kind, sandbox_id, parent_session_id, event_kind, detail,
-                                                    source_event_id, occurred_at)
-                   values (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, coalesce(%s, now()))
-                   on conflict (session_id, source_event_id) where source_event_id is not null do nothing
-                   returning event_id""",
-                (
-                    event_id, task["space_id"], task["epoch"], task["task_id"], task["root_task_id"], body.session_id,
-                    body.session_kind, body.sandbox_id, body.parent_session_id, body.event_kind, json.dumps(body.detail),
-                    body.source_event_id, body.occurred_at,
-                ),
-            ).fetchone()  # fmt: skip
-            if not added:
-                event_id = conn.execute(
-                    "select event_id from sandbox_audit_event where session_id = %s and source_event_id = %s",
-                    (body.session_id, body.source_event_id),
-                ).fetchone()["event_id"]
-        return {"event_id": event_id}
+        return _record_sandbox_audit(body, db)
 
     @router.post("/v1/spaces/{space_id}/python-session/reset")
     def reset_python(space_id: str, body: ResetIn, _=EdgeOrCoreCaller) -> dict:
         """A person asks for a clean Python in this chat or thread. The sandbox wipes the old one before its next use."""
-        if "\x00" in body.actor or (body.thread_root_id and "\x00" in body.thread_root_id):
-            raise HTTPException(400, "NUL bytes are not permitted in text fields")
-        with db.tx() as conn:
-            from session_svc.access.viewer_access.threads import effective_thread_visibility
-
-            space, _min_epoch, _mine = room_scope(conn, space_id, body.actor)
-            thread = None if space["kind"] == "personal" else body.thread_root_id
-            if thread:
-                visible_thread(conn, space_id, thread, body.actor)
-            vis_epoch, vis_labels, _rid = effective_thread_visibility(
-                conn, space, epoch=int(space["current_epoch"]), thread_root_id=thread
-            )
-            emit(
-                conn,
-                RESET_KIND,
-                ref_id=thread or "",
-                space_id=space_id,
-                epoch=vis_epoch,
-                actor=body.actor,
-                label_ids=vis_labels,
-            )
-            conn.execute(
-                """insert into message (message_id, space_id, epoch, author, kind, body, label_ids, thread_root_id)
-                   values (%s, %s, %s, 'system', 'event', %s, %s, %s)""",
-                (
-                    new_id("msg"),
-                    space_id,
-                    vis_epoch,
-                    json.dumps(
-                        {"text": "Python was started fresh · earlier variables and working files are gone"}
-                    ),
-                    vis_labels,
-                    thread,
-                ),
-            )
-            hub.publish_space_event(
-                space_id,
-                "message",
-                epoch=vis_epoch,
-                thread_root_id=thread,
-                vis_epoch=vis_epoch,
-                vis_labels=vis_labels,
-                conn=conn,
-            )
-        return {"ok": True}
+        return _reset_python(space_id, body, db)
 
     return router

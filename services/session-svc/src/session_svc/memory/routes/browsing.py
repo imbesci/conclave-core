@@ -23,20 +23,8 @@ from session_svc.memory.route_helpers import (
 from session_svc.memory.sharing_barriers import member_divisions, share_barriers_compatible
 
 
-def _collect_by_scope(
-    viewer: str,
-    space_id: str | None,
-    cap,
-    conn,
-    mine,
-    v_divs,
-    memberships,
-    allowed_statuses,
-    non_standard_status,
-    items: list[dict[str, Any]],
-    seen_ids: set[str],
-    want_scope,
-    _fetch,
+def _collect_personal_and_session(
+    viewer: str, space_id: str | None, cap, allowed_statuses, want_scope, _fetch
 ) -> None:
     if want_scope in (None, "personal"):
         _fetch(
@@ -79,6 +67,24 @@ def _collect_by_scope(
                         """,
                 (viewer, allowed_statuses, cap),
             )
+
+
+def _collect_by_scope(
+    viewer: str,
+    space_id: str | None,
+    cap,
+    conn,
+    mine,
+    v_divs,
+    memberships,
+    allowed_statuses,
+    non_standard_status,
+    items: list[dict[str, Any]],
+    seen_ids: set[str],
+    want_scope,
+    _fetch,
+) -> None:
+    _collect_personal_and_session(viewer, space_id, cap, allowed_statuses, want_scope, _fetch)
 
     if want_scope in (None, "space") and memberships:
         target_spaces = [space_id] if (space_id and space_id in memberships) else list(memberships.keys())
@@ -211,6 +217,119 @@ def _governed_memories_answer(viewer: str, conn, items: list[dict[str, Any]]) ->
     }
 
 
+def _collect_governed_memories(
+    viewer: str, scope: str | None, status: str | None, space_id: str | None, cap, conn, mine, v_divs
+) -> list[dict[str, Any]]:
+    memberships = {
+        r["space_id"]: (r["kind"], int(r["joined_epoch"]), r["name"])
+        for r in conn.execute(
+            """select sm.space_id, sm.joined_epoch, s.kind, s.name
+                       from space_member sm join space s on s.space_id = sm.space_id
+                       where sm.principal_id = %s""",
+            (viewer,),
+        ).fetchall()
+    }
+
+    allowed_statuses = [status] if status else ["active", "candidate"]
+    non_standard_status = any(st not in ("active", "candidate") for st in allowed_statuses)
+    items: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+
+    def _fetch(sql: str, params: tuple[Any, ...], eff_scope_override: str | None = None) -> None:
+        rows = conn.execute(sql, params).fetchall()
+        for r in rows:
+            rd = dict(r)
+            if rd["memory_id"] in seen_ids:
+                continue
+            if not label_set_readable(rd.get("label_ids") or [], mine):
+                continue
+            if (
+                non_standard_status
+                and rd["status"] not in ("active", "candidate")
+                and not _can_edit_memory(conn, rd, viewer)
+            ):
+                continue
+            rd["effective_scope"] = eff_scope_override or rd["scope"]
+            if rd.get("space_id") and rd["space_id"] in memberships:
+                rd["space_name"] = memberships[rd["space_id"]][2]
+            items.append(rd)
+            seen_ids.add(rd["memory_id"])
+
+    want_scope = scope.strip().lower() if scope else None
+
+    _collect_by_scope(
+        viewer,
+        space_id,
+        cap,
+        conn,
+        mine,
+        v_divs,
+        memberships,
+        allowed_statuses,
+        non_standard_status,
+        items,
+        seen_ids,
+        want_scope,
+        _fetch,
+    )
+
+    if want_scope in (None, "shared"):
+        _collect_shared_with_viewer(viewer, cap, conn, mine, items, seen_ids)
+    return items
+
+
+def _list_governed_memories(
+    viewer: str,
+    scope: str | None,
+    status: str | None,
+    space_id: str | None,
+    q: str | None,
+    limit: int,
+    db: Database,
+) -> dict[str, Any]:
+    cap = max(1, min(limit, 300))
+    q_vec, q_model_id = (
+        embed_query_outside_tx(db, q.strip(), allow_external_egress=False)
+        if (q and q.strip())
+        else (None, None)
+    )
+    with db.tx() as conn:
+        person = require_active_principal(conn, viewer)
+        _require_memory_enabled(conn, viewer, space_id=space_id)
+        expire_wall_crossings(conn, principal_id=viewer)
+        mine = set(viewer_permitted(conn, viewer))
+        v_divs = member_divisions(conn, viewer, person=person)
+        managed_divs = permission_scopes(conn, viewer, "memory.manage")
+        cand_managed = (
+            {r["division_id"] for r in conn.execute("select division_id from division").fetchall()}
+            if "*" in managed_divs
+            else set(managed_divs)
+        )
+        for did in cand_managed:
+            if did not in v_divs and _division_barrier_ok(conn, viewer, did, person):
+                v_divs.add(did)
+
+        items = _collect_governed_memories(viewer, scope, status, space_id, cap, conn, mine, v_divs)
+
+        if q and q.strip():
+            ranked = rank_memories_hybrid(
+                conn,
+                items,
+                q.strip(),
+                query_embedding=q_vec,
+                embedding_model_id=q_model_id,
+                limit=cap,
+                min_score=0.0,
+                strict_recall=False,
+            )
+            items = ranked
+        else:
+            items.sort(key=lambda m: m.get("updated_at") or m.get("created_at"), reverse=True)
+            items = items[:cap]
+
+        return _governed_memories_answer(viewer, conn, items)
+
+
 def add_browsing_routes(router: APIRouter, db: Database) -> None:
     @router.get("/v1/memories")
     def list_governed_memories(
@@ -223,98 +342,4 @@ def add_browsing_routes(router: APIRouter, db: Database) -> None:
         _=EdgeOrCoreCaller,
     ) -> dict[str, Any]:
         """List all memories visible to ``viewer`` across personal, shared, session, space, and division scopes."""
-        cap = max(1, min(limit, 300))
-        q_vec, q_model_id = (
-            embed_query_outside_tx(db, q.strip(), allow_external_egress=False)
-            if (q and q.strip())
-            else (None, None)
-        )
-        with db.tx() as conn:
-            person = require_active_principal(conn, viewer)
-            _require_memory_enabled(conn, viewer, space_id=space_id)
-            expire_wall_crossings(conn, principal_id=viewer)
-            mine = set(viewer_permitted(conn, viewer))
-            v_divs = member_divisions(conn, viewer, person=person)
-            managed_divs = permission_scopes(conn, viewer, "memory.manage")
-            cand_managed = (
-                {r["division_id"] for r in conn.execute("select division_id from division").fetchall()}
-                if "*" in managed_divs
-                else set(managed_divs)
-            )
-            for did in cand_managed:
-                if did not in v_divs and _division_barrier_ok(conn, viewer, did, person):
-                    v_divs.add(did)
-
-            memberships = {
-                r["space_id"]: (r["kind"], int(r["joined_epoch"]), r["name"])
-                for r in conn.execute(
-                    """select sm.space_id, sm.joined_epoch, s.kind, s.name
-                       from space_member sm join space s on s.space_id = sm.space_id
-                       where sm.principal_id = %s""",
-                    (viewer,),
-                ).fetchall()
-            }
-
-            allowed_statuses = [status] if status else ["active", "candidate"]
-            non_standard_status = any(st not in ("active", "candidate") for st in allowed_statuses)
-            items: list[dict[str, Any]] = []
-            seen_ids: set[str] = set()
-
-            def _fetch(sql: str, params: tuple[Any, ...], eff_scope_override: str | None = None) -> None:
-                rows = conn.execute(sql, params).fetchall()
-                for r in rows:
-                    rd = dict(r)
-                    if rd["memory_id"] in seen_ids:
-                        continue
-                    if not label_set_readable(rd.get("label_ids") or [], mine):
-                        continue
-                    if (
-                        non_standard_status
-                        and rd["status"] not in ("active", "candidate")
-                        and not _can_edit_memory(conn, rd, viewer)
-                    ):
-                        continue
-                    rd["effective_scope"] = eff_scope_override or rd["scope"]
-                    if rd.get("space_id") and rd["space_id"] in memberships:
-                        rd["space_name"] = memberships[rd["space_id"]][2]
-                    items.append(rd)
-                    seen_ids.add(rd["memory_id"])
-
-            want_scope = scope.strip().lower() if scope else None
-
-            _collect_by_scope(
-                viewer,
-                space_id,
-                cap,
-                conn,
-                mine,
-                v_divs,
-                memberships,
-                allowed_statuses,
-                non_standard_status,
-                items,
-                seen_ids,
-                want_scope,
-                _fetch,
-            )
-
-            if want_scope in (None, "shared"):
-                _collect_shared_with_viewer(viewer, cap, conn, mine, items, seen_ids)
-
-            if q and q.strip():
-                ranked = rank_memories_hybrid(
-                    conn,
-                    items,
-                    q.strip(),
-                    query_embedding=q_vec,
-                    embedding_model_id=q_model_id,
-                    limit=cap,
-                    min_score=0.0,
-                    strict_recall=False,
-                )
-                items = ranked
-            else:
-                items.sort(key=lambda m: m.get("updated_at") or m.get("created_at"), reverse=True)
-                items = items[:cap]
-
-            return _governed_memories_answer(viewer, conn, items)
+        return _list_governed_memories(viewer, scope, status, space_id, q, limit, db)

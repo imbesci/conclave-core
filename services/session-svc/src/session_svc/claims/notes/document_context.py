@@ -112,6 +112,140 @@ def _scan_doc_block_lines(
     return tuple(out), tuple(caveat_stems_seen), caveat_overflow
 
 
+def _check_sheet_entries(
+    hit_metric_sets,
+    meta: _HitMeta,
+    hit_spans: list[tuple[int, int]],
+    hit_line_ranges: list[tuple[int, int]],
+    sec_lo,
+    sec_hi,
+    hit_lo,
+    meta_base_sheet,
+    title_echo,
+):
+    entries = (
+        meta.doc_all_entries
+        if meta.doc_all_entries
+        else ((meta.title, _base_sheet_name(meta.sheet), meta.source_text),)
+    )
+    checked_hit_blk = False
+    for _et, e_sheet, blk in entries:
+        if not blk:
+            continue
+        is_hit_blk = (not checked_hit_blk) and (blk == meta.source_text)
+        if is_hit_blk:
+            checked_hit_blk = True
+        same_sheet = bool(meta_base_sheet) and e_sheet.casefold() == meta_base_sheet
+        is_notes_sheet = bool(e_sheet and _NOTES_HEADING_RE.search(e_sheet))
+        cur_heading_is_notes = is_notes_sheet
+        lines_to_check, caveat_data_stems, caveat_overflow = _scan_doc_block_lines(blk, is_notes_sheet)
+        if caveat_overflow:
+            return True
+        for lbl_stems in caveat_data_stems:
+            if any(bool(ms) and (lbl_stems & ms) for ms in hit_metric_sets):
+                return True
+        for ln_lo, ln_hi, ln_body, is_tbl_ln, is_top_or_rule in lines_to_check:
+            ln_strip = ln_body.strip()
+            if is_tbl_ln:
+                if is_hit_blk and any(
+                    ln_lo <= r_lo < ln_hi or r_lo <= ln_lo < r_hi for r_lo, r_hi in hit_line_ranges
+                ):
+                    continue
+                if _table_row_has_unexplained_qualifier(
+                    ln_body,
+                    hit_metric_sets=hit_metric_sets,
+                    is_notes_sheet=(is_notes_sheet or cur_heading_is_notes),
+                    is_block_top_or_before_rule=is_top_or_rule,
+                ):
+                    return True
+                continue
+            if title_echo and ln_strip.casefold() == title_echo:
+                continue
+            atx = _parse_atx_heading(ln_body)
+            if atx is not None:
+                h_txt = atx[1].strip()
+                cur_heading_is_notes = bool(_NOTES_HEADING_RE.search(h_txt))
+                if (
+                    h_txt
+                    and (
+                        _QUALIFIER_CAVEAT_RE.search(h_txt)
+                        or _has_metric_figure(h_txt)
+                        or _SHORT_LABEL_VERB_RE.search(h_txt)
+                        or len(re.findall(r"[^\W_]+", h_txt)) > 8
+                    )
+                    and not _is_benign_non_qualifier_sentence(
+                        h_txt, hit_metric_sets=hit_metric_sets, is_before_hits=False
+                    )
+                ):
+                    return True
+                continue
+            if _HEADING_SETEXT_RE.match(ln_strip):
+                continue
+            if (
+                is_hit_blk
+                and not (sec_lo <= ln_lo < sec_hi)
+                and not ln_strip.endswith((".", "!", "?"))
+                and len(ln_strip) <= 80
+                and not _SHORT_LABEL_VERB_RE.search(ln_strip)
+                and not _QUALIFIER_CAVEAT_RE.search(ln_strip)
+                and not _has_metric_figure(ln_strip)
+            ):
+                if _NOTES_HEADING_RE.search(ln_strip):
+                    cur_heading_is_notes = True
+                continue
+            in_hit_sec = is_hit_blk and (sec_lo <= ln_lo < sec_hi)
+            strict_here = in_hit_sec or same_sheet or cur_heading_is_notes
+            for m_s in re.finditer(r"[^.!?\n]+(?:[.!?]+|$)", ln_body):
+                s_lo = ln_lo + m_s.start()
+                s_hi = ln_lo + m_s.end()
+                if is_hit_blk and any(s_lo < b1 and s_hi > b0 for b0, b1 in hit_spans):
+                    continue
+                sp = m_s.group(0).strip()
+                if not sp:
+                    continue
+                before_here = is_hit_blk and in_hit_sec and (s_hi <= hit_lo)
+                if not _is_benign_non_qualifier_sentence(
+                    sp,
+                    hit_metric_sets=hit_metric_sets,
+                    is_before_hits=before_here,
+                    allow_other_section_metric=(not strict_here),
+                ):
+                    return True
+
+
+def _check_one_meta(
+    hit_metric_sets,
+    meta: _HitMeta,
+    other_same_src: _HitMeta | None,
+) -> bool:
+    if not meta.source_text:
+        return False
+    hit_spans: list[tuple[int, int]] = []
+    if not meta.in_table and meta.hit_sent_bounds[0] >= 0:
+        hit_spans.append(meta.hit_sent_bounds)
+    if other_same_src is not None and not other_same_src.in_table and other_same_src.hit_sent_bounds[0] >= 0:
+        hit_spans.append(other_same_src.hit_sent_bounds)
+    hit_line_ranges: list[tuple[int, int]] = []
+    for hm in (meta, other_same_src):
+        if hm is not None and hm.in_table and hm.hit_start >= 0:
+            h_lo = hm.source_text.rfind("\n", 0, hm.hit_start) + 1
+            h_hi = hm.source_text.find("\n", hm.hit_end)
+            hit_line_ranges.append((h_lo, len(hm.source_text) if h_hi < 0 else h_hi))
+    sec_lo, sec_hi = meta.sec_bounds if meta.sec_bounds[1] > 0 else (0, len(meta.source_text))
+    hit_lo = min(
+        (b[0] for b in hit_spans),
+        default=(meta.table_start if meta.in_table and meta.table_start >= 0 else meta.hit_start),
+    )
+    meta_base_sheet = _base_sheet_name(meta.sheet).casefold()
+    title_echo = f"title: {meta.title.strip()}".casefold() if meta.title and meta.title.strip() else ""
+    decided = _check_sheet_entries(
+        hit_metric_sets, meta, hit_spans, hit_line_ranges, sec_lo, sec_hi, hit_lo, meta_base_sheet, title_echo
+    )
+    if decided is not None:
+        return decided
+    return False
+
+
 def _doc_has_unexplained_context(
     meta1: _HitMeta,
     meta2: _HitMeta,
@@ -131,124 +265,6 @@ def _doc_has_unexplained_context(
         if aset
     )
 
-    def _check_one_meta(
-        meta: _HitMeta,
-        other_same_src: _HitMeta | None,
-    ) -> bool:
-        if not meta.source_text:
-            return False
-        hit_spans: list[tuple[int, int]] = []
-        if not meta.in_table and meta.hit_sent_bounds[0] >= 0:
-            hit_spans.append(meta.hit_sent_bounds)
-        if (
-            other_same_src is not None
-            and not other_same_src.in_table
-            and other_same_src.hit_sent_bounds[0] >= 0
-        ):
-            hit_spans.append(other_same_src.hit_sent_bounds)
-        hit_line_ranges: list[tuple[int, int]] = []
-        for hm in (meta, other_same_src):
-            if hm is not None and hm.in_table and hm.hit_start >= 0:
-                h_lo = hm.source_text.rfind("\n", 0, hm.hit_start) + 1
-                h_hi = hm.source_text.find("\n", hm.hit_end)
-                hit_line_ranges.append((h_lo, len(hm.source_text) if h_hi < 0 else h_hi))
-        sec_lo, sec_hi = meta.sec_bounds if meta.sec_bounds[1] > 0 else (0, len(meta.source_text))
-        hit_lo = min(
-            (b[0] for b in hit_spans),
-            default=(meta.table_start if meta.in_table and meta.table_start >= 0 else meta.hit_start),
-        )
-        meta_base_sheet = _base_sheet_name(meta.sheet).casefold()
-        title_echo = f"title: {meta.title.strip()}".casefold() if meta.title and meta.title.strip() else ""
-        entries = (
-            meta.doc_all_entries
-            if meta.doc_all_entries
-            else ((meta.title, _base_sheet_name(meta.sheet), meta.source_text),)
-        )
-        checked_hit_blk = False
-        for _et, e_sheet, blk in entries:
-            if not blk:
-                continue
-            is_hit_blk = (not checked_hit_blk) and (blk == meta.source_text)
-            if is_hit_blk:
-                checked_hit_blk = True
-            same_sheet = bool(meta_base_sheet) and e_sheet.casefold() == meta_base_sheet
-            is_notes_sheet = bool(e_sheet and _NOTES_HEADING_RE.search(e_sheet))
-            cur_heading_is_notes = is_notes_sheet
-            lines_to_check, caveat_data_stems, caveat_overflow = _scan_doc_block_lines(blk, is_notes_sheet)
-            if caveat_overflow:
-                return True
-            for lbl_stems in caveat_data_stems:
-                if any(bool(ms) and (lbl_stems & ms) for ms in hit_metric_sets):
-                    return True
-            for ln_lo, ln_hi, ln_body, is_tbl_ln, is_top_or_rule in lines_to_check:
-                ln_strip = ln_body.strip()
-                if is_tbl_ln:
-                    if is_hit_blk and any(
-                        ln_lo <= r_lo < ln_hi or r_lo <= ln_lo < r_hi for r_lo, r_hi in hit_line_ranges
-                    ):
-                        continue
-                    if _table_row_has_unexplained_qualifier(
-                        ln_body,
-                        hit_metric_sets=hit_metric_sets,
-                        is_notes_sheet=(is_notes_sheet or cur_heading_is_notes),
-                        is_block_top_or_before_rule=is_top_or_rule,
-                    ):
-                        return True
-                    continue
-                if title_echo and ln_strip.casefold() == title_echo:
-                    continue
-                atx = _parse_atx_heading(ln_body)
-                if atx is not None:
-                    h_txt = atx[1].strip()
-                    cur_heading_is_notes = bool(_NOTES_HEADING_RE.search(h_txt))
-                    if (
-                        h_txt
-                        and (
-                            _QUALIFIER_CAVEAT_RE.search(h_txt)
-                            or _has_metric_figure(h_txt)
-                            or _SHORT_LABEL_VERB_RE.search(h_txt)
-                            or len(re.findall(r"[^\W_]+", h_txt)) > 8
-                        )
-                        and not _is_benign_non_qualifier_sentence(
-                            h_txt, hit_metric_sets=hit_metric_sets, is_before_hits=False
-                        )
-                    ):
-                        return True
-                    continue
-                if _HEADING_SETEXT_RE.match(ln_strip):
-                    continue
-                if (
-                    is_hit_blk
-                    and not (sec_lo <= ln_lo < sec_hi)
-                    and not ln_strip.endswith((".", "!", "?"))
-                    and len(ln_strip) <= 80
-                    and not _SHORT_LABEL_VERB_RE.search(ln_strip)
-                    and not _QUALIFIER_CAVEAT_RE.search(ln_strip)
-                    and not _has_metric_figure(ln_strip)
-                ):
-                    if _NOTES_HEADING_RE.search(ln_strip):
-                        cur_heading_is_notes = True
-                    continue
-                in_hit_sec = is_hit_blk and (sec_lo <= ln_lo < sec_hi)
-                strict_here = in_hit_sec or same_sheet or cur_heading_is_notes
-                for m_s in re.finditer(r"[^.!?\n]+(?:[.!?]+|$)", ln_body):
-                    s_lo = ln_lo + m_s.start()
-                    s_hi = ln_lo + m_s.end()
-                    if is_hit_blk and any(s_lo < b1 and s_hi > b0 for b0, b1 in hit_spans):
-                        continue
-                    sp = m_s.group(0).strip()
-                    if not sp:
-                        continue
-                    before_here = is_hit_blk and in_hit_sec and (s_hi <= hit_lo)
-                    if not _is_benign_non_qualifier_sentence(
-                        sp,
-                        hit_metric_sets=hit_metric_sets,
-                        is_before_hits=before_here,
-                        allow_other_section_metric=(not strict_here),
-                    ):
-                        return True
-        return False
-
     if meta1.source_idx == meta2.source_idx:
-        return _check_one_meta(meta1, meta2)
-    return _check_one_meta(meta1, None) or _check_one_meta(meta2, None)
+        return _check_one_meta(hit_metric_sets, meta1, meta2)
+    return _check_one_meta(hit_metric_sets, meta1, None) or _check_one_meta(hit_metric_sets, meta2, None)

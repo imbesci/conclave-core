@@ -20,18 +20,87 @@ from session_svc.tasks.schemas import (
 )
 
 
+def _set_status(task_id: str, body: StatusIn, db: Database) -> dict:
+    with db.tx() as conn:
+        if body.status == "done":
+            t = conn.execute(
+                "select purpose, parent_task_id from task where task_id = %s", (task_id,)
+            ).fetchone()
+            if t and t["purpose"] not in ("chat", "workflow") and t["parent_task_id"] is None:
+                raise HTTPException(409, "a background run ends with a result")
+        end_run(conn, task_id, body.status, body.usage)
+    return {"ok": True}
+
+
+def _lost(body: RunIdsIn, db: Database) -> dict:
+    ended = []
+    for task_id in body.task_ids:
+        with db.tx() as conn:
+            if conn.execute(
+                f"select 1 from task t where t.task_id = %(id)s and {_SHOULD_HAVE_WORKFLOW} for update of t",
+                {"id": task_id, "age": UNSTARTED_SECONDS},
+            ).fetchone():
+                _end_lost(conn, task_id)
+                ended.append(task_id)
+    return {"ended": ended}
+
+
+def _reopen(task_id: str, db: Database) -> dict:
+    with db.tx() as conn:
+        task = _task(conn, task_id)
+        if task["parent_task_id"] is None:
+            raise HTTPException(400, "only a subagent can be put back to work")
+        parent = conn.execute(
+            "select status from task where task_id = %s for share", (task["parent_task_id"],)
+        ).fetchone()
+        if not parent or parent["status"] != "running":
+            raise HTTPException(409, "parent task is not running")
+        row = conn.execute(
+            """update task set status = 'running', ended_at = null
+                   where task_id = %s and status in ('running', 'done', 'failed') returning *""",
+            (task_id,),
+        ).fetchone()
+        if not row:
+            raise HTTPException(409, "this subagent was stopped")
+        return row
+
+
+def _set_auto_title(task_id: str, body: AutoTitleIn, db: Database) -> dict:
+    cleaned = _sanitize_auto_title(body.title)
+    with db.tx() as conn:
+        task = _task(conn, task_id)
+        if task["parent_task_id"] is not None or task.get("purpose") != "chat":
+            raise HTTPException(400, "auto-title is only valid for root chat tasks")
+        space = _space(conn, task["space_id"], for_update=True)
+        if space["kind"] != "personal" or space["space_id"] == f"personal_{space['created_by']}":
+            raise HTTPException(400, "auto-title only applies to personal sessions")
+        if (
+            task["status"] == "cancelled"
+            and not conn.execute("select 1 from message where task_id = %s limit 1", (task_id,)).fetchone()
+        ):
+            return {"updated": False, "space_id": space["space_id"], "name": space["name"]}
+        row = conn.execute(
+            """update space
+                   set name = %s, title_customized = true, title_source = 'auto'
+                   where space_id = %s
+                     and kind = 'personal'
+                     and space_id <> 'personal_' || created_by
+                     and archived_at is null
+                     and ((not title_customized and title_source in ('default', 'pending'))
+                          or title_source = 'fallback')
+                   returning space_id, name, current_epoch""",
+            (cleaned, space["space_id"]),
+        ).fetchone()
+        if not row:
+            return {"updated": False, "space_id": space["space_id"], "name": space["name"]}
+        hub.publish_space_event(space["space_id"], "renamed", epoch=int(row["current_epoch"]), conn=conn)
+        return {"updated": True, "space_id": row["space_id"], "name": row["name"]}
+
+
 def add_lifecycle_routes(router: APIRouter, db: Database) -> None:
     @router.post("/v1/tasks/{task_id}/status")
     def set_status(task_id: str, body: StatusIn, _=AppCaller) -> dict:
-        with db.tx() as conn:
-            if body.status == "done":
-                t = conn.execute(
-                    "select purpose, parent_task_id from task where task_id = %s", (task_id,)
-                ).fetchone()
-                if t and t["purpose"] not in ("chat", "workflow") and t["parent_task_id"] is None:
-                    raise HTTPException(409, "a background run ends with a result")
-            end_run(conn, task_id, body.status, body.usage)
-        return {"ok": True}
+        return _set_status(task_id, body, db)
 
     @router.post("/v1/tasks/stopped")
     def stopped(body: StoppedIn, _=AppCaller) -> dict:
@@ -59,71 +128,16 @@ def add_lifecycle_routes(router: APIRouter, db: Database) -> None:
     @router.post("/v1/tasks/lost")
     def lost(body: RunIdsIn, _=_AGENTS) -> dict:
         """End the runs whose workflow is gone from Temporal, or over without having told us."""
-        ended = []
-        for task_id in body.task_ids:
-            with db.tx() as conn:
-                if conn.execute(
-                    f"select 1 from task t where t.task_id = %(id)s and {_SHOULD_HAVE_WORKFLOW} for update of t",
-                    {"id": task_id, "age": UNSTARTED_SECONDS},
-                ).fetchone():
-                    _end_lost(conn, task_id)
-                    ended.append(task_id)
-        return {"ended": ended}
+        return _lost(body, db)
 
     @router.post("/v1/tasks/{task_id}/reopen")
     def reopen(task_id: str, _=_AGENTS_WORKER_OR_CORE) -> dict:
         """Put a subagent that is done back to work, for a follow-up from its lead: same task, scope and Python session.
 
         Only while its run goes on. One that was cancelled stays so, as someone stopped it."""
-        with db.tx() as conn:
-            task = _task(conn, task_id)
-            if task["parent_task_id"] is None:
-                raise HTTPException(400, "only a subagent can be put back to work")
-            parent = conn.execute(
-                "select status from task where task_id = %s for share", (task["parent_task_id"],)
-            ).fetchone()
-            if not parent or parent["status"] != "running":
-                raise HTTPException(409, "parent task is not running")
-            row = conn.execute(
-                """update task set status = 'running', ended_at = null
-                   where task_id = %s and status in ('running', 'done', 'failed') returning *""",
-                (task_id,),
-            ).fetchone()
-            if not row:
-                raise HTTPException(409, "this subagent was stopped")
-            return row
+        return _reopen(task_id, db)
 
     @router.post("/v1/tasks/{task_id}/auto-title")
     def set_auto_title(task_id: str, body: AutoTitleIn, _=_AGENTS_WORKER_OR_CORE) -> dict:
         """Apply a solo-LLM-generated title to an untitled personal session; never overwrites a manual rename."""
-        cleaned = _sanitize_auto_title(body.title)
-        with db.tx() as conn:
-            task = _task(conn, task_id)
-            if task["parent_task_id"] is not None or task.get("purpose") != "chat":
-                raise HTTPException(400, "auto-title is only valid for root chat tasks")
-            space = _space(conn, task["space_id"], for_update=True)
-            if space["kind"] != "personal" or space["space_id"] == f"personal_{space['created_by']}":
-                raise HTTPException(400, "auto-title only applies to personal sessions")
-            if (
-                task["status"] == "cancelled"
-                and not conn.execute(
-                    "select 1 from message where task_id = %s limit 1", (task_id,)
-                ).fetchone()
-            ):
-                return {"updated": False, "space_id": space["space_id"], "name": space["name"]}
-            row = conn.execute(
-                """update space
-                   set name = %s, title_customized = true, title_source = 'auto'
-                   where space_id = %s
-                     and kind = 'personal'
-                     and space_id <> 'personal_' || created_by
-                     and archived_at is null
-                     and ((not title_customized and title_source in ('default', 'pending'))
-                          or title_source = 'fallback')
-                   returning space_id, name, current_epoch""",
-                (cleaned, space["space_id"]),
-            ).fetchone()
-            if not row:
-                return {"updated": False, "space_id": space["space_id"], "name": space["name"]}
-            hub.publish_space_event(space["space_id"], "renamed", epoch=int(row["current_epoch"]), conn=conn)
-            return {"updated": True, "space_id": row["space_id"], "name": row["name"]}
+        return _set_auto_title(task_id, body, db)

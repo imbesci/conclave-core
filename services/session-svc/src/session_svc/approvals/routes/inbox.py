@@ -102,35 +102,7 @@ def _load_waiting_items(principal_id: str, conn):
     return approvals, readable_lids, questions, finished, mentions
 
 
-def _load_alerts_and_requests(principal_id: str, conn, readable_lids):
-    from session_svc.features.evaluation import evaluate_features
-
-    eff_features = evaluate_features(conn, principal_id)
-    alert_rows = (
-        conn.execute(
-            """
-                    select r.run_id, r.previous_run_id, r.playbook_id, r.playbook_slug, p.name as playbook_name,
-                           r.space_id, s.name as space_name, r.task_id, r.trigger_kind,
-                           r.delivered_message_id, r.diff_summary, r.completed_at,
-                           m.label_ids as label_ids, m.body->>'text' as text
-                    from playbook_run r
-                    join playbook p on p.playbook_id = r.playbook_id
-                    join space s on s.space_id = r.space_id
-                    join space_member sm on sm.space_id = r.space_id and sm.principal_id = %s
-                    join message m on m.message_id = r.delivered_message_id
-                    where r.status = 'done'
-                      and r.material_change = true
-                      and r.completed_at >= now() - interval '72 hours'
-                      and (s.kind <> 'private' or m.epoch >= sm.joined_epoch)
-                      and m.label_ids <@ %s::int[]
-                    order by r.completed_at desc
-                    limit 10
-                    """,
-            (principal_id, readable_lids),
-        ).fetchall()
-        if eff_features.get("playbooks", True)
-        else []
-    )
+def _load_waiting_requests(principal_id: str, conn, eff_features, alert_rows):
     alerts = [
         {
             "run_id": r["run_id"],
@@ -209,6 +181,38 @@ def _load_alerts_and_requests(principal_id: str, conn, readable_lids):
                     }
                 )
     return eff_features, alerts, feature_requests, calculator_promotions
+
+
+def _load_alerts_and_requests(principal_id: str, conn, readable_lids):
+    from session_svc.features.evaluation import evaluate_features
+
+    eff_features = evaluate_features(conn, principal_id)
+    alert_rows = (
+        conn.execute(
+            """
+                    select r.run_id, r.previous_run_id, r.playbook_id, r.playbook_slug, p.name as playbook_name,
+                           r.space_id, s.name as space_name, r.task_id, r.trigger_kind,
+                           r.delivered_message_id, r.diff_summary, r.completed_at,
+                           m.label_ids as label_ids, m.body->>'text' as text
+                    from playbook_run r
+                    join playbook p on p.playbook_id = r.playbook_id
+                    join space s on s.space_id = r.space_id
+                    join space_member sm on sm.space_id = r.space_id and sm.principal_id = %s
+                    join message m on m.message_id = r.delivered_message_id
+                    where r.status = 'done'
+                      and r.material_change = true
+                      and r.completed_at >= now() - interval '72 hours'
+                      and (s.kind <> 'private' or m.epoch >= sm.joined_epoch)
+                      and m.label_ids <@ %s::int[]
+                    order by r.completed_at desc
+                    limit 10
+                    """,
+            (principal_id, readable_lids),
+        ).fetchall()
+        if eff_features.get("playbooks", True)
+        else []
+    )
+    return _load_waiting_requests(principal_id, conn, eff_features, alert_rows)
 
 
 def _load_memory_requests(principal_id: str, conn, eff_features):

@@ -166,6 +166,115 @@ def _insert_memory(
     return memory
 
 
+def _row_checks(
+    conn,
+    task: dict[str, Any],
+    space: dict[str, Any],
+    scope: str,
+    requester,
+    quote_min_epoch,
+    can_grant_trusted,
+    wording,
+):
+    checks = RowChecks(
+        conn,
+        task,
+        space,
+        scope,
+        requester,
+        quote_min_epoch,
+        has_proof=can_grant_trusted and wording.is_verbatim,
+        authority=wording.authority,
+    )
+    return checks
+
+
+def _existing_to_replace(
+    conn,
+    task: dict[str, Any],
+    space: dict[str, Any],
+    scope: str,
+    supersede_existing: bool,
+    requester,
+    source,
+    wording,
+    checks,
+):
+    existing = ReplaceExisting(
+        conn,
+        task,
+        space,
+        scope,
+        requester,
+        wording,
+        checks,
+        source,
+        supersede_existing=supersede_existing,
+    )
+    return existing
+
+
+def _announce_and_answer(
+    conn,
+    scope: str,
+    origin: str,
+    requester,
+    verified_message,
+    wording,
+    is_active,
+    superseded_id: str | None,
+    memory,
+) -> dict[str, Any]:
+    memory_id = memory["memory_id"]
+    worth_telling = scope == "personal" or superseded_id is not None
+    if is_active and worth_telling and origin in ("agent", "extractor"):
+        _notify_memory_saved(conn, scope, requester, wording.title, wording.labels, superseded_id, memory_id)
+    return {
+        **memory,
+        "action": "superseded" if superseded_id else "created",
+        "superseded_memory_id": superseded_id,
+        "quote_verified": verified_message is not None,
+        "distinct_sessions": count_distinct_evidence_sessions(conn, memory_id),
+        "graduation_ready": False,
+    }
+
+
+def _check_memory_content(
+    conn,
+    task: dict[str, Any],
+    space: dict[str, Any],
+    scope: str,
+    keywords: list[str] | None,
+    requester,
+    wording,
+) -> None:
+    wording.labels = classify_and_check_room_content(
+        conn,
+        space=space,
+        actor=requester,
+        texts=[wording.title, wording.body, *keywords],
+        existing_label_ids=wording.labels,
+        epoch=int(task["epoch"]),
+        enforce_actor=True,
+        enforce_epoch=True,
+        enforce_epoch_on_existing=False,
+        include_space_admission=(scope == "session"),
+    )
+
+
+def _clean_wording(
+    title: str, body: str, subject_key: str, keywords: list[str] | None, quote: str
+) -> tuple[str, str, str, list[str]]:
+    clean_title = clean_memory_title(title)
+    clean_body = clean_memory_body(body)
+    if not clean_body:
+        raise HTTPException(400, "memory body cannot be empty")
+    subject_key = normalize_subject_key(subject_key)
+    keywords = clean_keywords(keywords)
+    assert_no_secrets(clean_title, clean_body, quote, *keywords)
+    return clean_title, clean_body, subject_key, keywords
+
+
 def create_or_reinforce_autonomous_memory(
     conn,
     *,
@@ -197,13 +306,7 @@ def create_or_reinforce_autonomous_memory(
     """
     requester = task["requested_by"]
     _check_capture_is_allowed(conn, requester, space, scope, kind)
-    clean_title = clean_memory_title(title)
-    clean_body = clean_memory_body(body)
-    if not clean_body:
-        raise HTTPException(400, "memory body cannot be empty")
-    subject_key = normalize_subject_key(subject_key)
-    keywords = clean_keywords(keywords)
-    assert_no_secrets(clean_title, clean_body, quote, *keywords)
+    clean_title, clean_body, subject_key, keywords = _clean_wording(title, body, subject_key, keywords, quote)
 
     quote_min_epoch, verified_message = _verified_quote(
         conn, task, space, quote, source_message_id, source_steer_id, requester
@@ -230,18 +333,7 @@ def create_or_reinforce_autonomous_memory(
         can_grant_trusted=can_grant_trusted,
         paraphrase_untrusted=bool(task_untrusted or (origin == "agent" and teammate_exposed)),
     )
-    wording.labels = classify_and_check_room_content(
-        conn,
-        space=space,
-        actor=requester,
-        texts=[wording.title, wording.body, *keywords],
-        existing_label_ids=wording.labels,
-        epoch=int(task["epoch"]),
-        enforce_actor=True,
-        enforce_epoch=True,
-        enforce_epoch_on_existing=False,
-        include_space_admission=(scope == "session"),
-    )
+    _check_memory_content(conn, task, space, scope, keywords, requester, wording)
     is_active = scope == "session" or (asked_to_keep and wording.is_verbatim)
     if not is_active:
         wording.authority = "data"
@@ -250,26 +342,9 @@ def create_or_reinforce_autonomous_memory(
 
     superseded_id: str | None = None
     if is_active:
-        checks = RowChecks(
-            conn,
-            task,
-            space,
-            scope,
-            requester,
-            quote_min_epoch,
-            has_proof=can_grant_trusted and wording.is_verbatim,
-            authority=wording.authority,
-        )
-        existing = ReplaceExisting(
-            conn,
-            task,
-            space,
-            scope,
-            requester,
-            wording,
-            checks,
-            source,
-            supersede_existing=supersede_existing,
+        checks = _row_checks(conn, task, space, scope, requester, quote_min_epoch, can_grant_trusted, wording)
+        existing = _existing_to_replace(
+            conn, task, space, scope, supersede_existing, requester, source, wording, checks
         )
         kept = existing.run(subject_key)
         superseded_id = existing.retirements.supersedes_id
@@ -294,15 +369,6 @@ def create_or_reinforce_autonomous_memory(
         supersedes_id=superseded_id,
         origin=origin,
     )
-    memory_id = memory["memory_id"]
-    worth_telling = scope == "personal" or superseded_id is not None
-    if is_active and worth_telling and origin in ("agent", "extractor"):
-        _notify_memory_saved(conn, scope, requester, wording.title, wording.labels, superseded_id, memory_id)
-    return {
-        **memory,
-        "action": "superseded" if superseded_id else "created",
-        "superseded_memory_id": superseded_id,
-        "quote_verified": verified_message is not None,
-        "distinct_sessions": count_distinct_evidence_sessions(conn, memory_id),
-        "graduation_ready": False,
-    }
+    return _announce_and_answer(
+        conn, scope, origin, requester, verified_message, wording, is_active, superseded_id, memory
+    )

@@ -97,11 +97,7 @@ def _review_apply_card(conn, ask: Ask, plan: dict) -> Proposal:
     )
 
 
-def _review_apply_make(conn, ask: Ask, plan: dict) -> tuple[str, str, dict[str, Any]]:
-    person = ask.who.principal_id
-    wanted = list(dict.fromkeys(ask.args.comment_ids))
-    _in_room(conn, ask, plan, ask.labels)
-    space, _mem, art, mine = viewer_artifact(conn, plan["space_id"], plan["artifact_id"], person)
+def _start_review(conn, ask: Ask, person, wanted, space, art, mine):
     if space.get("archived_at") is not None:
         raise HTTPException(409, "this session is archived")
     require_enabled_model(latest_platform_config(conn), None)
@@ -188,6 +184,15 @@ def _review_apply_make(conn, ask: Ask, plan: dict) -> tuple[str, str, dict[str, 
         source_artifact_ids=[art["artifact_id"]],
         extra_spec={"source_taint_label_ids": labels},
     )
+    return review_id, review
+
+
+def _review_apply_make(conn, ask: Ask, plan: dict) -> tuple[str, str, dict[str, Any]]:
+    person = ask.who.principal_id
+    wanted = list(dict.fromkeys(ask.args.comment_ids))
+    _in_room(conn, ask, plan, ask.labels)
+    space, _mem, art, mine = viewer_artifact(conn, plan["space_id"], plan["artifact_id"], person)
+    review_id, review = _start_review(conn, ask, person, wanted, space, art, mine)
     review_signal(conn, review)
     return (
         "review",

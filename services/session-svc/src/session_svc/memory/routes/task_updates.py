@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, NamedTuple
 
 from conclave_db import Database
 from conclave_labels import label_set_readable
@@ -128,27 +128,22 @@ def _refuse_unverified_change(
         )
 
 
-def _replace_directive_memory(
-    task_id: str,
-    memory_id: str,
-    body: AgentUpdateIn,
-    conn,
-    task,
-    space,
-    requester,
-    row,
-    new_kws,
-    verified_msg,
-    matched_verbatim,
-) -> dict[str, Any]:
-    final_body = matched_verbatim
-    final_title = clean_memory_title(matched_verbatim)[:90] or "Saved memory"
+class _Replacement(NamedTuple):
+    title: str
+    body: str
+    keywords: list[str]
+    said_in: dict[str, Any]
+
+
+def _store_replacement_memory(
+    conn, task, space, requester: str, memory_id: str, row, new: _Replacement
+) -> tuple[list[int], str, dict[str, Any]]:
     new_labels = classify_and_check_room_content(
         conn,
         space=space,
         actor=requester,
-        texts=[final_title, final_body, *new_kws],
-        existing_label_ids=sorted(set(row.get("label_ids") or []) | set(verified_msg.get("label_ids") or [])),
+        texts=[new.title, new.body, *new.keywords],
+        existing_label_ids=sorted(set(row.get("label_ids") or []) | set(new.said_in.get("label_ids") or [])),
         epoch=int(task["epoch"]),
         enforce_actor=True,
         enforce_epoch=True,
@@ -185,10 +180,10 @@ def _replace_directive_memory(
             row["space_id"],
             int(task["epoch"]) if row["scope"] == "session" else None,
             task["task_id"],
-            verified_msg["message_id"],
+            new.said_in["message_id"],
             new_labels,
-            final_title,
-            final_body,
+            new.title,
+            new.body,
             requester,
             bool(row.get("untrusted", False)),
             row["scope"],
@@ -197,7 +192,7 @@ def _replace_directive_memory(
             row["kind"],
             row["authority"],
             row.get("subject_key") or "",
-            new_kws,
+            new.keywords,
             int(row.get("version") or 1) + 1,
             memory_id,
             bool(row.get("shared_room_opt_in", False))
@@ -207,19 +202,10 @@ def _replace_directive_memory(
         ),
     ).fetchone()
     um = dict(inserted)
-    _record_version(conn, um, edited_by=requester, change_note=body.rationale or f"Superseded {memory_id}")
-    add_memory_evidence(
-        conn,
-        memory_id=new_mid,
-        kind="supersede",
-        space_id=space["space_id"],
-        message_id=verified_msg["message_id"],
-        task_id=task["task_id"],
-        speaker_id=requester,
-        quote=matched_verbatim,
-        label_ids=new_labels,
-    )
-    notif_title = "Personal memory updated" if um["scope"] == "personal" else "Session memory updated"
+    return new_labels, new_mid, um
+
+
+def _notify_replacement(conn, requester, final_title, new_labels, new_mid, notif_title) -> None:
     notify(
         conn,
         [requester],
@@ -234,6 +220,40 @@ def _replace_directive_memory(
         dedupe_key=f"mem_upd:{new_mid}",
         link=f"/memories/{new_mid}",
     )
+
+
+def _replace_directive_memory(
+    task_id: str,
+    memory_id: str,
+    body: AgentUpdateIn,
+    conn,
+    task,
+    space,
+    requester,
+    row,
+    new_kws,
+    verified_msg,
+    matched_verbatim,
+) -> dict[str, Any]:
+    final_title = clean_memory_title(matched_verbatim)[:90] or "Saved memory"
+    replacement = _Replacement(final_title, matched_verbatim, new_kws, verified_msg)
+    new_labels, new_mid, um = _store_replacement_memory(
+        conn, task, space, requester, memory_id, row, replacement
+    )
+    _record_version(conn, um, edited_by=requester, change_note=body.rationale or f"Superseded {memory_id}")
+    add_memory_evidence(
+        conn,
+        memory_id=new_mid,
+        kind="supersede",
+        space_id=space["space_id"],
+        message_id=verified_msg["message_id"],
+        task_id=task["task_id"],
+        speaker_id=requester,
+        quote=matched_verbatim,
+        label_ids=new_labels,
+    )
+    notif_title = "Personal memory updated" if um["scope"] == "personal" else "Session memory updated"
+    _notify_replacement(conn, requester, final_title, new_labels, new_mid, notif_title)
     out = {
         "memory_id": um["memory_id"],
         "superseded_memory_id": memory_id,
@@ -244,6 +264,135 @@ def _replace_directive_memory(
     }
     _finish_tool_call(conn, task_id, body.call_id, out)
     return out
+
+
+def _task_memory_update(task_id: str, memory_id: str, body: AgentUpdateIn, db: Database) -> dict[str, Any]:
+    with db.tx() as conn:
+        task, space, info = _active_task_for_context(conn, task_id)
+        _check_memory_task_policy(conn, task, space, "memory.update")
+        if not is_feature_enabled(conn, "memory", task["requested_by"], space_id=space["space_id"]):
+            raise HTTPException(403, "Autonomous memory is disabled by feature flag policy.")
+        claimed, cached = _claim_tool_call(conn, task_id, task["root_task_id"], body.call_id, "memory.update")
+        if not claimed:
+            return cached or {}
+
+        requester, row = _load_memory_to_update(memory_id, body, conn, task, space, info)
+
+        clean_title = clean_memory_title(body.title) if body.title is not None else row["title"]
+        clean_body = clean_memory_body(body.body)
+        if not clean_body:
+            raise HTTPException(400, "memory body cannot be empty")
+        new_kws = (
+            clean_keywords(body.keywords) if body.keywords is not None else list(row.get("keywords") or [])
+        )
+        assert_no_secrets(clean_title, clean_body, body.quote, *new_kws)
+
+        verified_msg, agent_tainted, matched_verbatim = _verify_quote(body, conn, task, space, requester)
+
+        if row["status"] == "active":
+            _refuse_unverified_change(body, row, clean_body, verified_msg, agent_tainted, matched_verbatim)
+            return _replace_directive_memory(
+                task_id,
+                memory_id,
+                body,
+                conn,
+                task,
+                space,
+                requester,
+                row,
+                new_kws,
+                verified_msg,
+                matched_verbatim,
+            )
+
+        body_is_verbatim = bool(
+            verified_msg is not None
+            and not agent_tainted
+            and matched_verbatim
+            and _norm_quote(clean_body) == _norm_quote(matched_verbatim)
+        )
+        if body_is_verbatim:
+            cand_title = clean_memory_title(matched_verbatim)[:90] or "Saved memory"
+            base_labels = sorted(set(row.get("label_ids") or []) | set(verified_msg.get("label_ids") or []))
+            cand_untrusted = bool(row.get("untrusted", False))
+        else:
+            cand_title = clean_title
+            base_labels = sorted(set(row.get("label_ids") or []) | set(_context_label_set(conn, task)))
+            cand_untrusted = bool(row.get("untrusted", False) or agent_tainted)
+        new_labels = classify_and_check_room_content(
+            conn,
+            space=space,
+            actor=requester,
+            texts=[cand_title, clean_body, *new_kws],
+            existing_label_ids=base_labels,
+            epoch=int(task["epoch"]),
+            enforce_actor=True,
+            enforce_epoch=True,
+            enforce_epoch_on_existing=False,
+            include_space_admission=(row["scope"] == "session"),
+        )
+        act_as(conn, requester)
+        updated = conn.execute(
+            """
+                update memory
+                set title = %s, body = %s, keywords = %s, label_ids = %s,
+                    untrusted = %s, version = version + 1, updated_at = now(), updated_by = %s
+                where memory_id = %s
+                returning *
+                """,
+            (cand_title, clean_body, new_kws, new_labels, cand_untrusted, requester, memory_id),
+        ).fetchone()
+        um = dict(updated)
+        _record_version(conn, um, edited_by=requester, change_note=body.rationale or "Agent candidate update")
+        add_memory_evidence(
+            conn,
+            memory_id=memory_id,
+            kind="quote" if body_is_verbatim else "agent_note",
+            space_id=space["space_id"],
+            message_id=verified_msg["message_id"] if verified_msg else body.source_message_id,
+            task_id=task["task_id"],
+            speaker_id=requester if verified_msg else None,
+            quote=matched_verbatim if verified_msg else "",
+            label_ids=new_labels,
+        )
+        out = {
+            "memory_id": um["memory_id"],
+            "version": um["version"],
+            "authority": um["authority"],
+            "status": um["status"],
+            "quote_verified": verified_msg is not None,
+        }
+        _finish_tool_call(conn, task_id, body.call_id, out)
+        return out
+
+
+def _task_memory_request_removal(
+    task_id: str, memory_id: str, body: AgentRemoveRequestIn, db: Database
+) -> dict[str, Any]:
+    with db.tx() as conn:
+        task, space, _info = _active_task_for_context(conn, task_id)
+        _check_memory_task_policy(conn, task, space, "memory.request_removal")
+        claimed, cached = _claim_tool_call(
+            conn, task_id, task["root_task_id"], body.call_id, "memory.request_removal"
+        )
+        if not claimed:
+            return cached or {}
+        res = create_agent_removal_request(
+            conn, task=task, space=space, memory_id=memory_id, rationale=body.rationale
+        )
+        out = (
+            {"removed_directly": True, "memory_id": memory_id, "status": "removed"}
+            if res["removed_directly"]
+            else {
+                "removed_directly": False,
+                "request_id": res["request"]["request_id"],
+                "status": res["request"]["status"],
+                "untrusted_source": bool(res["request"].get("untrusted_source", False)),
+                "message": "Removal request queued in user Inbox; memory stays active until approved.",
+            }
+        )
+        _finish_tool_call(conn, task_id, body.call_id, out)
+        return out
 
 
 def add_task_updates_routes(router: APIRouter, db: Database) -> None:
@@ -259,140 +408,11 @@ def add_task_updates_routes(router: APIRouter, db: Database) -> None:
         - Unquoted or untrusted edits of `active` memories are REFUSED (closes Decision #3 removal bypass!).
         - Candidate edits inherit full task read_log labels & untrusted flag unless verbatim from requester.
         """
-        with db.tx() as conn:
-            task, space, info = _active_task_for_context(conn, task_id)
-            _check_memory_task_policy(conn, task, space, "memory.update")
-            if not is_feature_enabled(conn, "memory", task["requested_by"], space_id=space["space_id"]):
-                raise HTTPException(403, "Autonomous memory is disabled by feature flag policy.")
-            claimed, cached = _claim_tool_call(
-                conn, task_id, task["root_task_id"], body.call_id, "memory.update"
-            )
-            if not claimed:
-                return cached or {}
-
-            requester, row = _load_memory_to_update(memory_id, body, conn, task, space, info)
-
-            clean_title = clean_memory_title(body.title) if body.title is not None else row["title"]
-            clean_body = clean_memory_body(body.body)
-            if not clean_body:
-                raise HTTPException(400, "memory body cannot be empty")
-            new_kws = (
-                clean_keywords(body.keywords)
-                if body.keywords is not None
-                else list(row.get("keywords") or [])
-            )
-            assert_no_secrets(clean_title, clean_body, body.quote, *new_kws)
-
-            verified_msg, agent_tainted, matched_verbatim = _verify_quote(body, conn, task, space, requester)
-
-            if row["status"] == "active":
-                _refuse_unverified_change(
-                    body, row, clean_body, verified_msg, agent_tainted, matched_verbatim
-                )
-                return _replace_directive_memory(
-                    task_id,
-                    memory_id,
-                    body,
-                    conn,
-                    task,
-                    space,
-                    requester,
-                    row,
-                    new_kws,
-                    verified_msg,
-                    matched_verbatim,
-                )
-
-            body_is_verbatim = bool(
-                verified_msg is not None
-                and not agent_tainted
-                and matched_verbatim
-                and _norm_quote(clean_body) == _norm_quote(matched_verbatim)
-            )
-            if body_is_verbatim:
-                cand_title = clean_memory_title(matched_verbatim)[:90] or "Saved memory"
-                base_labels = sorted(
-                    set(row.get("label_ids") or []) | set(verified_msg.get("label_ids") or [])
-                )
-                cand_untrusted = bool(row.get("untrusted", False))
-            else:
-                cand_title = clean_title
-                base_labels = sorted(set(row.get("label_ids") or []) | set(_context_label_set(conn, task)))
-                cand_untrusted = bool(row.get("untrusted", False) or agent_tainted)
-            new_labels = classify_and_check_room_content(
-                conn,
-                space=space,
-                actor=requester,
-                texts=[cand_title, clean_body, *new_kws],
-                existing_label_ids=base_labels,
-                epoch=int(task["epoch"]),
-                enforce_actor=True,
-                enforce_epoch=True,
-                enforce_epoch_on_existing=False,
-                include_space_admission=(row["scope"] == "session"),
-            )
-            act_as(conn, requester)
-            updated = conn.execute(
-                """
-                update memory
-                set title = %s, body = %s, keywords = %s, label_ids = %s,
-                    untrusted = %s, version = version + 1, updated_at = now(), updated_by = %s
-                where memory_id = %s
-                returning *
-                """,
-                (cand_title, clean_body, new_kws, new_labels, cand_untrusted, requester, memory_id),
-            ).fetchone()
-            um = dict(updated)
-            _record_version(
-                conn, um, edited_by=requester, change_note=body.rationale or "Agent candidate update"
-            )
-            add_memory_evidence(
-                conn,
-                memory_id=memory_id,
-                kind="quote" if body_is_verbatim else "agent_note",
-                space_id=space["space_id"],
-                message_id=verified_msg["message_id"] if verified_msg else body.source_message_id,
-                task_id=task["task_id"],
-                speaker_id=requester if verified_msg else None,
-                quote=matched_verbatim if verified_msg else "",
-                label_ids=new_labels,
-            )
-            out = {
-                "memory_id": um["memory_id"],
-                "version": um["version"],
-                "authority": um["authority"],
-                "status": um["status"],
-                "quote_verified": verified_msg is not None,
-            }
-            _finish_tool_call(conn, task_id, body.call_id, out)
-            return out
+        return _task_memory_update(task_id, memory_id, body, db)
 
     @router.post("/v1/tasks/{task_id}/memories/{memory_id}/request-removal")
     def task_memory_request_removal(
         task_id: str, memory_id: str, body: AgentRemoveRequestIn, _=_AgentsOrCoreCaller
     ) -> dict[str, Any]:
         """Idempotent agent tool `memory__request_removal` (Locked Decision #3, M10 lock + claim-first)."""
-        with db.tx() as conn:
-            task, space, _info = _active_task_for_context(conn, task_id)
-            _check_memory_task_policy(conn, task, space, "memory.request_removal")
-            claimed, cached = _claim_tool_call(
-                conn, task_id, task["root_task_id"], body.call_id, "memory.request_removal"
-            )
-            if not claimed:
-                return cached or {}
-            res = create_agent_removal_request(
-                conn, task=task, space=space, memory_id=memory_id, rationale=body.rationale
-            )
-            out = (
-                {"removed_directly": True, "memory_id": memory_id, "status": "removed"}
-                if res["removed_directly"]
-                else {
-                    "removed_directly": False,
-                    "request_id": res["request"]["request_id"],
-                    "status": res["request"]["status"],
-                    "untrusted_source": bool(res["request"].get("untrusted_source", False)),
-                    "message": "Removal request queued in user Inbox; memory stays active until approved.",
-                }
-            )
-            _finish_tool_call(conn, task_id, body.call_id, out)
-            return out
+        return _task_memory_request_removal(task_id, memory_id, body, db)

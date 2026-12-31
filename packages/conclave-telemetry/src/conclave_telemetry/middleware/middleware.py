@@ -36,6 +36,19 @@ from conclave_telemetry.trace_headers import (
 http_log = logging.getLogger("conclave.http")
 
 
+def _start_request_trace(parent_ctx, long_lived):
+    token = otel_context.attach(parent_ctx)
+    tid = current_trace_id()
+    tp = current_trace_headers().get("traceparent")
+    if long_lived:
+        otel_context.detach(token)
+        token = otel_context.attach(otel_context.set_value(_SUPPRESS_INSTRUMENTATION_KEY, True, Context()))
+    elif tid is None:
+        otel_context.detach(token)
+        token = otel_context.attach(otel_context.set_value(_SUPPRESS_INSTRUMENTATION_KEY, True, Context()))
+    return token, tid, tp
+
+
 class ObservabilityMiddleware:
     """Unified W3C tracing, response header propagation, and structured access logging ASGI middleware."""
 
@@ -110,6 +123,59 @@ class ObservabilityMiddleware:
                 )
             otel_context.detach(clean_token)
 
+    def _log_quiet_request(
+        self,
+        scope: dict[str, Any],
+        dur_ms,
+        method,
+        path,
+        exc_raised: Exception | None,
+        cancelled,
+        long_lived,
+        effective_status,
+    ) -> None:
+        if self.log_requests and (
+            path not in self.quiet_log_paths
+            or (effective_status is not None and effective_status >= 400)
+            or exc_raised is not None
+        ):
+            self._emit_http_log(
+                scope,
+                method,
+                _resolve_route(scope),
+                effective_status,
+                dur_ms,
+                exc_raised,
+                cancelled=cancelled,
+                long_lived=long_lived,
+            )
+
+    def _log_request(
+        self,
+        scope: dict[str, Any],
+        dur_ms,
+        method,
+        path,
+        exc_raised: Exception | None,
+        cancelled,
+        effective_status,
+        route,
+    ) -> None:
+        if self.log_requests and (
+            path not in self.quiet_log_paths
+            or (effective_status is not None and effective_status >= 400)
+            or exc_raised is not None
+        ):
+            self._emit_http_log(
+                scope,
+                method,
+                route,
+                effective_status,
+                dur_ms,
+                exc_raised,
+                cancelled=cancelled,
+            )
+
     async def _handle_http(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
         headers = _headers_dict(scope)
         method = str(scope.get("method", "GET")).upper()
@@ -118,69 +184,72 @@ class ObservabilityMiddleware:
         parent_ctx = extract_trace_context(headers)
         skip_span = _should_skip_span(path, self.excluded_span_paths)
         t0 = time.perf_counter()
+        if skip_span:
+            await self._handle_quietly(scope, receive, send, method, path, caller, parent_ctx, t0)
+        else:
+            await self._handle_in_span(scope, receive, send, method, path, caller, parent_ctx, t0)
+
+    async def _handle_quietly(
+        self,
+        scope: dict[str, Any],
+        receive: Any,
+        send: Any,
+        method: str,
+        path: str,
+        caller: str | None,
+        parent_ctx,
+        t0: float,
+    ) -> None:
         status_code: int | None = None
         exc_raised: Exception | None = None
         cancelled = False
 
-        if skip_span:
-            long_lived = _is_long_lived_stream(path)
-            token = otel_context.attach(parent_ctx)
-            tid = current_trace_id()
-            tp = current_trace_headers().get("traceparent")
-            if long_lived:
-                otel_context.detach(token)
-                token = otel_context.attach(
-                    otel_context.set_value(_SUPPRESS_INSTRUMENTATION_KEY, True, Context())
-                )
-            elif tid is None:
-                otel_context.detach(token)
-                token = otel_context.attach(
-                    otel_context.set_value(_SUPPRESS_INSTRUMENTATION_KEY, True, Context())
-                )
+        long_lived = _is_long_lived_stream(path)
+        token, tid, tp = _start_request_trace(parent_ctx, long_lived)
 
-            async def _send_passthrough(message: dict[str, Any]) -> None:
-                nonlocal status_code
-                if message.get("type") == "http.response.start":
-                    status_code = int(message.get("status", 200))
-                    message = {
-                        **message,
-                        "headers": _inject_response_trace_headers(
-                            list(message.get("headers") or ()), tid, tp
-                        ),
-                    }
-                await send(message)
+        async def _send_passthrough(message: dict[str, Any]) -> None:
+            nonlocal status_code
+            if message.get("type") == "http.response.start":
+                status_code = int(message.get("status", 200))
+                message = {
+                    **message,
+                    "headers": _inject_response_trace_headers(list(message.get("headers") or ()), tid, tp),
+                }
+            await send(message)
 
-            try:
-                with domain_context(service=self.service_name, caller_service=caller):
-                    await self.app(scope, receive, _send_passthrough)
-            except Exception as exc:
-                exc_raised = exc
-                raise
-            except BaseException:
-                cancelled = True
-                raise
-            finally:
-                dur_ms = round((time.perf_counter() - t0) * 1000.0, 2)
-                effective_status = (
-                    status_code if status_code is not None else (500 if exc_raised is not None else None)
-                )
-                if self.log_requests and (
-                    path not in self.quiet_log_paths
-                    or (effective_status is not None and effective_status >= 400)
-                    or exc_raised is not None
-                ):
-                    self._emit_http_log(
-                        scope,
-                        method,
-                        _resolve_route(scope),
-                        effective_status,
-                        dur_ms,
-                        exc_raised,
-                        cancelled=cancelled,
-                        long_lived=long_lived,
-                    )
-                otel_context.detach(token)
-            return
+        try:
+            with domain_context(service=self.service_name, caller_service=caller):
+                await self.app(scope, receive, _send_passthrough)
+        except Exception as exc:
+            exc_raised = exc
+            raise
+        except BaseException:
+            cancelled = True
+            raise
+        finally:
+            dur_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+            effective_status = (
+                status_code if status_code is not None else (500 if exc_raised is not None else None)
+            )
+            self._log_quiet_request(
+                scope, dur_ms, method, path, exc_raised, cancelled, long_lived, effective_status
+            )
+            otel_context.detach(token)
+
+    async def _handle_in_span(
+        self,
+        scope: dict[str, Any],
+        receive: Any,
+        send: Any,
+        method: str,
+        path: str,
+        caller: str | None,
+        parent_ctx,
+        t0: float,
+    ) -> None:
+        status_code: int | None = None
+        exc_raised: Exception | None = None
+        cancelled = False
 
         span_attrs: dict[str, Any] = {
             "http.request.method": method,
@@ -244,20 +313,9 @@ class ObservabilityMiddleware:
                         if effective_status >= 500 and exc_raised is None and not cancelled:
                             span.set_status(StatusCode.ERROR, f"HTTP {effective_status}")
                     dur_ms = round((time.perf_counter() - t0) * 1000.0, 2)
-                    if self.log_requests and (
-                        path not in self.quiet_log_paths
-                        or (effective_status is not None and effective_status >= 400)
-                        or exc_raised is not None
-                    ):
-                        self._emit_http_log(
-                            scope,
-                            method,
-                            route,
-                            effective_status,
-                            dur_ms,
-                            exc_raised,
-                            cancelled=cancelled,
-                        )
+                    self._log_request(
+                        scope, dur_ms, method, path, exc_raised, cancelled, effective_status, route
+                    )
 
     def _emit_http_log(
         self,

@@ -56,33 +56,7 @@ def _load_waiting_launches(conn, room, busy: set[str]):
     return rows
 
 
-def _start_launch(create_task, conn, row, spec, parent_carrier):
-    if parent_carrier:
-        set_tx_trace_context(
-            conn,
-            trace_id=row.get("trace_id"),
-            traceparent=row.get("traceparent"),
-        )
-    if row["purpose"] == "workflow":
-        wfr = conn.execute(
-            """select r.run_id, w.enabled, w.space_id
-                                       from workflow_run r join workflow_agent w using (workflow_id)
-                                       where r.run_id = %s and r.status = 'queued'""",
-            (row["purpose_ref"],),
-        ).fetchone()
-        if not wfr or not wfr["enabled"]:
-            raise HTTPException(409, "workflow was deleted or paused before start")
-        space_active = conn.execute(
-            """select count(*)::int as n from task t
-                                       where t.space_id = %s and t.purpose = 'workflow' and t.status = 'running'
-                                         and t.parent_task_id is null
-                                         and not exists (
-                                           select 1 from approval a where a.task_id = t.task_id and a.status = 'pending'
-                                         )""",
-            (row["space_id"],),
-        ).fetchone()["n"]
-        if space_active >= 3:
-            raise _RoomBusy
+def _create_launched_task(create_task, conn, row, spec):
     task = create_task(
         conn,
         NewTask(
@@ -160,6 +134,36 @@ def _start_launch(create_task, conn, row, spec, parent_carrier):
         space_id=row["space_id"],
     )
     return task
+
+
+def _start_launch(create_task, conn, row, spec, parent_carrier):
+    if parent_carrier:
+        set_tx_trace_context(
+            conn,
+            trace_id=row.get("trace_id"),
+            traceparent=row.get("traceparent"),
+        )
+    if row["purpose"] == "workflow":
+        wfr = conn.execute(
+            """select r.run_id, w.enabled, w.space_id
+                                       from workflow_run r join workflow_agent w using (workflow_id)
+                                       where r.run_id = %s and r.status = 'queued'""",
+            (row["purpose_ref"],),
+        ).fetchone()
+        if not wfr or not wfr["enabled"]:
+            raise HTTPException(409, "workflow was deleted or paused before start")
+        space_active = conn.execute(
+            """select count(*)::int as n from task t
+                                       where t.space_id = %s and t.purpose = 'workflow' and t.status = 'running'
+                                         and t.parent_task_id is null
+                                         and not exists (
+                                           select 1 from approval a where a.task_id = t.task_id and a.status = 'pending'
+                                         )""",
+            (row["space_id"],),
+        ).fetchone()["n"]
+        if space_active >= 3:
+            raise _RoomBusy
+    return _create_launched_task(create_task, conn, row, spec)
 
 
 def add_claiming_routes(router: APIRouter, db: Database, create_task) -> None:

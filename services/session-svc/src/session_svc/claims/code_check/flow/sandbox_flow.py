@@ -129,18 +129,7 @@ class _SandboxFlow(
         c.has_exported_file = self.has_exported_file
         return c
 
-    def _merge_branches(self, branches: list[_SandboxFlow]) -> None:
-        """Conservatively merge control-flow branches: intersect trusted bindings, union untrusted/StringIO flags."""
-        if not branches:
-            return
-        if any(b.rejected for b in branches):
-            self.rejected = True
-            return
-        live = [b for b in branches if not b.terminated]
-        if not live:
-            self.terminated = True
-            return
-        branches = live
+    def _merge_branch_facts(self, branches: list[_SandboxFlow]) -> None:
         all_assigned = set().union(*(b.assigned for b in branches))
         merged_non_init_untainted = set.union(*(b.non_init_untainted for b in branches))
         for name in all_assigned:
@@ -229,3 +218,17 @@ class _SandboxFlow(
         self.mutated_unit_fields = set.union(*(b.mutated_unit_fields for b in branches))
         self.has_exported_file = self.has_exported_file or any(b.has_exported_file for b in branches)
         self.has_tainted_output = self.has_tainted_output or any(b.has_tainted_output for b in branches)
+
+    def _merge_branches(self, branches: list[_SandboxFlow]) -> None:
+        """Conservatively merge control-flow branches: intersect trusted bindings, union untrusted/StringIO flags."""
+        if not branches:
+            return
+        if any(b.rejected for b in branches):
+            self.rejected = True
+            return
+        live = [b for b in branches if not b.terminated]
+        if not live:
+            self.terminated = True
+            return
+        branches = live
+        self._merge_branch_facts(branches)

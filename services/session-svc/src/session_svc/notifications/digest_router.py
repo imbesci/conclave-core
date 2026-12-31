@@ -47,48 +47,26 @@ def _validate_http_url(raw: str) -> str:
     return url
 
 
-def build_digest_router(db: Database) -> APIRouter:
-    router = APIRouter()
-
-    @router.post("/v1/tasks/{task_id}/digest")
-    def publish_digest_item(task_id: str, body: DigestPublishIn, _=ServiceCaller) -> dict:
-        """Publish a relevance-scored digest item from an agent task (stamps IFC labels and epoch)."""
-        clean_url = _validate_http_url(body.source_url)
-        clean_tags = [str(t).strip()[:40] for t in body.tags if str(t).strip()][:15]
-        with db.tx() as conn:
-            task = _task(conn, task_id)
-            if task["status"] != "running":
-                raise HTTPException(409, f"task is {task['status']}")
-            space = conn.execute("select * from space where space_id = %s", (task["space_id"],)).fetchone()
-            if not space:
-                raise HTTPException(404, "unknown space")
-            from session_svc.config.tool_policy import check_tool_policy_allowed
-
-            blocked = check_tool_policy_allowed(conn, task, space, "digest.publish")
-            if blocked:
-                raise HTTPException(403, blocked)
-            ep = epoch_info(conn, task["space_id"], task["epoch"])
-            if not ep or ep.get("end_reason") == "revocation":
-                raise HTTPException(409, "epoch ended by an entitlement change")
-            label_ids = _context_label_set(conn, task)
-            if not label_set_readable(label_ids, set(ep["permitted_label_ids"])):
-                raise HTTPException(403, "digest item labels exceed epoch scope")
-            wf = workflow_for_task(conn, task)
-            if space["kind"] != "personal":
-                read_oauth = conn.execute(
-                    """select 1 from read_log rl
+def _store_digest_item(body: DigestPublishIn, clean_url, clean_tags, conn, task, space, ep):
+    label_ids = _context_label_set(conn, task)
+    if not label_set_readable(label_ids, set(ep["permitted_label_ids"])):
+        raise HTTPException(403, "digest item labels exceed epoch scope")
+    wf = workflow_for_task(conn, task)
+    if space["kind"] != "personal":
+        read_oauth = conn.execute(
+            """select 1 from read_log rl
                        join connector_config cc on cc.server_id = rl.server
                        where rl.root_task_id = %s and cc.auth_type = 'user_oauth' limit 1""",
-                    (task["root_task_id"],),
-                ).fetchone()
-                if read_oauth:
-                    raise HTTPException(403, "cannot publish personal OAuth data to a shared room digest")
-            principal_id = task["requested_by"] if space["kind"] == "personal" else None
-            item_id = new_id("dig")
-            dedupe_key = body.dedupe_key.strip()[:200]
-            if dedupe_key:
-                row = conn.execute(
-                    """
+            (task["root_task_id"],),
+        ).fetchone()
+        if read_oauth:
+            raise HTTPException(403, "cannot publish personal OAuth data to a shared room digest")
+    principal_id = task["requested_by"] if space["kind"] == "personal" else None
+    item_id = new_id("dig")
+    dedupe_key = body.dedupe_key.strip()[:200]
+    if dedupe_key:
+        row = conn.execute(
+            """
                     insert into digest_item (
                       item_id, space_id, principal_id, workflow_id, task_id, epoch, label_ids,
                       title, summary, source_name, source_url, relevance_score, tags,
@@ -109,28 +87,28 @@ def build_digest_router(db: Database) -> APIRouter:
                           updated_at = now()
                     returning *
                     """,
-                    (
-                        item_id,
-                        task["space_id"],
-                        principal_id,
-                        wf["workflow_id"] if wf else None,
-                        task["task_id"],
-                        task["epoch"],
-                        label_ids,
-                        body.title.strip(),
-                        body.summary.strip(),
-                        body.source_name.strip(),
-                        clean_url,
-                        body.relevance_score,
-                        clean_tags,
-                        body.suggested_action.strip(),
-                        body.suggested_prompt.strip(),
-                        dedupe_key,
-                    ),
-                ).fetchone()
-            else:
-                row = conn.execute(
-                    """
+            (
+                item_id,
+                task["space_id"],
+                principal_id,
+                wf["workflow_id"] if wf else None,
+                task["task_id"],
+                task["epoch"],
+                label_ids,
+                body.title.strip(),
+                body.summary.strip(),
+                body.source_name.strip(),
+                clean_url,
+                body.relevance_score,
+                clean_tags,
+                body.suggested_action.strip(),
+                body.suggested_prompt.strip(),
+                dedupe_key,
+            ),
+        ).fetchone()
+    else:
+        row = conn.execute(
+            """
                     insert into digest_item (
                       item_id, space_id, principal_id, workflow_id, task_id, epoch, label_ids,
                       title, summary, source_name, source_url, relevance_score, tags,
@@ -139,55 +117,52 @@ def build_digest_router(db: Database) -> APIRouter:
                     values (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, '')
                     returning *
                     """,
-                    (
-                        item_id,
-                        task["space_id"],
-                        principal_id,
-                        wf["workflow_id"] if wf else None,
-                        task["task_id"],
-                        task["epoch"],
-                        label_ids,
-                        body.title.strip(),
-                        body.summary.strip(),
-                        body.source_name.strip(),
-                        clean_url,
-                        body.relevance_score,
-                        clean_tags,
-                        body.suggested_action.strip(),
-                        body.suggested_prompt.strip(),
-                    ),
-                ).fetchone()
-        return {"ok": True, "item_id": row["item_id"], "relevance_score": row["relevance_score"]}
+            (
+                item_id,
+                task["space_id"],
+                principal_id,
+                wf["workflow_id"] if wf else None,
+                task["task_id"],
+                task["epoch"],
+                label_ids,
+                body.title.strip(),
+                body.summary.strip(),
+                body.source_name.strip(),
+                clean_url,
+                body.relevance_score,
+                clean_tags,
+                body.suggested_action.strip(),
+                body.suggested_prompt.strip(),
+            ),
+        ).fetchone()
+    return row
 
-    @router.get("/v1/tasks/{task_id}/digest/feedback")
-    def get_digest_feedback(task_id: str, limit: int = 30, _=ServiceCaller) -> dict:
-        """Let the Daily Digest agent inspect feedback with strict epoch, IFC read_log taint, and per-user privacy (M8)."""
-        cap = max(1, min(limit, 50))
-        with db.tx() as conn:
-            task = _task(conn, task_id)
-            if task["status"] != "running":
-                raise HTTPException(409, f"task is {task['status']}")
-            space = conn.execute("select * from space where space_id = %s", (task["space_id"],)).fetchone()
-            if not space:
-                raise HTTPException(404, "unknown space")
-            from session_svc.config.tool_policy import check_tool_policy_allowed
 
-            blocked = check_tool_policy_allowed(conn, task, space, "digest.feedback")
-            if blocked:
-                raise HTTPException(403, blocked)
-            ep = epoch_info(conn, task["space_id"], task["epoch"])
-            if not ep or ep.get("end_reason") == "revocation":
-                raise HTTPException(409, "epoch ended by an entitlement change")
-            permitted = set(ep["permitted_label_ids"])
-            min_ep = _room_file_min_epoch(conn, space) if space["kind"] == "private" else 0
-            req_p = conn.execute(
-                "select is_service from principal where principal_id = %s", (task["requested_by"],)
-            ).fetchone()
-            is_service = bool(req_p and req_p.get("is_service"))
+def _publish_digest_item(task_id: str, body: DigestPublishIn, db: Database) -> dict:
+    clean_url = _validate_http_url(body.source_url)
+    clean_tags = [str(t).strip()[:40] for t in body.tags if str(t).strip()][:15]
+    with db.tx() as conn:
+        task = _task(conn, task_id)
+        if task["status"] != "running":
+            raise HTTPException(409, f"task is {task['status']}")
+        space = conn.execute("select * from space where space_id = %s", (task["space_id"],)).fetchone()
+        if not space:
+            raise HTTPException(404, "unknown space")
+        from session_svc.config.tool_policy import check_tool_policy_allowed
 
-            if is_service:
-                rows = conn.execute(
-                    """
+        blocked = check_tool_policy_allowed(conn, task, space, "digest.publish")
+        if blocked:
+            raise HTTPException(403, blocked)
+        ep = epoch_info(conn, task["space_id"], task["epoch"])
+        if not ep or ep.get("end_reason") == "revocation":
+            raise HTTPException(409, "epoch ended by an entitlement change")
+        row = _store_digest_item(body, clean_url, clean_tags, conn, task, space, ep)
+    return {"ok": True, "item_id": row["item_id"], "relevance_score": row["relevance_score"]}
+
+
+def _summarize_feedback(conn, task, space, permitted, min_ep) -> dict:
+    rows = conn.execute(
+        """
                     select d.tags, d.source_name, d.epoch, d.label_ids, us.status as feedback_status
                     from digest_item d
                     join digest_user_state us on us.item_id = d.item_id
@@ -195,36 +170,64 @@ def build_digest_router(db: Database) -> APIRouter:
                     order by us.updated_at desc
                     limit 200
                     """,
-                    (task["space_id"],),
-                ).fetchall()
-                dismissed_tags: dict[str, int] = {}
-                saved_tags: dict[str, int] = {}
-                seen_lids: set[int] = set()
-                for r in rows:
-                    if space["kind"] == "private" and int(r["epoch"]) < min_ep:
-                        continue
-                    if not label_set_readable(r["label_ids"], permitted):
-                        continue
-                    seen_lids.update(int(x) for x in (r["label_ids"] or []))
-                    bucket = dismissed_tags if r["feedback_status"] == "dismissed" else saved_tags
-                    for tag in r["tags"] or []:
-                        bucket[tag] = bucket.get(tag, 0) + 1
-                for lid in sorted(seen_lids):
-                    conn.execute(
-                        """insert into read_log (task_id, root_task_id, label_id, server, object_ref, evidence)
+        (task["space_id"],),
+    ).fetchall()
+    dismissed_tags: dict[str, int] = {}
+    saved_tags: dict[str, int] = {}
+    seen_lids: set[int] = set()
+    for r in rows:
+        if space["kind"] == "private" and int(r["epoch"]) < min_ep:
+            continue
+        if not label_set_readable(r["label_ids"], permitted):
+            continue
+        seen_lids.update(int(x) for x in (r["label_ids"] or []))
+        bucket = dismissed_tags if r["feedback_status"] == "dismissed" else saved_tags
+        for tag in r["tags"] or []:
+            bucket[tag] = bucket.get(tag, 0) + 1
+    for lid in sorted(seen_lids):
+        conn.execute(
+            """insert into read_log (task_id, root_task_id, label_id, server, object_ref, evidence)
                            values (%s, %s, %s, 'digest', 'feedback_agg', '{}')""",
-                        (task["task_id"], task["root_task_id"], lid),
-                    )
-                return {
-                    "feedback": [],
-                    "aggregated": {
-                        "dismissed_tags": dismissed_tags,
-                        "saved_tags": saved_tags,
-                    },
-                }
+            (task["task_id"], task["root_task_id"], lid),
+        )
+    return {
+        "feedback": [],
+        "aggregated": {
+            "dismissed_tags": dismissed_tags,
+            "saved_tags": saved_tags,
+        },
+    }
 
-            rows = conn.execute(
-                """
+
+def _get_digest_feedback(task_id: str, limit: int, db: Database) -> dict:
+    cap = max(1, min(limit, 50))
+    with db.tx() as conn:
+        task = _task(conn, task_id)
+        if task["status"] != "running":
+            raise HTTPException(409, f"task is {task['status']}")
+        space = conn.execute("select * from space where space_id = %s", (task["space_id"],)).fetchone()
+        if not space:
+            raise HTTPException(404, "unknown space")
+        from session_svc.config.tool_policy import check_tool_policy_allowed
+
+        blocked = check_tool_policy_allowed(conn, task, space, "digest.feedback")
+        if blocked:
+            raise HTTPException(403, blocked)
+        ep = epoch_info(conn, task["space_id"], task["epoch"])
+        if not ep or ep.get("end_reason") == "revocation":
+            raise HTTPException(409, "epoch ended by an entitlement change")
+        permitted = set(ep["permitted_label_ids"])
+        min_ep = _room_file_min_epoch(conn, space) if space["kind"] == "private" else 0
+        req_p = conn.execute(
+            "select is_service from principal where principal_id = %s", (task["requested_by"],)
+        ).fetchone()
+        is_service = bool(req_p and req_p.get("is_service"))
+
+        if is_service:
+            return _summarize_feedback(conn, task, space, permitted, min_ep)
+
+        rows = conn.execute(
+            """
                 select d.item_id, d.title, d.source_name, d.tags, d.relevance_score, d.epoch, d.label_ids,
                        us.status as feedback_status
                 from digest_item d
@@ -235,61 +238,60 @@ def build_digest_router(db: Database) -> APIRouter:
                 order by us.updated_at desc
                 limit %s
                 """,
-                (task["requested_by"], task["space_id"], task["requested_by"], cap * 2),
-            ).fetchall()
-            items: list[dict] = []
-            seen_lids = set()
-            for r in rows:
-                if space["kind"] == "private" and int(r["epoch"]) < min_ep:
-                    continue
-                if not label_set_readable(r["label_ids"], permitted):
-                    continue
-                seen_lids.update(int(x) for x in (r["label_ids"] or []))
-                items.append(
-                    {
-                        "title": r["title"],
-                        "source_name": r["source_name"],
-                        "tags": r["tags"],
-                        "relevance_score": r["relevance_score"],
-                        "status": r["feedback_status"],
-                    }
-                )
-                if len(items) >= cap:
-                    break
-            for lid in sorted(seen_lids):
-                conn.execute(
-                    """insert into read_log (task_id, root_task_id, label_id, server, object_ref, evidence)
+            (task["requested_by"], task["space_id"], task["requested_by"], cap * 2),
+        ).fetchall()
+        items: list[dict] = []
+        seen_lids = set()
+        for r in rows:
+            if space["kind"] == "private" and int(r["epoch"]) < min_ep:
+                continue
+            if not label_set_readable(r["label_ids"], permitted):
+                continue
+            seen_lids.update(int(x) for x in (r["label_ids"] or []))
+            items.append(
+                {
+                    "title": r["title"],
+                    "source_name": r["source_name"],
+                    "tags": r["tags"],
+                    "relevance_score": r["relevance_score"],
+                    "status": r["feedback_status"],
+                }
+            )
+            if len(items) >= cap:
+                break
+        for lid in sorted(seen_lids):
+            conn.execute(
+                """insert into read_log (task_id, root_task_id, label_id, server, object_ref, evidence)
                        values (%s, %s, %s, 'digest', 'feedback', '{}')""",
-                    (task["task_id"], task["root_task_id"], lid),
-                )
-        return {"feedback": items}
+                (task["task_id"], task["root_task_id"], lid),
+            )
+    return {"feedback": items}
 
-    @router.get("/v1/digest")
-    def list_digest(
-        viewer: str,
-        min_score: int | None = None,
-        status: Literal["active", "saved", "dismissed", "acted", "all"] = "active",
-        limit: int = 40,
-        _=EdgeOrCoreCaller,
-    ) -> dict:
-        """Return viewer-scoped Daily Digest items filtered by membership, epoch, IFC labels, and sensitivity."""
-        cap = max(1, min(limit, 100))
-        with db.tx() as conn:
-            require_active_principal(conn, viewer)
-            expire_wall_crossings(conn, principal_id=viewer)
-            mine = sorted(viewer_permitted(conn, viewer))
-            saved_sensitivity = 50
-            pref = conn.execute(
-                "select extras from user_preference where principal_id = %s", (viewer,)
-            ).fetchone()
-            if pref and isinstance(pref.get("extras"), dict):
-                raw_s = pref["extras"].get("digest_sensitivity")
-                if isinstance(raw_s, int) and 0 <= raw_s <= 100:
-                    saved_sensitivity = raw_s
-            threshold = max(0, min(100, min_score)) if min_score is not None else saved_sensitivity
 
-            rows = conn.execute(
-                """
+def _list_digest(
+    viewer: str,
+    min_score: int | None,
+    status: Literal["active", "saved", "dismissed", "acted", "all"],
+    limit: int,
+    db: Database,
+) -> dict:
+    cap = max(1, min(limit, 100))
+    with db.tx() as conn:
+        require_active_principal(conn, viewer)
+        expire_wall_crossings(conn, principal_id=viewer)
+        mine = sorted(viewer_permitted(conn, viewer))
+        saved_sensitivity = 50
+        pref = conn.execute(
+            "select extras from user_preference where principal_id = %s", (viewer,)
+        ).fetchone()
+        if pref and isinstance(pref.get("extras"), dict):
+            raw_s = pref["extras"].get("digest_sensitivity")
+            if isinstance(raw_s, int) and 0 <= raw_s <= 100:
+                saved_sensitivity = raw_s
+        threshold = max(0, min(100, min_score)) if min_score is not None else saved_sensitivity
+
+        rows = conn.execute(
+            """
                 select d.item_id, d.space_id, s.name as space_name, s.kind as space_kind,
                        d.principal_id, d.workflow_id, d.task_id, d.title, d.summary,
                        d.source_name, d.source_url, d.relevance_score, d.tags,
@@ -305,54 +307,83 @@ def build_digest_router(db: Database) -> APIRouter:
                 order by d.created_at desc
                 limit 300
                 """,
-                (viewer, viewer, viewer, mine),
-            ).fetchall()
+            (viewer, viewer, viewer, mine),
+        ).fetchall()
 
-            suppressed = 0
-            items: list[dict] = []
-            for r in rows:
-                st = r["status"]
-                if status == "active":
-                    if st not in ("active", "saved"):
-                        continue
-                    if int(r["relevance_score"]) < threshold:
-                        suppressed += 1
-                        continue
-                elif status != "all" and st != status:
+        suppressed = 0
+        items: list[dict] = []
+        for r in rows:
+            st = r["status"]
+            if status == "active":
+                if st not in ("active", "saved"):
                     continue
-                items.append(r)
-                if len(items) >= cap:
-                    break
-        return {
-            "items": items,
-            "sensitivity": threshold,
-            "saved_sensitivity": saved_sensitivity,
-            "suppressed_count": suppressed,
-        }
+                if int(r["relevance_score"]) < threshold:
+                    suppressed += 1
+                    continue
+            elif status != "all" and st != status:
+                continue
+            items.append(r)
+            if len(items) >= cap:
+                break
+    return {
+        "items": items,
+        "sensitivity": threshold,
+        "saved_sensitivity": saved_sensitivity,
+        "suppressed_count": suppressed,
+    }
 
-    @router.patch("/v1/digest/{item_id}")
-    def update_digest_item_state(item_id: str, body: DigestStatePatchIn, _=EdgeOrCoreCaller) -> dict:
-        """Record per-user digest feedback (saved / dismissed / acted / active) without affecting other users."""
-        with db.tx() as conn:
-            item = conn.execute("select * from digest_item where item_id = %s", (item_id,)).fetchone()
-            if not item:
-                raise HTTPException(404, "unknown digest item")
-            space, min_epoch, mine = room_scope(conn, item["space_id"], body.actor)
-            if item["principal_id"] and item["principal_id"] != body.actor:
-                raise HTTPException(404, "unknown digest item")
-            if space["kind"] == "private" and item["epoch"] < min_epoch:
-                raise HTTPException(404, "unknown digest item")
-            if not label_set_readable(item["label_ids"], mine):
-                raise HTTPException(404, "unknown digest item")
-            conn.execute(
-                """
+
+def _update_digest_item_state(item_id: str, body: DigestStatePatchIn, db: Database) -> dict:
+    with db.tx() as conn:
+        item = conn.execute("select * from digest_item where item_id = %s", (item_id,)).fetchone()
+        if not item:
+            raise HTTPException(404, "unknown digest item")
+        space, min_epoch, mine = room_scope(conn, item["space_id"], body.actor)
+        if item["principal_id"] and item["principal_id"] != body.actor:
+            raise HTTPException(404, "unknown digest item")
+        if space["kind"] == "private" and item["epoch"] < min_epoch:
+            raise HTTPException(404, "unknown digest item")
+        if not label_set_readable(item["label_ids"], mine):
+            raise HTTPException(404, "unknown digest item")
+        conn.execute(
+            """
                 insert into digest_user_state (item_id, principal_id, status, updated_at)
                 values (%s, %s, %s, now())
                 on conflict (item_id, principal_id) do update
                   set status = excluded.status, updated_at = now()
                 """,
-                (item_id, body.actor, body.status),
-            )
-        return {"ok": True, "item_id": item_id, "status": body.status}
+            (item_id, body.actor, body.status),
+        )
+    return {"ok": True, "item_id": item_id, "status": body.status}
+
+
+def build_digest_router(db: Database) -> APIRouter:
+    router = APIRouter()
+
+    @router.post("/v1/tasks/{task_id}/digest")
+    def publish_digest_item(task_id: str, body: DigestPublishIn, _=ServiceCaller) -> dict:
+        """Publish a relevance-scored digest item from an agent task (stamps IFC labels and epoch)."""
+        return _publish_digest_item(task_id, body, db)
+
+    @router.get("/v1/tasks/{task_id}/digest/feedback")
+    def get_digest_feedback(task_id: str, limit: int = 30, _=ServiceCaller) -> dict:
+        """Let the Daily Digest agent inspect feedback with strict epoch, IFC read_log taint, and per-user privacy (M8)."""
+        return _get_digest_feedback(task_id, limit, db)
+
+    @router.get("/v1/digest")
+    def list_digest(
+        viewer: str,
+        min_score: int | None = None,
+        status: Literal["active", "saved", "dismissed", "acted", "all"] = "active",
+        limit: int = 40,
+        _=EdgeOrCoreCaller,
+    ) -> dict:
+        """Return viewer-scoped Daily Digest items filtered by membership, epoch, IFC labels, and sensitivity."""
+        return _list_digest(viewer, min_score, status, limit, db)
+
+    @router.patch("/v1/digest/{item_id}")
+    def update_digest_item_state(item_id: str, body: DigestStatePatchIn, _=EdgeOrCoreCaller) -> dict:
+        """Record per-user digest feedback (saved / dismissed / acted / active) without affecting other users."""
+        return _update_digest_item_state(item_id, body, db)
 
     return router

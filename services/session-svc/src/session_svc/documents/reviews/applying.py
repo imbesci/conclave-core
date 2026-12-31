@@ -46,21 +46,9 @@ def _ready_to_save(conn, review: dict) -> tuple[dict, dict, dict, dict, set[int]
     return space, mem, art, latest_version(conn, space, mem, art["series_id"], mine), mine
 
 
-def _finish(
-    conn, review: dict, changes: list[dict], *, file: StoredFile | None = None, content: str | None = None
+def _report_and_settle(
+    conn, review: dict, changes: list[dict], file: StoredFile | None, content: str | None, space, art
 ) -> dict:
-    """Save what was applied as the next version and settle its comments. Raises HTTPException if it may not be saved."""
-    space, _mem, art, latest, _mine = _ready_to_save(conn, review)
-    if latest["artifact_id"] != art["artifact_id"]:
-        row = _set(conn, review, "stale", lease_until=None, error=None)
-        _tell_requester(
-            conn,
-            row,
-            "A newer version was saved before your comments were applied",
-            f"{art.get('title') or art['name']} is now at version {latest['version']}. You can apply the comments to that version.",
-            latest["artifact_id"],
-        )
-        return row
     applied = [c for c in changes if c["status"] == "applied"]
     refused = {c["comment_id"] for c in changes if c["status"] == "refused"}
     settled = [
@@ -149,6 +137,24 @@ def _finish(
         conn=conn,
     )
     return row
+
+
+def _finish(
+    conn, review: dict, changes: list[dict], *, file: StoredFile | None = None, content: str | None = None
+) -> dict:
+    """Save what was applied as the next version and settle its comments. Raises HTTPException if it may not be saved."""
+    space, _mem, art, latest, _mine = _ready_to_save(conn, review)
+    if latest["artifact_id"] != art["artifact_id"]:
+        row = _set(conn, review, "stale", lease_until=None, error=None)
+        _tell_requester(
+            conn,
+            row,
+            "A newer version was saved before your comments were applied",
+            f"{art.get('title') or art['name']} is now at version {latest['version']}. You can apply the comments to that version.",
+            latest["artifact_id"],
+        )
+        return row
+    return _report_and_settle(conn, review, changes, file, content, space, art)
 
 
 def _screen(conn, edits: list[dict]) -> tuple[list[dict], list[dict]]:

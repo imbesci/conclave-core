@@ -139,23 +139,9 @@ def _apply_parent_cascade(flags_by_key: dict[str, dict[str, Any]], raw: dict[str
     return out
 
 
-def evaluate_features(
-    conn,
-    principal_id: str,
-    *,
-    space_id: str | None = None,
+def _apply_rules_to_features(
+    conn, principal_id: str, space_id: str | None, flags, flags_by_key
 ) -> dict[str, bool]:
-    """Resolve the effective boolean flag map for ``principal_id`` (optionally scoped to ``space_id``).
-
-    Pure read-only query path; fast-paths when no rule is active, as the answer is then the same for everybody.
-    """
-    flags = conn.execute(
-        "select feature_key, parent_key, default_enabled, kill_switched, private_room_policy from feature_flag"
-    ).fetchall()
-    if not flags:
-        return {spec.key: spec.default_enabled for spec in FEATURE_CATALOG}
-    flags_by_key = {f["feature_key"]: f for f in flags}
-
     active_rules = conn.execute(
         """
         select feature_key, scope_kind, scope_id, effect
@@ -242,6 +228,26 @@ def evaluate_features(
             if not m_resolved.get(key, False):
                 result[key] = False
     return _apply_parent_cascade(flags_by_key, result)
+
+
+def evaluate_features(
+    conn,
+    principal_id: str,
+    *,
+    space_id: str | None = None,
+) -> dict[str, bool]:
+    """Resolve the effective boolean flag map for ``principal_id`` (optionally scoped to ``space_id``).
+
+    Pure read-only query path; fast-paths when no rule is active, as the answer is then the same for everybody.
+    """
+    flags = conn.execute(
+        "select feature_key, parent_key, default_enabled, kill_switched, private_room_policy from feature_flag"
+    ).fetchall()
+    if not flags:
+        return {spec.key: spec.default_enabled for spec in FEATURE_CATALOG}
+    flags_by_key = {f["feature_key"]: f for f in flags}
+
+    return _apply_rules_to_features(conn, principal_id, space_id, flags, flags_by_key)
 
 
 def is_feature_enabled(

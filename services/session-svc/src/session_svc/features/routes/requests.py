@@ -19,6 +19,200 @@ from session_svc.features.schemas import FeatureRequestIn, RequestStatus
 from session_svc.features.validation import can_decide_feature_stage, is_feature_owner
 
 
+def _list_feature_requests(
+    viewer: str, status: RequestStatus | None, actionable_only: bool, db: Database
+) -> list[dict]:
+    with db.tx() as conn:
+        _require_active(conn, viewer)
+        sql = """
+                select r.*, p.display_name as requested_by_name
+                from feature_change_request r
+                left join principal p on p.principal_id = r.requested_by
+            """
+        params: list[Any] = []
+        if status:
+            sql += " where r.status = %s"
+            params.append(status)
+        sql += " order by r.created_at desc limit 100"
+        rows = conn.execute(sql, params).fetchall()
+        if not rows:
+            return []
+        flags_by_key = {f["feature_key"]: f for f in conn.execute("select * from feature_flag").fetchall()}
+        can_gov = can_any(conn, viewer, "features.govern", "policies.compliance")
+        out = []
+        for r in rows:
+            enr = _enrich_request(conn, r, flags_by_key, viewer)
+            if actionable_only:
+                if enr["can_decide"]:
+                    out.append(enr)
+                continue
+            if (
+                can_gov
+                or r["requested_by"] == viewer
+                or enr["can_decide"]
+                or is_feature_owner(conn, viewer, flags_by_key.get(r["feature_key"], {}))
+            ):
+                out.append(enr)
+        return out
+
+
+def _get_feature_request(request_id: str, db: Database) -> dict:
+    with db.tx() as conn:
+        row = conn.execute(
+            "select * from feature_change_request where request_id = %s", (request_id,)
+        ).fetchone()
+        if not row:
+            raise HTTPException(404, "unknown feature request")
+        flag = conn.execute(
+            "select * from feature_flag where feature_key = %s", (row["feature_key"],)
+        ).fetchone()
+        policy = (flag.get("approval_policy") if flag else None) or DEFAULT_APPROVAL_POLICY
+        return {
+            **row,
+            "feature_name": flag["display_name"] if flag else row["feature_key"],
+            "approval_policy": policy,
+        }
+
+
+def _load_changeable_flag(body: FeatureRequestIn, scope_kind, scope_id, conn):
+    _require_active(conn, body.actor)
+    ensure_feature_catalog(conn)
+    flag = conn.execute(
+        "select * from feature_flag where feature_key = %s for update", (body.feature_key,)
+    ).fetchone()
+    if not flag:
+        raise HTTPException(404, f"unknown feature {body.feature_key!r}")
+
+    if not _may_request_change(conn, body.actor, flag, scope_kind=scope_kind, scope_id=scope_id):
+        raise HTTPException(
+            403, "only feature owners, governors, or authorized admins can request feature changes"
+        )
+
+    if body.action == "set_rule":
+        if scope_kind == "division":
+            if not conn.execute("select 1 from division where division_id = %s", (scope_id,)).fetchone():
+                raise HTTPException(400, "invalid target scope")
+        elif scope_kind == "group":
+            if not conn.execute("select 1 from acg_group where group_id = %s", (scope_id,)).fetchone():
+                raise HTTPException(400, "invalid target scope")
+        elif scope_kind == "space":
+            sp = conn.execute("select space_id, kind from space where space_id = %s", (scope_id,)).fetchone()
+            if not sp:
+                raise HTTPException(400, "invalid target scope")
+            if sp["kind"] != "division":
+                mem = conn.execute(
+                    "select 1 from space_member where space_id = %s and principal_id = %s",
+                    (scope_id, body.actor),
+                ).fetchone()
+                if not mem:
+                    raise HTTPException(400, "invalid target scope")
+        elif (
+            scope_kind == "user"
+            and not conn.execute(
+                "select 1 from principal where principal_id = %s and not is_service", (scope_id,)
+            ).fetchone()
+        ):
+            raise HTTPException(400, "invalid target scope")
+    return flag
+
+
+def _settle_or_announce_request(
+    body: FeatureRequestIn, scheduled_for, conn, flag, needs_approval, row
+) -> dict:
+    if not needs_approval and scheduled_for is None:
+        try:
+            row = apply_feature_change_in_tx(conn, row, actor=body.actor)
+        except ValueError as exc:
+            raise HTTPException(409, str(exc)) from exc
+        return {
+            "applied": True,
+            "request": _enrich_request(conn, row, {flag["feature_key"]: flag}, body.actor),
+        }
+
+    if needs_approval:
+        notify_feature_stage_in_tx(conn, row, flag)
+
+    return {
+        "applied": False,
+        "request": _enrich_request(conn, row, {flag["feature_key"]: flag}, body.actor),
+    }
+
+
+def _create_feature_request(body: FeatureRequestIn, db: Database) -> dict:
+    now = datetime.now(UTC)
+    max_future = now + timedelta(days=MAX_FUTURE_DAYS)
+    scheduled_for = body.scheduled_for.astimezone(UTC) if body.scheduled_for else None
+    expires_at = body.expires_at.astimezone(UTC) if body.expires_at else None
+    if scheduled_for and scheduled_for <= now:
+        scheduled_for = None
+    if scheduled_for and scheduled_for > max_future:
+        raise HTTPException(400, f"scheduled_for cannot be more than {MAX_FUTURE_DAYS} days in the future")
+    if expires_at and expires_at <= (scheduled_for or now):
+        raise HTTPException(400, "expires_at must be in the future (and after scheduled_for)")
+    if expires_at and expires_at > max_future:
+        raise HTTPException(400, f"expires_at cannot be more than {MAX_FUTURE_DAYS} days in the future")
+
+    desired: dict[str, Any] = {}
+    scope_kind = body.scope_kind
+    scope_id = (body.scope_id or "").strip() or None
+    effect = body.effect
+    if body.action in ("set_rule", "remove_rule"):
+        if not scope_kind:
+            raise HTTPException(400, f"action {body.action!r} requires scope_kind")
+        if scope_kind == "global":
+            scope_id = "*"
+        elif not scope_id:
+            raise HTTPException(400, f"scope_kind {scope_kind!r} requires scope_id")
+        if body.action == "set_rule":
+            if effect not in ("allow", "deny"):
+                raise HTTPException(400, "set_rule requires effect ('allow' or 'deny')")
+            desired = {"scope_kind": scope_kind, "scope_id": scope_id, "effect": effect}
+        else:
+            desired = {"scope_kind": scope_kind, "scope_id": scope_id}
+
+    with db.tx() as conn:
+        flag = _load_changeable_flag(body, scope_kind, scope_id, conn)
+
+        needs_approval, stages = _needs_approval(
+            conn,
+            flag,
+            actor=body.actor,
+            action=body.action,
+            effect=effect,
+            scope_kind=scope_kind,
+            scope_id=scope_id,
+            scheduled_for=scheduled_for,
+            expires_at=expires_at,
+        )
+
+        req_id = new_id("freq")
+        initial_status = "pending" if needs_approval else ("scheduled" if scheduled_for else "approved")
+        row = conn.execute(
+            """
+                insert into feature_change_request (
+                  request_id, feature_key, action, desired_state, reason, requested_by,
+                  stages, current_stage, status, scheduled_for, expires_at
+                )
+                values (%s, %s, %s, %s::jsonb, %s, %s, %s::jsonb, 0, %s, %s, %s)
+                returning *
+                """,
+            (
+                req_id,
+                body.feature_key,
+                body.action,
+                json.dumps(desired),
+                body.reason.strip(),
+                body.actor,
+                json.dumps(stages),
+                initial_status,
+                scheduled_for,
+                expires_at,
+            ),
+        ).fetchone()
+
+        return _settle_or_announce_request(body, scheduled_for, conn, flag, needs_approval, row)
+
+
 def add_requests_routes(router: APIRouter, db: Database) -> None:
     @router.get("/v1/feature-requests/count")
     def pending_feature_request_count(viewer: str, _=EdgeOrCoreCaller) -> dict:
@@ -48,191 +242,12 @@ def add_requests_routes(router: APIRouter, db: Database) -> None:
         actionable_only: bool = False,
         _=EdgeOrCoreCaller,
     ) -> list[dict]:
-        with db.tx() as conn:
-            _require_active(conn, viewer)
-            sql = """
-                select r.*, p.display_name as requested_by_name
-                from feature_change_request r
-                left join principal p on p.principal_id = r.requested_by
-            """
-            params: list[Any] = []
-            if status:
-                sql += " where r.status = %s"
-                params.append(status)
-            sql += " order by r.created_at desc limit 100"
-            rows = conn.execute(sql, params).fetchall()
-            if not rows:
-                return []
-            flags_by_key = {
-                f["feature_key"]: f for f in conn.execute("select * from feature_flag").fetchall()
-            }
-            can_gov = can_any(conn, viewer, "features.govern", "policies.compliance")
-            out = []
-            for r in rows:
-                enr = _enrich_request(conn, r, flags_by_key, viewer)
-                if actionable_only:
-                    if enr["can_decide"]:
-                        out.append(enr)
-                    continue
-                if (
-                    can_gov
-                    or r["requested_by"] == viewer
-                    or enr["can_decide"]
-                    or is_feature_owner(conn, viewer, flags_by_key.get(r["feature_key"], {}))
-                ):
-                    out.append(enr)
-            return out
+        return _list_feature_requests(viewer, status, actionable_only, db)
 
     @router.get("/v1/feature-requests/{request_id}")
     def get_feature_request(request_id: str, _=ServiceCaller) -> dict:
-        with db.tx() as conn:
-            row = conn.execute(
-                "select * from feature_change_request where request_id = %s", (request_id,)
-            ).fetchone()
-            if not row:
-                raise HTTPException(404, "unknown feature request")
-            flag = conn.execute(
-                "select * from feature_flag where feature_key = %s", (row["feature_key"],)
-            ).fetchone()
-            policy = (flag.get("approval_policy") if flag else None) or DEFAULT_APPROVAL_POLICY
-            return {
-                **row,
-                "feature_name": flag["display_name"] if flag else row["feature_key"],
-                "approval_policy": policy,
-            }
+        return _get_feature_request(request_id, db)
 
     @router.post("/v1/feature-requests", status_code=201)
     def create_feature_request(body: FeatureRequestIn, _=EdgeOrCoreCaller) -> dict:
-        now = datetime.now(UTC)
-        max_future = now + timedelta(days=MAX_FUTURE_DAYS)
-        scheduled_for = body.scheduled_for.astimezone(UTC) if body.scheduled_for else None
-        expires_at = body.expires_at.astimezone(UTC) if body.expires_at else None
-        if scheduled_for and scheduled_for <= now:
-            scheduled_for = None
-        if scheduled_for and scheduled_for > max_future:
-            raise HTTPException(
-                400, f"scheduled_for cannot be more than {MAX_FUTURE_DAYS} days in the future"
-            )
-        if expires_at and expires_at <= (scheduled_for or now):
-            raise HTTPException(400, "expires_at must be in the future (and after scheduled_for)")
-        if expires_at and expires_at > max_future:
-            raise HTTPException(400, f"expires_at cannot be more than {MAX_FUTURE_DAYS} days in the future")
-
-        desired: dict[str, Any] = {}
-        scope_kind = body.scope_kind
-        scope_id = (body.scope_id or "").strip() or None
-        effect = body.effect
-        if body.action in ("set_rule", "remove_rule"):
-            if not scope_kind:
-                raise HTTPException(400, f"action {body.action!r} requires scope_kind")
-            if scope_kind == "global":
-                scope_id = "*"
-            elif not scope_id:
-                raise HTTPException(400, f"scope_kind {scope_kind!r} requires scope_id")
-            if body.action == "set_rule":
-                if effect not in ("allow", "deny"):
-                    raise HTTPException(400, "set_rule requires effect ('allow' or 'deny')")
-                desired = {"scope_kind": scope_kind, "scope_id": scope_id, "effect": effect}
-            else:
-                desired = {"scope_kind": scope_kind, "scope_id": scope_id}
-
-        with db.tx() as conn:
-            _require_active(conn, body.actor)
-            ensure_feature_catalog(conn)
-            flag = conn.execute(
-                "select * from feature_flag where feature_key = %s for update", (body.feature_key,)
-            ).fetchone()
-            if not flag:
-                raise HTTPException(404, f"unknown feature {body.feature_key!r}")
-
-            if not _may_request_change(conn, body.actor, flag, scope_kind=scope_kind, scope_id=scope_id):
-                raise HTTPException(
-                    403, "only feature owners, governors, or authorized admins can request feature changes"
-                )
-
-            if body.action == "set_rule":
-                if scope_kind == "division":
-                    if not conn.execute(
-                        "select 1 from division where division_id = %s", (scope_id,)
-                    ).fetchone():
-                        raise HTTPException(400, "invalid target scope")
-                elif scope_kind == "group":
-                    if not conn.execute(
-                        "select 1 from acg_group where group_id = %s", (scope_id,)
-                    ).fetchone():
-                        raise HTTPException(400, "invalid target scope")
-                elif scope_kind == "space":
-                    sp = conn.execute(
-                        "select space_id, kind from space where space_id = %s", (scope_id,)
-                    ).fetchone()
-                    if not sp:
-                        raise HTTPException(400, "invalid target scope")
-                    if sp["kind"] != "division":
-                        mem = conn.execute(
-                            "select 1 from space_member where space_id = %s and principal_id = %s",
-                            (scope_id, body.actor),
-                        ).fetchone()
-                        if not mem:
-                            raise HTTPException(400, "invalid target scope")
-                elif (
-                    scope_kind == "user"
-                    and not conn.execute(
-                        "select 1 from principal where principal_id = %s and not is_service", (scope_id,)
-                    ).fetchone()
-                ):
-                    raise HTTPException(400, "invalid target scope")
-
-            needs_approval, stages = _needs_approval(
-                conn,
-                flag,
-                actor=body.actor,
-                action=body.action,
-                effect=effect,
-                scope_kind=scope_kind,
-                scope_id=scope_id,
-                scheduled_for=scheduled_for,
-                expires_at=expires_at,
-            )
-
-            req_id = new_id("freq")
-            initial_status = "pending" if needs_approval else ("scheduled" if scheduled_for else "approved")
-            row = conn.execute(
-                """
-                insert into feature_change_request (
-                  request_id, feature_key, action, desired_state, reason, requested_by,
-                  stages, current_stage, status, scheduled_for, expires_at
-                )
-                values (%s, %s, %s, %s::jsonb, %s, %s, %s::jsonb, 0, %s, %s, %s)
-                returning *
-                """,
-                (
-                    req_id,
-                    body.feature_key,
-                    body.action,
-                    json.dumps(desired),
-                    body.reason.strip(),
-                    body.actor,
-                    json.dumps(stages),
-                    initial_status,
-                    scheduled_for,
-                    expires_at,
-                ),
-            ).fetchone()
-
-            if not needs_approval and scheduled_for is None:
-                try:
-                    row = apply_feature_change_in_tx(conn, row, actor=body.actor)
-                except ValueError as exc:
-                    raise HTTPException(409, str(exc)) from exc
-                return {
-                    "applied": True,
-                    "request": _enrich_request(conn, row, {flag["feature_key"]: flag}, body.actor),
-                }
-
-            if needs_approval:
-                notify_feature_stage_in_tx(conn, row, flag)
-
-            return {
-                "applied": False,
-                "request": _enrich_request(conn, row, {flag["feature_key"]: flag}, body.actor),
-            }
+        return _create_feature_request(body, db)

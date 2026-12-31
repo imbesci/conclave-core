@@ -184,42 +184,13 @@ def _is_pure_unit_subrow(cells: tuple[str, ...]) -> bool:
     return bool(non_empty) and all(_PURE_UNIT_CAPTION_RE.match(c) for c in non_empty)
 
 
-def _build_table_block_index(
+def _index_table_blocks(
     text: str,
-    tables: TableIndex | None,
-    *,
-    extra_header: str = "",
-    preceding_col_subs: Sequence[tuple[str, ...]] = (),
-    preceding_sheet_texts: Sequence[str] = (),
-    deadline: float | None = None,
+    deadline: float | None,
+    eh_top_subs: list[tuple[str, ...]],
+    grouped: dict[int, list[Any]],
+    order: list[int],
 ) -> _TableBlockIndex:
-    """H-1 + H-2 + M-1 + M-3 + L-1 + L-3: Build table-block index directly from `TableIndex.rows` in O(R) time &
-    O(R) memory, inheriting order-independent uncapped `preceding_col_subs`, updating `row_lookup` atomically after
-    `blocks.append` (M-1), keeping scope sub-headers across unit rows & >3 section rows (L-1), and collecting table
-    footnotes underneath (M-3)."""
-    if tables is None or not tables.rows:
-        return _TableBlockIndex((), {})
-
-    eh_top_subs: list[tuple[str, ...]] = list(preceding_col_subs)
-    if not eh_top_subs:
-        prev_chunks: list[str] = (
-            list(preceding_sheet_texts) if preceding_sheet_texts else ([extra_header] if extra_header else [])
-        )
-        for ch_txt in prev_chunks:
-            if not ch_txt:
-                continue
-            for sub_r in _extract_col_subheaders_from_chunk(ch_txt):
-                if sub_r not in eh_top_subs:
-                    eh_top_subs.append(sub_r)
-
-    grouped: dict[int, list[Any]] = {}
-    order: list[int] = []
-    for pr in tables.rows:
-        if pr.table_idx not in grouped:
-            grouped[pr.table_idx] = []
-            order.append(pr.table_idx)
-        grouped[pr.table_idx].append(pr)
-
     blocks: list[_TableBlock] = []
     row_lookup: dict[int, tuple[int, int]] = {}
     for orig_tidx in order:
@@ -303,3 +274,42 @@ def _build_table_block_index(
         )
         row_lookup.update(blk_lookup)
     return _TableBlockIndex(tuple(blocks), row_lookup)
+
+
+def _build_table_block_index(
+    text: str,
+    tables: TableIndex | None,
+    *,
+    extra_header: str = "",
+    preceding_col_subs: Sequence[tuple[str, ...]] = (),
+    preceding_sheet_texts: Sequence[str] = (),
+    deadline: float | None = None,
+) -> _TableBlockIndex:
+    """H-1 + H-2 + M-1 + M-3 + L-1 + L-3: Build table-block index directly from `TableIndex.rows` in O(R) time &
+    O(R) memory, inheriting order-independent uncapped `preceding_col_subs`, updating `row_lookup` atomically after
+    `blocks.append` (M-1), keeping scope sub-headers across unit rows & >3 section rows (L-1), and collecting table
+    footnotes underneath (M-3)."""
+    if tables is None or not tables.rows:
+        return _TableBlockIndex((), {})
+
+    eh_top_subs: list[tuple[str, ...]] = list(preceding_col_subs)
+    if not eh_top_subs:
+        prev_chunks: list[str] = (
+            list(preceding_sheet_texts) if preceding_sheet_texts else ([extra_header] if extra_header else [])
+        )
+        for ch_txt in prev_chunks:
+            if not ch_txt:
+                continue
+            for sub_r in _extract_col_subheaders_from_chunk(ch_txt):
+                if sub_r not in eh_top_subs:
+                    eh_top_subs.append(sub_r)
+
+    grouped: dict[int, list[Any]] = {}
+    order: list[int] = []
+    for pr in tables.rows:
+        if pr.table_idx not in grouped:
+            grouped[pr.table_idx] = []
+            order.append(pr.table_idx)
+        grouped[pr.table_idx].append(pr)
+
+    return _index_table_blocks(text, deadline, eh_top_subs, grouped, order)

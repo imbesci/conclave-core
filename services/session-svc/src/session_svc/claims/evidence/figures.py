@@ -85,19 +85,7 @@ def fold_width(text: str) -> str:
 _STEPS = (Decimal(1), Decimal("0.1"), Decimal("0.01"), Decimal("0.001"), Decimal("0.0001"))
 
 
-def figures_in(
-    text: str, *, context: HeaderContext | None = None, tables: TableIndex | None = None
-) -> list[Figure]:
-    """Every number in ``text`` with its scale and unit applied. Basis points become percent (50 bps is 0.5%).
-
-    When ``context`` is given (e.g. a table's ``HeaderContext`` travelling with a quoted row), its scale, unit and
-    currency apply to bare numbers in ``text`` alongside any headers written inside ``text`` itself.
-    """
-    out: list[Figure] = []
-    text = fold_width(text)
-    doc_hdr = header_context(text).merge(context)
-    table_idx = tables if tables is not None else parse_tables(text)
-
+def _collect_figures(text: str, context: HeaderContext | None, out: list[Figure], doc_hdr, table_idx) -> None:
     ratios = {
         r.start(): r.end()
         for r in (_RATIO_RE.finditer(text) if "1" in text else ())
@@ -173,6 +161,22 @@ def figures_in(
                 hc.currencies,
             )
         )
+
+
+def figures_in(
+    text: str, *, context: HeaderContext | None = None, tables: TableIndex | None = None
+) -> list[Figure]:
+    """Every number in ``text`` with its scale and unit applied. Basis points become percent (50 bps is 0.5%).
+
+    When ``context`` is given (e.g. a table's ``HeaderContext`` travelling with a quoted row), its scale, unit and
+    currency apply to bare numbers in ``text`` alongside any headers written inside ``text`` itself.
+    """
+    out: list[Figure] = []
+    text = fold_width(text)
+    doc_hdr = header_context(text).merge(context)
+    table_idx = tables if tables is not None else parse_tables(text)
+
+    _collect_figures(text, context, out, doc_hdr, table_idx)
     for i in range(len(out) - 1):
         a, b = out[i], out[i + 1]
         gap = text[a.end : b.start]

@@ -9,6 +9,74 @@ from session_svc.diagrams.model.shapes import _clean_id, _estimate_text_box, _ma
 from session_svc.diagrams.model.styling import _num, _resolve_colors
 
 
+def _relabel_node(
+    by_id: dict[str, dict[str, Any]],
+    used_ids: set[str],
+    target,
+    moved_ids: set[str],
+    nid,
+    _put_element,
+    new_label,
+) -> None:
+    if new_label is not None:
+        txt = str(new_label).strip()[:MAX_TEXT_LEN]
+        if target["type"] == "text":
+            target["text"] = txt
+            target["originalText"] = txt
+            tw, th = _estimate_text_box(txt, float(target.get("fontSize", 18.0)))
+            target["width"], target["height"] = tw, th
+        elif target["type"] == "frame":
+            target["name"] = txt or target.get("name") or nid
+        else:
+            bound_txt = None
+            for b in target.get("boundElements") or []:
+                if isinstance(b, dict) and b.get("type") == "text":
+                    cand = by_id.get(str(b.get("id") or ""))
+                    if cand and not cand.get("isDeleted"):
+                        bound_txt = cand
+                        break
+            if bound_txt:
+                bound_txt["text"] = txt
+                bound_txt["originalText"] = txt
+                tw, th = _estimate_text_box(txt, float(bound_txt.get("fontSize", 18.0)))
+                bound_txt["width"], bound_txt["height"] = tw, th
+                bound_txt["x"] = round(float(target["x"]) + float(target["width"]) / 2.0 - tw / 2.0, 2)
+                bound_txt["y"] = round(float(target["y"]) + float(target["height"]) / 2.0 - th / 2.0, 2)
+                bound_txt["strokeColor"] = str(target.get("strokeColor") or "#1e293b")
+                _bump_version(bound_txt)
+            elif txt:
+                tid = _clean_id(f"{nid}_label", "txt", used_ids)
+                bound_txt = _make_bound_text(
+                    text_id=tid,
+                    container_id=nid,
+                    text=txt,
+                    cx=float(target["x"]) + float(target["width"]) / 2.0,
+                    cy=float(target["y"]) + float(target["height"]) / 2.0,
+                    stroke_color=str(target.get("strokeColor") or "#1e293b"),
+                    frame_id=target.get("frameId"),
+                )
+                _ensure_binding_ref(target, tid, "text")
+                _put_element(bound_txt)
+    elif nid in moved_ids:
+        for b in target.get("boundElements") or []:
+            if isinstance(b, dict) and b.get("type") == "text":
+                cand = by_id.get(str(b.get("id") or ""))
+                if cand and not cand.get("isDeleted"):
+                    cand["x"] = round(
+                        float(target["x"])
+                        + float(target["width"]) / 2.0
+                        - float(cand.get("width", 40.0)) / 2.0,
+                        2,
+                    )
+                    cand["y"] = round(
+                        float(target["y"])
+                        + float(target["height"]) / 2.0
+                        - float(cand.get("height", 20.0)) / 2.0,
+                        2,
+                    )
+                    _bump_version(cand)
+
+
 def _update_node(
     by_id: dict[str, dict[str, Any]],
     used_ids: set[str],
@@ -70,61 +138,5 @@ def _update_node(
     elif target.get("frameId"):
         touched_frames.add(str(target["frameId"]))
     new_label = upd.get("label") if "label" in upd else upd.get("text")
-    if new_label is not None:
-        txt = str(new_label).strip()[:MAX_TEXT_LEN]
-        if target["type"] == "text":
-            target["text"] = txt
-            target["originalText"] = txt
-            tw, th = _estimate_text_box(txt, float(target.get("fontSize", 18.0)))
-            target["width"], target["height"] = tw, th
-        elif target["type"] == "frame":
-            target["name"] = txt or target.get("name") or nid
-        else:
-            bound_txt = None
-            for b in target.get("boundElements") or []:
-                if isinstance(b, dict) and b.get("type") == "text":
-                    cand = by_id.get(str(b.get("id") or ""))
-                    if cand and not cand.get("isDeleted"):
-                        bound_txt = cand
-                        break
-            if bound_txt:
-                bound_txt["text"] = txt
-                bound_txt["originalText"] = txt
-                tw, th = _estimate_text_box(txt, float(bound_txt.get("fontSize", 18.0)))
-                bound_txt["width"], bound_txt["height"] = tw, th
-                bound_txt["x"] = round(float(target["x"]) + float(target["width"]) / 2.0 - tw / 2.0, 2)
-                bound_txt["y"] = round(float(target["y"]) + float(target["height"]) / 2.0 - th / 2.0, 2)
-                bound_txt["strokeColor"] = str(target.get("strokeColor") or "#1e293b")
-                _bump_version(bound_txt)
-            elif txt:
-                tid = _clean_id(f"{nid}_label", "txt", used_ids)
-                bound_txt = _make_bound_text(
-                    text_id=tid,
-                    container_id=nid,
-                    text=txt,
-                    cx=float(target["x"]) + float(target["width"]) / 2.0,
-                    cy=float(target["y"]) + float(target["height"]) / 2.0,
-                    stroke_color=str(target.get("strokeColor") or "#1e293b"),
-                    frame_id=target.get("frameId"),
-                )
-                _ensure_binding_ref(target, tid, "text")
-                _put_element(bound_txt)
-    elif nid in moved_ids:
-        for b in target.get("boundElements") or []:
-            if isinstance(b, dict) and b.get("type") == "text":
-                cand = by_id.get(str(b.get("id") or ""))
-                if cand and not cand.get("isDeleted"):
-                    cand["x"] = round(
-                        float(target["x"])
-                        + float(target["width"]) / 2.0
-                        - float(cand.get("width", 40.0)) / 2.0,
-                        2,
-                    )
-                    cand["y"] = round(
-                        float(target["y"])
-                        + float(target["height"]) / 2.0
-                        - float(cand.get("height", 20.0)) / 2.0,
-                        2,
-                    )
-                    _bump_version(cand)
+    _relabel_node(by_id, used_ids, target, moved_ids, nid, _put_element, new_label)
     _bump_version(target)

@@ -36,6 +36,43 @@ def _extract_const_sql_str(node: ast.AST, flow: _SandboxFlow | None = None) -> s
     return None
 
 
+def _validate_table_function(flow: _SandboxFlow | None, item, v0):
+    close_f = _sql_matching_paren(item, 1)
+    if close_f < 0:
+        return False
+    if v0.lower() not in _SQL_SAFE_FILE_FUNCS:
+        return False
+    fargs = item[2:close_f]
+    if not fargs or fargs[0][0] != "STR":
+        return False
+    fpath = fargs[0][1].strip()
+    if not fpath or fpath.startswith(("{", "[", "<")) or not _SQL_FILE_PATH_RE.search(fpath):
+        return False
+    fi = 1
+    while fi < len(fargs):
+        if (
+            fi + 3 >= len(fargs)
+            or fargs[fi] != ("PUNCT", ",")
+            or fargs[fi + 1][0] != "IDENT"
+            or fargs[fi + 2] != ("PUNCT", "=")
+        ):
+            return False
+        vk, vv = fargs[fi + 3]
+        if vk == "STR":
+            if _str_has_suspicious_digits(vv):
+                return False
+        elif not (vk == "IDENT" and vv.lower() in ("true", "false")):
+            return False
+        fi += 4
+    if flow is not None and flow.has_exported_file:
+        return False
+    tail = item[close_f + 1 :]
+    if tail and tail[0][0] == "IDENT" and tail[0][1].lower() == "as":
+        tail = tail[1:]
+    if len(tail) > 1 or (tail and tail[0][0] not in ("IDENT", "QIDENT")):
+        return False
+
+
 def _validate_from_items(
     cte_names: frozenset[str],
     flow: _SandboxFlow | None,
@@ -84,40 +121,9 @@ def _validate_from_items(
                 return False
             continue
         if k0 in ("IDENT", "QIDENT") and len(item) >= 2 and item[1] == ("PUNCT", "("):
-            close_f = _sql_matching_paren(item, 1)
-            if close_f < 0:
-                return False
-            if v0.lower() not in _SQL_SAFE_FILE_FUNCS:
-                return False
-            fargs = item[2:close_f]
-            if not fargs or fargs[0][0] != "STR":
-                return False
-            fpath = fargs[0][1].strip()
-            if not fpath or fpath.startswith(("{", "[", "<")) or not _SQL_FILE_PATH_RE.search(fpath):
-                return False
-            fi = 1
-            while fi < len(fargs):
-                if (
-                    fi + 3 >= len(fargs)
-                    or fargs[fi] != ("PUNCT", ",")
-                    or fargs[fi + 1][0] != "IDENT"
-                    or fargs[fi + 2] != ("PUNCT", "=")
-                ):
-                    return False
-                vk, vv = fargs[fi + 3]
-                if vk == "STR":
-                    if _str_has_suspicious_digits(vv):
-                        return False
-                elif not (vk == "IDENT" and vv.lower() in ("true", "false")):
-                    return False
-                fi += 4
-            if flow is not None and flow.has_exported_file:
-                return False
-            tail = item[close_f + 1 :]
-            if tail and tail[0][0] == "IDENT" and tail[0][1].lower() == "as":
-                tail = tail[1:]
-            if len(tail) > 1 or (tail and tail[0][0] not in ("IDENT", "QIDENT")):
-                return False
+            decided = _validate_table_function(flow, item, v0)
+            if decided is not None:
+                return decided
             continue
         if k0 not in ("IDENT", "QIDENT"):
             return False

@@ -65,36 +65,9 @@ def approval_notification_visible(
     return result
 
 
-def _eval_approval_notification_visible(
-    conn,
-    kind: str,
-    ref_id: str,
-    source: dict[str, Any],
-    pid: str,
-    settled: bool,
-    *,
-    for_delivery: bool,
+def _eval_other_approval_kinds(
+    conn, kind: str, ref_id: str, source: dict[str, Any], pid: str, settled: bool, for_delivery: bool
 ) -> bool:
-    if kind == "approval.waiting":
-        from session_svc.approvals.stages import can_decide_approval_stage
-        from session_svc.notifications.event_notices.settling import load_approval
-
-        a = load_approval(conn, ref_id)
-        if not a:
-            return False
-        if for_delivery or not settled:
-            return (
-                not settled
-                and a["status"] == "pending"
-                and a["task_status"] == "running"
-                and _stage_matches(source, int(a.get("current_stage") or 0))
-                and can_decide_approval_stage(conn, a, pid)[0]
-            )
-        stages = a.get("stages") or []
-        if any(isinstance(s, dict) and s.get("decided_by") == pid for s in stages):
-            return True
-        return a["approver"] == pid
-
     if kind == "feature.approval_requested":
         from session_svc.features.validation import can_decide_feature_stage
 
@@ -172,6 +145,39 @@ def _eval_approval_notification_visible(
     if any(isinstance(s, dict) and s.get("decided_by") == pid for s in stages):
         return True
     return req["requested_by"] == pid
+
+
+def _eval_approval_notification_visible(
+    conn,
+    kind: str,
+    ref_id: str,
+    source: dict[str, Any],
+    pid: str,
+    settled: bool,
+    *,
+    for_delivery: bool,
+) -> bool:
+    if kind == "approval.waiting":
+        from session_svc.approvals.stages import can_decide_approval_stage
+        from session_svc.notifications.event_notices.settling import load_approval
+
+        a = load_approval(conn, ref_id)
+        if not a:
+            return False
+        if for_delivery or not settled:
+            return (
+                not settled
+                and a["status"] == "pending"
+                and a["task_status"] == "running"
+                and _stage_matches(source, int(a.get("current_stage") or 0))
+                and can_decide_approval_stage(conn, a, pid)[0]
+            )
+        stages = a.get("stages") or []
+        if any(isinstance(s, dict) and s.get("decided_by") == pid for s in stages):
+            return True
+        return a["approver"] == pid
+
+    return _eval_other_approval_kinds(conn, kind, ref_id, source, pid, settled, for_delivery)
 
 
 def visible(conn, n: dict) -> bool:

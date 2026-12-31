@@ -116,37 +116,17 @@ def _start_card(conn, ask: Ask, plan: dict) -> Proposal:
     )
 
 
-def _start(conn, ask: Ask, plan: dict) -> tuple[str, str, dict[str, Any]]:
+def _open_and_launch_session(
+    conn,
+    ask: Ask,
+    person,
+    resolved_files: list[tuple[dict, dict, list[int], bool]],
+    src_rooms: set[str],
+    sorted_labels,
+) -> tuple[str, str, dict[str, Any]]:
     from session_svc.verification.checks.settings import MODES as VER_MODES
     from session_svc.verification.checks.settings import room_modes
 
-    person = ask.who.principal_id
-    file_ids: list[str] = list(plan.get("file_ids") or [])
-    if file_ids:
-        conn.execute(
-            "select artifact_id from artifact where artifact_id = any(%s) order by artifact_id for update",
-            (sorted(file_ids),),
-        ).fetchall()
-    resolved_files: list[tuple[dict, dict, list[int], bool]] = []
-    all_labels: set[int] = set(ask.labels)
-    src_rooms: set[str] = set()
-    for aid in file_ids:
-        art, src_room = _item(conn, ask, aid)
-        if art["kind"] in _COPIES:
-            ver_lids = _check_agent_artifact_verification(conn, art, src_room, None)
-            flabels = sorted(
-                {*(art.get("label_ids") or []), *_division_upload_labels(conn, src_room), *ver_lids}
-            )
-            is_unscreened = False
-        else:
-            flabels, is_unscreened = _check_copyable_artifact(
-                conn, art, src_room, None, person, ask.labels, check_target=False, allow_unscreened_solo=True
-            )
-        all_labels.update(flabels)
-        src_rooms.add(src_room["space_id"])
-        src_rooms.update(rooms_behind(conn, things=[art["artifact_id"]]))
-        resolved_files.append((art, src_room, flabels, is_unscreened))
-    sorted_labels = sorted(all_labels)
     new = open_personal_session(conn, person, ask.args.title)
     new_permitted = set(epoch_info(conn, new["space_id"], new["epoch"])["permitted_label_ids"])
     if not label_set_readable(sorted_labels, new_permitted):
@@ -235,3 +215,35 @@ def _start(conn, ask: Ask, plan: dict) -> tuple[str, str, dict[str, Any]]:
     if attached:
         extra["attached_files"] = attached
     return "space", new["space_id"], extra
+
+
+def _start(conn, ask: Ask, plan: dict) -> tuple[str, str, dict[str, Any]]:
+
+    person = ask.who.principal_id
+    file_ids: list[str] = list(plan.get("file_ids") or [])
+    if file_ids:
+        conn.execute(
+            "select artifact_id from artifact where artifact_id = any(%s) order by artifact_id for update",
+            (sorted(file_ids),),
+        ).fetchall()
+    resolved_files: list[tuple[dict, dict, list[int], bool]] = []
+    all_labels: set[int] = set(ask.labels)
+    src_rooms: set[str] = set()
+    for aid in file_ids:
+        art, src_room = _item(conn, ask, aid)
+        if art["kind"] in _COPIES:
+            ver_lids = _check_agent_artifact_verification(conn, art, src_room, None)
+            flabels = sorted(
+                {*(art.get("label_ids") or []), *_division_upload_labels(conn, src_room), *ver_lids}
+            )
+            is_unscreened = False
+        else:
+            flabels, is_unscreened = _check_copyable_artifact(
+                conn, art, src_room, None, person, ask.labels, check_target=False, allow_unscreened_solo=True
+            )
+        all_labels.update(flabels)
+        src_rooms.add(src_room["space_id"])
+        src_rooms.update(rooms_behind(conn, things=[art["artifact_id"]]))
+        resolved_files.append((art, src_room, flabels, is_unscreened))
+    sorted_labels = sorted(all_labels)
+    return _open_and_launch_session(conn, ask, person, resolved_files, src_rooms, sorted_labels)

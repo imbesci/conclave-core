@@ -137,56 +137,39 @@ def _load_visible_events(cap, off, needle, conn, clauses: list[str], params: lis
     return streams, items
 
 
-def build_audit_router(db: Database) -> APIRouter:
-    router = APIRouter()
-
-    @router.post("/v1/audit/export")
-    def trigger_export(_=EdgeOrCoreCaller) -> dict:
-        return export_audit_batch(db)
-
-    @router.get("/v1/audit/exports")
-    def list_exports(limit: int = 50, _=EdgeOrCoreCaller) -> list[dict]:
-        return db.all("select * from audit_export order by batch_seq desc limit %s", max(1, min(limit, 200)))
-
-    @router.get("/v1/audit/verify")
-    def verify_exports(verify_blobs: bool = True, _=EdgeOrCoreCaller) -> dict:
-        return verify_audit_chain(db, verify_blobs=verify_blobs)
-
-    @router.get("/v1/audit/events")
-    def query_audit_events(
-        actor: str,
-        stream: str | None = None,
-        op: str | None = None,
-        record_id: str | None = None,
-        q: str | None = None,
-        exported: bool | None = None,
-        limit: int = 100,
-        offset: int = 0,
-        _=EdgeOrCoreCaller,
-    ) -> dict:
-        """Compliance-scoped investigation query over WORM audit_event (fail-closed allow-list redaction)."""
-        cap = max(1, min(limit, 250))
-        off = max(0, offset)
-        needle = (q or "").strip()
-        with db.tx() as conn:
-            _require_compliance_actor(conn, actor)
-            clauses: list[str] = []
-            params: list[Any] = []
-            if stream:
-                clauses.append("stream = %s")
-                params.append(stream)
-            if op:
-                clauses.append("lower(op) = %s")
-                params.append(op.lower())
-            if record_id:
-                clauses.append("record_id = %s")
-                params.append(record_id)
-            if exported is not None:
-                clauses.append("exported = %s")
-                params.append(exported)
-            if needle:
-                clauses.append(
-                    """(
+def _query_audit_events(
+    actor: str,
+    stream: str | None,
+    op: str | None,
+    record_id: str | None,
+    q: str | None,
+    exported: bool | None,
+    limit: int,
+    offset: int,
+    db: Database,
+) -> dict:
+    cap = max(1, min(limit, 250))
+    off = max(0, offset)
+    needle = (q or "").strip()
+    with db.tx() as conn:
+        _require_compliance_actor(conn, actor)
+        clauses: list[str] = []
+        params: list[Any] = []
+        if stream:
+            clauses.append("stream = %s")
+            params.append(stream)
+        if op:
+            clauses.append("lower(op) = %s")
+            params.append(op.lower())
+        if record_id:
+            clauses.append("record_id = %s")
+            params.append(record_id)
+        if exported is not None:
+            clauses.append("exported = %s")
+            params.append(exported)
+        if needle:
+            clauses.append(
+                """(
                         record_id ilike %s
                         or stream ilike %s
                         or coalesce(record->>'space_id', '') ilike %s
@@ -228,11 +211,118 @@ def build_audit_router(db: Database) -> APIRouter:
                             and record::text ilike %s
                         )
                     )"""
-                )
-                pat = f"%{needle}%"
-                params.extend([pat, pat, pat, pat, sorted(_GLOBAL_GOVERNANCE_STREAMS), pat])
-            streams, items = _load_visible_events(cap, off, needle, conn, clauses, params)
-        return {"events": items, "streams": streams, "limit": cap, "offset": off}
+            )
+            pat = f"%{needle}%"
+            params.extend([pat, pat, pat, pat, sorted(_GLOBAL_GOVERNANCE_STREAMS), pat])
+        streams, items = _load_visible_events(cap, off, needle, conn, clauses, params)
+    return {"events": items, "streams": streams, "limit": cap, "offset": off}
+
+
+def _query_token_mints(
+    actor: str,
+    task_id: str | None,
+    tool: str | None,
+    decision: str | None,
+    principal_id: str | None,
+    space_id: str | None,
+    limit: int,
+    db: Database,
+) -> dict:
+    cap = max(1, min(limit, 250))
+    with db.tx() as conn:
+        _require_compliance_actor(conn, actor)
+        clauses: list[str] = []
+        params: list[Any] = []
+        if task_id:
+            clauses.append("(m.task_id = %s or t.root_task_id = %s)")
+            params.extend([task_id, task_id])
+        if tool:
+            clauses.append("m.tool ilike %s")
+            params.append(f"%{tool.strip()}%")
+        if decision in ("allowed", "denied"):
+            clauses.append("m.decision = %s")
+            params.append(decision)
+        if principal_id:
+            clauses.append("t.requested_by = %s")
+            params.append(principal_id)
+        if space_id:
+            clauses.append("t.space_id = %s")
+            params.append(space_id)
+        where = f"where {' and '.join(clauses)}" if clauses else ""
+        rows = conn.execute(
+            f"""select m.jti, m.task_id, t.root_task_id, t.space_id, t.epoch, t.requested_by, t.agent_role,
+                           m.audience, m.tool, m.decision, m.reason, m.created_at
+                    from token_mint_log m
+                    left join task t on t.task_id = m.task_id
+                    {where}
+                    order by m.created_at desc
+                    limit %s""",
+            (*params, cap),
+        ).fetchall()
+        summary = conn.execute(
+            """select count(*) filter (where decision = 'allowed')::int as allowed,
+                          count(*) filter (where decision = 'denied')::int as denied
+                   from token_mint_log"""
+        ).fetchone()
+    return {"mints": rows, "summary": summary or {"allowed": 0, "denied": 0}}
+
+
+def _query_entitlement_events(
+    actor: str, principal_id: str | None, group_id: str | None, op: str | None, limit: int, db: Database
+) -> dict:
+    cap = max(1, min(limit, 250))
+    with db.tx() as conn:
+        _require_compliance_actor(conn, actor)
+        clauses: list[str] = []
+        params: list[Any] = []
+        if principal_id:
+            clauses.append("principal_id = %s")
+            params.append(principal_id)
+        if group_id:
+            clauses.append("group_id = %s")
+            params.append(group_id)
+        if op in ("add", "remove"):
+            clauses.append("op = %s")
+            params.append(op)
+        where = f"where {' and '.join(clauses)}" if clauses else ""
+        rows = conn.execute(
+            f"""select id as event_id, principal_id, group_id, op, received_at
+                    from entitlement_event {where}
+                    order by id desc limit %s""",
+            (*params, cap),
+        ).fetchall()
+    return {"events": rows}
+
+
+def build_audit_router(db: Database) -> APIRouter:
+    router = APIRouter()
+
+    @router.post("/v1/audit/export")
+    def trigger_export(_=EdgeOrCoreCaller) -> dict:
+        return export_audit_batch(db)
+
+    @router.get("/v1/audit/exports")
+    def list_exports(limit: int = 50, _=EdgeOrCoreCaller) -> list[dict]:
+        return db.all("select * from audit_export order by batch_seq desc limit %s", max(1, min(limit, 200)))
+
+    @router.get("/v1/audit/verify")
+    def verify_exports(verify_blobs: bool = True, _=EdgeOrCoreCaller) -> dict:
+        return verify_audit_chain(db, verify_blobs=verify_blobs)
+
+    @router.get("/v1/audit/events")
+    def query_audit_events(
+        actor: str,
+        stream: str | None = None,
+        op: str | None = None,
+        record_id: str | None = None,
+        q: str | None = None,
+        exported: bool | None = None,
+        limit: int = 100,
+        offset: int = 0,
+        _=EdgeOrCoreCaller,
+    ) -> dict:
+        """Compliance-scoped investigation query over WORM audit_event (fail-closed allow-list redaction)."""
+        return _query_audit_events(actor, stream, op, record_id, q, exported, limit, offset, db)
 
     @router.get("/v1/audit/token-mints")
     def query_token_mints(
@@ -246,43 +336,7 @@ def build_audit_router(db: Database) -> APIRouter:
         _=EdgeOrCoreCaller,
     ) -> dict:
         """Compliance-scoped investigation query over KMS broker token_mint_log (maze view)."""
-        cap = max(1, min(limit, 250))
-        with db.tx() as conn:
-            _require_compliance_actor(conn, actor)
-            clauses: list[str] = []
-            params: list[Any] = []
-            if task_id:
-                clauses.append("(m.task_id = %s or t.root_task_id = %s)")
-                params.extend([task_id, task_id])
-            if tool:
-                clauses.append("m.tool ilike %s")
-                params.append(f"%{tool.strip()}%")
-            if decision in ("allowed", "denied"):
-                clauses.append("m.decision = %s")
-                params.append(decision)
-            if principal_id:
-                clauses.append("t.requested_by = %s")
-                params.append(principal_id)
-            if space_id:
-                clauses.append("t.space_id = %s")
-                params.append(space_id)
-            where = f"where {' and '.join(clauses)}" if clauses else ""
-            rows = conn.execute(
-                f"""select m.jti, m.task_id, t.root_task_id, t.space_id, t.epoch, t.requested_by, t.agent_role,
-                           m.audience, m.tool, m.decision, m.reason, m.created_at
-                    from token_mint_log m
-                    left join task t on t.task_id = m.task_id
-                    {where}
-                    order by m.created_at desc
-                    limit %s""",
-                (*params, cap),
-            ).fetchall()
-            summary = conn.execute(
-                """select count(*) filter (where decision = 'allowed')::int as allowed,
-                          count(*) filter (where decision = 'denied')::int as denied
-                   from token_mint_log"""
-            ).fetchone()
-        return {"mints": rows, "summary": summary or {"allowed": 0, "denied": 0}}
+        return _query_token_mints(actor, task_id, tool, decision, principal_id, space_id, limit, db)
 
     @router.get("/v1/audit/entitlements")
     def query_entitlement_events(
@@ -294,27 +348,6 @@ def build_audit_router(db: Database) -> APIRouter:
         _=EdgeOrCoreCaller,
     ) -> dict:
         """Compliance-scoped investigation query over IdP/SCIM entitlement_event history."""
-        cap = max(1, min(limit, 250))
-        with db.tx() as conn:
-            _require_compliance_actor(conn, actor)
-            clauses: list[str] = []
-            params: list[Any] = []
-            if principal_id:
-                clauses.append("principal_id = %s")
-                params.append(principal_id)
-            if group_id:
-                clauses.append("group_id = %s")
-                params.append(group_id)
-            if op in ("add", "remove"):
-                clauses.append("op = %s")
-                params.append(op)
-            where = f"where {' and '.join(clauses)}" if clauses else ""
-            rows = conn.execute(
-                f"""select id as event_id, principal_id, group_id, op, received_at
-                    from entitlement_event {where}
-                    order by id desc limit %s""",
-                (*params, cap),
-            ).fetchall()
-        return {"events": rows}
+        return _query_entitlement_events(actor, principal_id, group_id, op, limit, db)
 
     return router

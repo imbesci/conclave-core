@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Iterable
+from dataclasses import dataclass
 from typing import Any, Literal
 
 from conclave_policy import viewer_permitted
@@ -79,6 +80,97 @@ def notify_one(conn, principal_id: str, *, dedupe_key: str | None = None, **what
     return row["notification_id"] if row else None
 
 
+@dataclass(frozen=True)
+class _Notice:
+    kind: str
+    title: str
+    body: str
+    link: str
+    severity: Severity
+    space_id: str | None
+    epoch: int | None
+    labels: list[int]
+    source: dict[str, Any] | None
+    dedupe_key: str | None
+    safe_title: str
+    group_key: str | None
+    group_title: str
+
+
+def _tell_one(conn, pid: str, notice: _Notice) -> str | None:
+    person = conn.execute(
+        "select active, is_service from principal where principal_id = %s", (pid,)
+    ).fetchone()
+    if not person or not person["active"] or person["is_service"]:
+        return None
+    if notice.space_id:
+        from session_svc.governance.compliance.wall_crossings import expire_wall_crossings
+
+        expire_wall_crossings(conn, space_id=notice.space_id, principal_id=pid)
+        member = conn.execute(
+            """select m.joined_epoch, s.kind from space_member m join space s using (space_id)
+               where m.space_id = %s and m.principal_id = %s""",
+            (notice.space_id, pid),
+        ).fetchone()
+        if not member or (
+            member["kind"] == "private" and notice.epoch is not None and notice.epoch < member["joined_epoch"]
+        ):
+            return None
+    readable = not notice.labels or set(notice.labels) <= viewer_permitted(conn, pid)
+    if not readable:
+        return None
+    kept_body = notice.body[:2000] if readable else ""
+    grown = (
+        _add_to_group(
+            conn,
+            pid,
+            notice.group_key,
+            notice.group_title,
+            title=notice.title,
+            safe_title=notice.safe_title,
+            body=kept_body,
+            link=notice.link,
+            epoch=notice.epoch,
+            labels=notice.labels,
+            source=notice.source or {},
+            dedupe_key=notice.dedupe_key,
+        )
+        if notice.group_key and notice.severity != "alert"
+        else None
+    )
+    if grown:
+        hub.publish_space_event(user_channel(pid), "notification", conn=conn)
+        return grown
+    row = conn.execute(
+        """insert into notification
+             (notification_id, principal_id, kind, severity, title, safe_title, body, link, space_id, epoch,
+              label_ids, source, dedupe_key, group_key)
+           values (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+           on conflict (principal_id, dedupe_key) where dedupe_key is not null do nothing
+           returning notification_id""",
+        (
+            new_id("ntf"),
+            pid,
+            notice.kind,
+            notice.severity,
+            notice.title[:300],
+            notice.safe_title[:300],
+            kept_body,
+            notice.link,
+            notice.space_id,
+            notice.epoch,
+            notice.labels,
+            json.dumps(notice.source or {}, default=str),
+            notice.dedupe_key,
+            notice.group_key,
+        ),
+    ).fetchone()
+    if not row:
+        return None
+    hub.publish_space_event(user_channel(pid), "notification", conn=conn)
+    return row["notification_id"]
+
+
 def _tell(
     conn,
     recipients: Iterable[str],
@@ -109,80 +201,25 @@ def _tell(
     To gather a burst into one line, give a ``group_key`` and a ``group_title`` with ``{n}``, e.g. "{n} new comments on
     Q4 memo". While the person hasn't read it, later ones add to the count instead of adding a row.
     """
-    labels = sorted(set(label_ids))
+    notice = _Notice(
+        kind=kind,
+        title=title,
+        body=body,
+        link=link,
+        severity=severity,
+        space_id=space_id,
+        epoch=epoch,
+        labels=sorted(set(label_ids)),
+        source=source,
+        dedupe_key=dedupe_key,
+        safe_title=safe_title,
+        group_key=group_key,
+        group_title=group_title,
+    )
     told: dict[str, str] = {}
     for pid in dict.fromkeys(recipients):
-        person = conn.execute(
-            "select active, is_service from principal where principal_id = %s", (pid,)
-        ).fetchone()
-        if not person or not person["active"] or person["is_service"]:
-            continue
-        if space_id:
-            from session_svc.governance.compliance.wall_crossings import expire_wall_crossings
-
-            expire_wall_crossings(conn, space_id=space_id, principal_id=pid)
-            member = conn.execute(
-                """select m.joined_epoch, s.kind from space_member m join space s using (space_id)
-                   where m.space_id = %s and m.principal_id = %s""",
-                (space_id, pid),
-            ).fetchone()
-            if not member or (
-                member["kind"] == "private" and epoch is not None and epoch < member["joined_epoch"]
-            ):
-                continue
-        readable = not labels or set(labels) <= viewer_permitted(conn, pid)
-        if not readable:
-            continue
-        kept_body = body[:2000] if readable else ""
-        grown = (
-            _add_to_group(
-                conn,
-                pid,
-                group_key,
-                group_title,
-                title=title,
-                safe_title=safe_title,
-                body=kept_body,
-                link=link,
-                epoch=epoch,
-                labels=labels,
-                source=source or {},
-                dedupe_key=dedupe_key,
-            )
-            if group_key and severity != "alert"
-            else None
-        )
-        if grown:
-            told[pid] = grown
-            hub.publish_space_event(user_channel(pid), "notification", conn=conn)
-            continue
-        row = conn.execute(
-            """insert into notification
-                 (notification_id, principal_id, kind, severity, title, safe_title, body, link, space_id, epoch,
-                  label_ids, source, dedupe_key, group_key)
-               values (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
-               on conflict (principal_id, dedupe_key) where dedupe_key is not null do nothing
-               returning notification_id""",
-            (
-                new_id("ntf"),
-                pid,
-                kind,
-                severity,
-                title[:300],
-                safe_title[:300],
-                kept_body,
-                link,
-                space_id,
-                epoch,
-                labels,
-                json.dumps(source or {}, default=str),
-                dedupe_key,
-                group_key,
-            ),
-        ).fetchone()
-        if row:
-            told[pid] = row["notification_id"]
-            hub.publish_space_event(user_channel(pid), "notification", conn=conn)
+        if notification_id := _tell_one(conn, pid, notice):
+            told[pid] = notification_id
     return told
 
 

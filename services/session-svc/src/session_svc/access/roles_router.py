@@ -227,36 +227,135 @@ def give_first_super_admin(conn) -> str | None:
     return person["principal_id"]
 
 
+def _grant_role(body: RoleGrantIn, caller: ServiceIdentity, db: Database) -> dict:
+    with db.tx() as conn:
+        internal = _is_internal_system_caller(caller, body.granted_by)
+        _give(
+            conn,
+            _role(conn, body.role),
+            body.principal_id,
+            body.scope_id,
+            body.granted_by,
+            internal=internal,
+        )
+    return {"ok": True}
+
+
+def _revoke_role(body: RoleRevokeIn, caller: ServiceIdentity, db: Database) -> dict:
+    with db.tx() as conn:
+        internal = _is_internal_system_caller(caller, body.revoked_by)
+        _take(
+            conn,
+            _role(conn, body.role),
+            body.principal_id,
+            body.scope_id,
+            body.revoked_by,
+            internal=internal,
+        )
+    return {"ok": True}
+
+
+def _list_access_roles(viewer: str, db: Database) -> dict:
+    with db.tx() as conn:
+        _require_active(conn, viewer)
+        if not can_any(conn, viewer, "roles.manage", "divisions.manage"):
+            raise HTTPException(403, "you need the 'manage roles' permission")
+        held = _held_for_the_firm(conn, viewer)
+        roles = conn.execute(
+            """select * from access_role
+                   order by not built_in, array_position(array['super_admin','platform_admin','compliance_admin','division_admin'], role_id), lower(name)"""
+        ).fetchall()
+        members = conn.execute(
+            """select g.role as role_id, g.principal_id, p.display_name, g.scope_id, g.granted_by
+                   from principal_role g join principal p using (principal_id)
+                   where p.active and not p.is_service order by p.display_name, g.scope_id"""
+        ).fetchall()
+        for r in roles:
+            mine = [m for m in members if m["role_id"] == r["role_id"]]
+            r["members"] = [{k: v for k, v in m.items() if k != "role_id"} for m in mine]
+            r["can_give"] = _may_hand_out(conn, viewer, r, held)
+            r["can_edit"] = not r["built_in"] and r["can_give"]
+            r["firm_only"] = r["role_id"] != _ALWAYS_ONE_DIVISION and (
+                r["built_in"] or bool(_firm_only(r["permissions"]))
+            )
+        return {
+            "catalog": [p._asdict() for p in CATALOG],
+            "held": sorted(held),
+            "can_create": can(conn, viewer, "roles.manage"),
+            "roles": roles,
+        }
+
+
+def _create_role(body: RoleIn, db: Database) -> dict:
+    perms = _checked_permissions(body.permissions)
+    with db.tx() as conn:
+        _need_every(conn, body.actor, set(perms))
+        name = _free_name(conn, body.name, None)
+        return conn.execute(
+            """insert into access_role (role_id, name, description, permissions, created_by, updated_by)
+                   values (%s, %s, %s, %s, %s, %s) returning *""",
+            (new_id("role"), name, body.description.strip(), perms, body.actor, body.actor),
+        ).fetchone()
+
+
+def _change_role(role_id: str, body: RoleIn, db: Database) -> dict:
+    perms = _checked_permissions(body.permissions)
+    with db.tx() as conn:
+        role = _role(conn, role_id, lock=True)
+        if role["built_in"]:
+            raise HTTPException(403, "built-in roles can't be changed. Make a copy instead")
+        _need_every(conn, body.actor, set(perms) | set(role["permissions"]))
+        whole = _firm_only(perms)
+        if (
+            whole
+            and conn.execute(
+                "select 1 from principal_role where role = %s and scope_id <> '*' limit 1", (role_id,)
+            ).fetchone()
+        ):
+            raise HTTPException(
+                409,
+                f"some people have this role for one division only, so it can't include: {', '.join(whole)}",
+            )
+        name = _free_name(conn, body.name, role_id)
+        return conn.execute(
+            """update access_role set name = %s, description = %s, permissions = %s, updated_by = %s, updated_at = now()
+                   where role_id = %s returning *""",
+            (name, body.description.strip(), perms, body.actor, role_id),
+        ).fetchone()
+
+
+def _delete_role(role_id: str, actor: str, db: Database) -> dict:
+    with db.tx() as conn:
+        role = _role(conn, role_id, lock=True)
+        if role["built_in"]:
+            raise HTTPException(403, "built-in roles can't be deleted")
+        _need_every(conn, actor, set(role["permissions"]))
+        named = json.dumps([{"role_id": role_id}])
+        rule = conn.execute(
+            "select name from approval_policy where stages @> %s::jsonb order by name limit 1", (named,)
+        ).fetchone()
+        if rule:
+            raise HTTPException(
+                409, f"the approval rule {rule['name']!r} needs this role. Change that rule first"
+            )
+        if conn.execute(
+            "select 1 from approval where status = 'pending' and stages @> %s::jsonb limit 1", (named,)
+        ).fetchone():
+            raise HTTPException(409, "something is still waiting for approval by this role")
+        conn.execute("delete from access_role where role_id = %s", (role_id,))
+    return {"deleted": True}
+
+
 def build_access_roles_router(db: Database) -> APIRouter:
     router = APIRouter()
 
     @router.post("/v1/roles")
     def grant_role(body: RoleGrantIn, caller: ServiceIdentity = EdgeOrCoreCaller) -> dict:
-        with db.tx() as conn:
-            internal = _is_internal_system_caller(caller, body.granted_by)
-            _give(
-                conn,
-                _role(conn, body.role),
-                body.principal_id,
-                body.scope_id,
-                body.granted_by,
-                internal=internal,
-            )
-        return {"ok": True}
+        return _grant_role(body, caller, db)
 
     @router.delete("/v1/roles")
     def revoke_role(body: RoleRevokeIn, caller: ServiceIdentity = EdgeOrCoreCaller) -> dict:
-        with db.tx() as conn:
-            internal = _is_internal_system_caller(caller, body.revoked_by)
-            _take(
-                conn,
-                _role(conn, body.role),
-                body.principal_id,
-                body.scope_id,
-                body.revoked_by,
-                internal=internal,
-            )
-        return {"ok": True}
+        return _revoke_role(body, caller, db)
 
     @router.get("/v1/roles/{principal_id}")
     def get_roles(principal_id: str, _=EdgeOrCoreCaller) -> list[dict]:
@@ -265,94 +364,19 @@ def build_access_roles_router(db: Database) -> APIRouter:
 
     @router.get("/v1/access/roles")
     def list_access_roles(viewer: str, _=EdgeOrCoreCaller) -> dict:
-        with db.tx() as conn:
-            _require_active(conn, viewer)
-            if not can_any(conn, viewer, "roles.manage", "divisions.manage"):
-                raise HTTPException(403, "you need the 'manage roles' permission")
-            held = _held_for_the_firm(conn, viewer)
-            roles = conn.execute(
-                """select * from access_role
-                   order by not built_in, array_position(array['super_admin','platform_admin','compliance_admin','division_admin'], role_id), lower(name)"""
-            ).fetchall()
-            members = conn.execute(
-                """select g.role as role_id, g.principal_id, p.display_name, g.scope_id, g.granted_by
-                   from principal_role g join principal p using (principal_id)
-                   where p.active and not p.is_service order by p.display_name, g.scope_id"""
-            ).fetchall()
-            for r in roles:
-                mine = [m for m in members if m["role_id"] == r["role_id"]]
-                r["members"] = [{k: v for k, v in m.items() if k != "role_id"} for m in mine]
-                r["can_give"] = _may_hand_out(conn, viewer, r, held)
-                r["can_edit"] = not r["built_in"] and r["can_give"]
-                r["firm_only"] = r["role_id"] != _ALWAYS_ONE_DIVISION and (
-                    r["built_in"] or bool(_firm_only(r["permissions"]))
-                )
-            return {
-                "catalog": [p._asdict() for p in CATALOG],
-                "held": sorted(held),
-                "can_create": can(conn, viewer, "roles.manage"),
-                "roles": roles,
-            }
+        return _list_access_roles(viewer, db)
 
     @router.post("/v1/access/roles")
     def create_role(body: RoleIn, _=EdgeOrCoreCaller) -> dict:
-        perms = _checked_permissions(body.permissions)
-        with db.tx() as conn:
-            _need_every(conn, body.actor, set(perms))
-            name = _free_name(conn, body.name, None)
-            return conn.execute(
-                """insert into access_role (role_id, name, description, permissions, created_by, updated_by)
-                   values (%s, %s, %s, %s, %s, %s) returning *""",
-                (new_id("role"), name, body.description.strip(), perms, body.actor, body.actor),
-            ).fetchone()
+        return _create_role(body, db)
 
     @router.put("/v1/access/roles/{role_id}")
     def change_role(role_id: str, body: RoleIn, _=EdgeOrCoreCaller) -> dict:
-        perms = _checked_permissions(body.permissions)
-        with db.tx() as conn:
-            role = _role(conn, role_id, lock=True)
-            if role["built_in"]:
-                raise HTTPException(403, "built-in roles can't be changed. Make a copy instead")
-            _need_every(conn, body.actor, set(perms) | set(role["permissions"]))
-            whole = _firm_only(perms)
-            if (
-                whole
-                and conn.execute(
-                    "select 1 from principal_role where role = %s and scope_id <> '*' limit 1", (role_id,)
-                ).fetchone()
-            ):
-                raise HTTPException(
-                    409,
-                    f"some people have this role for one division only, so it can't include: {', '.join(whole)}",
-                )
-            name = _free_name(conn, body.name, role_id)
-            return conn.execute(
-                """update access_role set name = %s, description = %s, permissions = %s, updated_by = %s, updated_at = now()
-                   where role_id = %s returning *""",
-                (name, body.description.strip(), perms, body.actor, role_id),
-            ).fetchone()
+        return _change_role(role_id, body, db)
 
     @router.delete("/v1/access/roles/{role_id}")
     def delete_role(role_id: str, actor: str, _=EdgeOrCoreCaller) -> dict:
-        with db.tx() as conn:
-            role = _role(conn, role_id, lock=True)
-            if role["built_in"]:
-                raise HTTPException(403, "built-in roles can't be deleted")
-            _need_every(conn, actor, set(role["permissions"]))
-            named = json.dumps([{"role_id": role_id}])
-            rule = conn.execute(
-                "select name from approval_policy where stages @> %s::jsonb order by name limit 1", (named,)
-            ).fetchone()
-            if rule:
-                raise HTTPException(
-                    409, f"the approval rule {rule['name']!r} needs this role. Change that rule first"
-                )
-            if conn.execute(
-                "select 1 from approval where status = 'pending' and stages @> %s::jsonb limit 1", (named,)
-            ).fetchone():
-                raise HTTPException(409, "something is still waiting for approval by this role")
-            conn.execute("delete from access_role where role_id = %s", (role_id,))
-        return {"deleted": True}
+        return _delete_role(role_id, actor, db)
 
     @router.post("/v1/access/roles/{role_id}/members")
     def add_member(role_id: str, body: MemberIn, _=EdgeOrCoreCaller) -> dict:

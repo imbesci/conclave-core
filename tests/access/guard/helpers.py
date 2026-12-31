@@ -111,6 +111,8 @@ def _build_call_graph() -> tuple[dict[tuple[str, str], set[str]], dict[str, dict
                             calls.add(f.id)
                         elif isinstance(f, ast.Attribute):
                             calls.add(f.attr)
+                            if f.attr == "to_thread" and sub.args and isinstance(sub.args[0], ast.Name):
+                                calls.add(sub.args[0].id)
                 self.generic_visit(node)
 
             visit_AsyncFunctionDef = visit_FunctionDef
@@ -130,7 +132,7 @@ def _uses_viewer_access(
     seen: set[tuple[str, str]] | None = None,
 ) -> set[str]:
     seen = seen if seen is not None else set()
-    if (mod, fn_name) in seen or depth > 8:
+    if (mod, fn_name) in seen or depth > 12:
         return set()
     seen.add((mod, fn_name))
     direct = func_calls.get((mod, fn_name), set())

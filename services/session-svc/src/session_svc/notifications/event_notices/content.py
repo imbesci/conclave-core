@@ -6,29 +6,7 @@ from session_svc.notifications.event_notices.common import _can_read, _name, men
 from session_svc.notifications.notify import notify
 
 
-def _on_message(conn, e: dict) -> None:
-    m = conn.execute(
-        """select m.*, s.name as space_name, s.kind as space_kind from message m join space s using (space_id)
-           where m.message_id = %s""",
-        (e["ref_id"],),
-    ).fetchone()
-    if not m or m["kind"] not in ("chat", "task") or m["space_kind"] == "personal":
-        return
-    from session_svc.access.viewer_access.threads import effective_thread_visibility
-
-    text = str(m["body"].get("text") or m["body"].get("prompt") or "")
-    eff_epoch, eff_labels, _rid = effective_thread_visibility(
-        conn,
-        {"space_id": m["space_id"], "kind": m["space_kind"]},
-        epoch=int(m["epoch"]),
-        label_ids=m["label_ids"] or [],
-        source_message=m,
-    )
-    author, room, link = (
-        _name(conn, m["author"]),
-        m["space_name"],
-        f"/spaces/{m['space_id']}/messages/{m['message_id']}",
-    )
+def _message_notices(conn, m, text, eff_epoch, eff_labels, author, room, link) -> None:
     common: dict[str, Any] = {
         "body": text[:400],
         "link": link,
@@ -116,6 +94,32 @@ def _on_message(conn, e: dict) -> None:
             group_title=f"{{n}} new replies to you in {room}",
             **common,
         )
+
+
+def _on_message(conn, e: dict) -> None:
+    m = conn.execute(
+        """select m.*, s.name as space_name, s.kind as space_kind from message m join space s using (space_id)
+           where m.message_id = %s""",
+        (e["ref_id"],),
+    ).fetchone()
+    if not m or m["kind"] not in ("chat", "task") or m["space_kind"] == "personal":
+        return
+    from session_svc.access.viewer_access.threads import effective_thread_visibility
+
+    text = str(m["body"].get("text") or m["body"].get("prompt") or "")
+    eff_epoch, eff_labels, _rid = effective_thread_visibility(
+        conn,
+        {"space_id": m["space_id"], "kind": m["space_kind"]},
+        epoch=int(m["epoch"]),
+        label_ids=m["label_ids"] or [],
+        source_message=m,
+    )
+    author, room, link = (
+        _name(conn, m["author"]),
+        m["space_name"],
+        f"/spaces/{m['space_id']}/messages/{m['message_id']}",
+    )
+    _message_notices(conn, m, text, eff_epoch, eff_labels, author, room, link)
 
 
 def _on_comment(conn, e: dict) -> None:

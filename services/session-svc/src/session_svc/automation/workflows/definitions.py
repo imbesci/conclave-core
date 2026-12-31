@@ -65,6 +65,34 @@ def _hydrate_workflows(conn, rows: list[dict], *, viewer: str) -> list[dict]:
     return out
 
 
+def _workflow_labels(conn, body: WorkflowIn, label_ids: list[int] | None, space_id):
+    from session_svc.governance.content_guard.checking import (
+        check_text_dlp_global,
+        classify_and_check_room_content,
+    )
+
+    wf_texts = [body.name.strip(), body.description.strip(), body.instructions]
+    wf_labels = list(label_ids or [])
+    if space_id:
+        sp_row = conn.execute("select * from space where space_id = %s", (space_id,)).fetchone()
+        if sp_row:
+            wf_labels = classify_and_check_room_content(
+                conn,
+                space=sp_row,
+                actor=body.actor,
+                texts=wf_texts,
+                existing_label_ids=wf_labels,
+                epoch=int(sp_row["current_epoch"]),
+                enforce_actor=True,
+                enforce_epoch=True,
+                enforce_epoch_on_existing=False,
+                include_space_admission=(sp_row["kind"] == "private" and bool(sp_row.get("admission"))),
+            )
+    else:
+        check_text_dlp_global(conn, texts=wf_texts, actor=body.actor)
+    return wf_labels
+
+
 def make_workflow(conn, body: WorkflowIn, *, label_ids: list[int] | None = None) -> dict:
     """Save a new workflow, where ``body.actor`` may. ``label_ids`` are those of what it was written from."""
     trig_specs = _validate_triggers(body.triggers)
@@ -119,30 +147,7 @@ def make_workflow(conn, body: WorkflowIn, *, label_ids: list[int] | None = None)
             else "division_admin"
         )
 
-    from session_svc.governance.content_guard.checking import (
-        check_text_dlp_global,
-        classify_and_check_room_content,
-    )
-
-    wf_texts = [body.name.strip(), body.description.strip(), body.instructions]
-    wf_labels = list(label_ids or [])
-    if space_id:
-        sp_row = conn.execute("select * from space where space_id = %s", (space_id,)).fetchone()
-        if sp_row:
-            wf_labels = classify_and_check_room_content(
-                conn,
-                space=sp_row,
-                actor=body.actor,
-                texts=wf_texts,
-                existing_label_ids=wf_labels,
-                epoch=int(sp_row["current_epoch"]),
-                enforce_actor=True,
-                enforce_epoch=True,
-                enforce_epoch_on_existing=False,
-                include_space_admission=(sp_row["kind"] == "private" and bool(sp_row.get("admission"))),
-            )
-    else:
-        check_text_dlp_global(conn, texts=wf_texts, actor=body.actor)
+    wf_labels = _workflow_labels(conn, body, label_ids, space_id)
 
     wid = new_id("wf")
     row = conn.execute(

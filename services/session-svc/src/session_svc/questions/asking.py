@@ -22,42 +22,7 @@ def _refuse(status: int, error: str, reason: str, **more: Any) -> HTTPException:
     return HTTPException(status, {"error": error, "reason": reason, **more})
 
 
-def _ask(conn, task_id: str, body: AskIn) -> dict:
-    task = conn.execute("select * from task where task_id = %s for update", (task_id,)).fetchone()
-    if not task:
-        raise HTTPException(404, "unknown task")
-    asked = conn.execute(
-        "select * from agent_question where task_id = %s and call_id = %s for update", (task_id, body.call_id)
-    ).fetchone()
-    if asked:
-        if body.workflow_id and body.workflow_id != asked["workflow_id"]:
-            conn.execute(
-                "update agent_question set workflow_id = %s where question_id = %s",
-                (body.workflow_id, asked["question_id"]),
-            )
-        return _close_if_over(conn, task, asked)
-    if task["status"] != "running":
-        raise HTTPException(409, f"task is {task['status']}")
-    if not questions_allowed(conn, task):
-        raise _refuse(
-            403,
-            "questions_off",
-            "You can't ask questions in this run. Make the assumption that suits the request best and list it in your result.",
-        )
-    before = conn.execute("select status from agent_question where task_id = %s", (task_id,)).fetchall()
-    if any(r["status"] == "pending" for r in before):
-        raise _refuse(
-            409,
-            "question_open",
-            "Another question is still open. Ask one at a time, and put related questions into one questionnaire.",
-        )
-    if len(before) >= MAX_CARDS:
-        raise _refuse(
-            409,
-            "question_limit",
-            f"You have asked {MAX_CARDS} times in this run, which is the most allowed. Don't ask again: make sensible "
-            "assumptions and list them in your result.",
-        )
+def _store_question(conn, task_id: str, body: AskIn, task) -> dict:
     try:
         spec = read_question(body.question)
     except BadQuestion as exc:
@@ -138,3 +103,42 @@ def _ask(conn, task_id: str, body: AskIn) -> dict:
         dedupe_key=f"question:{question_id}",
     )
     return q
+
+
+def _ask(conn, task_id: str, body: AskIn) -> dict:
+    task = conn.execute("select * from task where task_id = %s for update", (task_id,)).fetchone()
+    if not task:
+        raise HTTPException(404, "unknown task")
+    asked = conn.execute(
+        "select * from agent_question where task_id = %s and call_id = %s for update", (task_id, body.call_id)
+    ).fetchone()
+    if asked:
+        if body.workflow_id and body.workflow_id != asked["workflow_id"]:
+            conn.execute(
+                "update agent_question set workflow_id = %s where question_id = %s",
+                (body.workflow_id, asked["question_id"]),
+            )
+        return _close_if_over(conn, task, asked)
+    if task["status"] != "running":
+        raise HTTPException(409, f"task is {task['status']}")
+    if not questions_allowed(conn, task):
+        raise _refuse(
+            403,
+            "questions_off",
+            "You can't ask questions in this run. Make the assumption that suits the request best and list it in your result.",
+        )
+    before = conn.execute("select status from agent_question where task_id = %s", (task_id,)).fetchall()
+    if any(r["status"] == "pending" for r in before):
+        raise _refuse(
+            409,
+            "question_open",
+            "Another question is still open. Ask one at a time, and put related questions into one questionnaire.",
+        )
+    if len(before) >= MAX_CARDS:
+        raise _refuse(
+            409,
+            "question_limit",
+            f"You have asked {MAX_CARDS} times in this run, which is the most allowed. Don't ask again: make sensible "
+            "assumptions and list them in your result.",
+        )
+    return _store_question(conn, task_id, body, task)

@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from typing import Annotated, Any, Literal
+from typing import Annotated, Any, Literal, NamedTuple
 
 from conclave_service import new_id
 from fastapi import HTTPException
@@ -59,6 +59,84 @@ def _comment_add_card(conn, ask: Ask, plan: dict) -> Proposal:
     )
 
 
+class _CommentSpot(NamedTuple):
+    artifact_id: str
+    parent_id: str | None
+    epoch: int
+    label_ids: set[int]
+    anchor: str
+
+
+def _store_comment(
+    conn, ask: Ask, person: str, space: dict, art: dict, spot: _CommentSpot
+) -> tuple[str, str, dict[str, Any]]:
+    text = ask.args.body.strip()
+    people, _role = parse_mentions(text, room_people(conn, space["space_id"]))
+    sorted_labels = classify_and_check_room_content(
+        conn,
+        space=space,
+        actor=person,
+        texts=[text],
+        existing_label_ids=spot.label_ids,
+        epoch=spot.epoch,
+        enforce_actor=True,
+        enforce_epoch=True,
+        enforce_epoch_on_existing=False,
+        include_space_admission=False,
+    )
+    cid = new_id("cmt")
+    conn.execute(
+        """insert into artifact_comment
+             (comment_id, artifact_id, series_id, space_id, epoch, label_ids, author, anchor, body, parent_comment_id, mentions)
+           values (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)""",
+        (
+            cid,
+            spot.artifact_id,
+            art["series_id"],
+            space["space_id"],
+            spot.epoch,
+            sorted_labels,
+            person,
+            spot.anchor,
+            text,
+            spot.parent_id,
+            people,
+        ),
+    )
+    told = [p for p in people if p != person]
+    if told:
+        seers = who_can_see(conn, space, told, epoch=spot.epoch, label_ids=sorted_labels)
+        if seers:
+            who_row = _principal(conn, person)
+            notify(
+                conn,
+                seers,
+                kind="mention",
+                title=f"{who_row['display_name']} mentioned you in a comment on {art.get('title') or art['name']}",
+                body=f"{art.get('title') or art['name']}: {text}",
+                link=f"/spaces/{space['space_id']}/artifacts/{art['artifact_id']}?comment={spot.parent_id or cid}",
+                space_id=space["space_id"],
+                epoch=spot.epoch,
+                label_ids=sorted_labels,
+                source={
+                    "feature": "comment",
+                    "ref": cid,
+                    "comment_id": cid,
+                    "artifact_id": art["artifact_id"],
+                },
+                dedupe_key=f"mention:{cid}",
+            )
+    hub.publish_space_event(
+        space["space_id"],
+        "comment",
+        epoch=spot.epoch,
+        vis_epoch=spot.epoch,
+        vis_labels=sorted_labels,
+        conn=conn,
+    )
+    return "comment", cid, {"comment_id": cid, "artifact_id": spot.artifact_id, "space_id": space["space_id"]}
+
+
 def _comment_add_make(conn, ask: Ask, plan: dict) -> tuple[str, str, dict[str, Any]]:
     person = ask.who.principal_id
     space, mem, art, mine = viewer_artifact(conn, plan["space_id"], plan["artifact_id"], person)
@@ -99,71 +177,8 @@ def _comment_add_make(conn, ask: Ask, plan: dict) -> tuple[str, str, dict[str, A
         stored = anchor_json(typed if typed is not None else ask.args.anchor)
         if typed is None and len(stored.encode("utf-8")) > MAX_ANCHOR_BYTES:
             raise HTTPException(400, "comment anchor metadata exceeds 1 KB limit")
-    text = ask.args.body.strip()
-    people, _role = parse_mentions(text, room_people(conn, space["space_id"]))
-    sorted_labels = classify_and_check_room_content(
-        conn,
-        space=space,
-        actor=person,
-        texts=[text],
-        existing_label_ids=labels,
-        epoch=comment_epoch,
-        enforce_actor=True,
-        enforce_epoch=True,
-        enforce_epoch_on_existing=False,
-        include_space_admission=False,
-    )
-    cid = new_id("cmt")
-    conn.execute(
-        """insert into artifact_comment
-             (comment_id, artifact_id, series_id, space_id, epoch, label_ids, author, anchor, body, parent_comment_id, mentions)
-           values (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)""",
-        (
-            cid,
-            on,
-            art["series_id"],
-            space["space_id"],
-            comment_epoch,
-            sorted_labels,
-            person,
-            stored,
-            text,
-            parent_id,
-            people,
-        ),
-    )
-    told = [p for p in people if p != person]
-    if told:
-        seers = who_can_see(conn, space, told, epoch=comment_epoch, label_ids=sorted_labels)
-        if seers:
-            who_row = _principal(conn, person)
-            notify(
-                conn,
-                seers,
-                kind="mention",
-                title=f"{who_row['display_name']} mentioned you in a comment on {art.get('title') or art['name']}",
-                body=f"{art.get('title') or art['name']}: {text}",
-                link=f"/spaces/{space['space_id']}/artifacts/{art['artifact_id']}?comment={parent_id or cid}",
-                space_id=space["space_id"],
-                epoch=comment_epoch,
-                label_ids=sorted_labels,
-                source={
-                    "feature": "comment",
-                    "ref": cid,
-                    "comment_id": cid,
-                    "artifact_id": art["artifact_id"],
-                },
-                dedupe_key=f"mention:{cid}",
-            )
-    hub.publish_space_event(
-        space["space_id"],
-        "comment",
-        epoch=comment_epoch,
-        vis_epoch=comment_epoch,
-        vis_labels=sorted_labels,
-        conn=conn,
-    )
-    return "comment", cid, {"comment_id": cid, "artifact_id": on, "space_id": space["space_id"]}
+    spot = _CommentSpot(on, parent_id, comment_epoch, labels, stored)
+    return _store_comment(conn, ask, person, space, art, spot)
 
 
 class CommentResolveIn(Input):

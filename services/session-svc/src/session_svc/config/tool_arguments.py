@@ -6,28 +6,7 @@ from typing import Any
 from fastapi import HTTPException
 
 
-def _canonical_platform_args(tool: str, args: dict[str, Any]) -> dict[str, Any]:
-    if tool == "artifacts.create":
-        import hashlib as _hl
-
-        out_ac: dict[str, Any] = {
-            "render_mode": args.get("render_mode"),
-            "title": str(args.get("title") or ""),
-        }
-        for opt_k in ("name", "series_id", "parent_artifact_id", "summary"):
-            val = args.get(opt_k)
-            if val is not None and val != "":
-                out_ac[opt_k] = val
-        if "content" in args and args["content"] is not None:
-            raw_c = str(args["content"]).encode("utf-8")
-            out_ac["content_sha256"] = "sha256:" + _hl.sha256(raw_c).hexdigest()
-            out_ac["size_bytes"] = len(raw_c)
-        else:
-            if args.get("content_sha256"):
-                out_ac["content_sha256"] = str(args["content_sha256"])
-            if args.get("size_bytes") is not None:
-                out_ac["size_bytes"] = int(args["size_bytes"])
-        return out_ac
+def _canonical_args_by_tool(tool: str, args: dict[str, Any]) -> dict[str, Any]:
     if tool == "artifacts.revise":
         import hashlib as _hl
 
@@ -108,6 +87,31 @@ def _canonical_platform_args(tool: str, args: dict[str, Any]) -> dict[str, Any]:
         except HTTPException:
             pass
     return dict(args)
+
+
+def _canonical_platform_args(tool: str, args: dict[str, Any]) -> dict[str, Any]:
+    if tool == "artifacts.create":
+        import hashlib as _hl
+
+        out_ac: dict[str, Any] = {
+            "render_mode": args.get("render_mode"),
+            "title": str(args.get("title") or ""),
+        }
+        for opt_k in ("name", "series_id", "parent_artifact_id", "summary"):
+            val = args.get(opt_k)
+            if val is not None and val != "":
+                out_ac[opt_k] = val
+        if "content" in args and args["content"] is not None:
+            raw_c = str(args["content"]).encode("utf-8")
+            out_ac["content_sha256"] = "sha256:" + _hl.sha256(raw_c).hexdigest()
+            out_ac["size_bytes"] = len(raw_c)
+        else:
+            if args.get("content_sha256"):
+                out_ac["content_sha256"] = str(args["content_sha256"])
+            if args.get("size_bytes") is not None:
+                out_ac["size_bytes"] = int(args["size_bytes"])
+        return out_ac
+    return _canonical_args_by_tool(tool, args)
 
 
 def canonical_tool_args(tool: str, args: dict[str, Any]) -> dict[str, Any]:

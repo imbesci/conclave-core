@@ -27,21 +27,7 @@ from session_svc.live.hub.live_hub import hub
 from session_svc.spaces.epochs import epoch_info
 
 
-def _save_revision(
-    task_id: str,
-    artifact_id: str,
-    body: TaskArtifactReviseIn,
-    conn,
-    task,
-    space,
-    parent,
-    render_mode,
-    updated,
-) -> dict:
-    if body.title is not None and not _has_visible_text(body.title):
-        raise HTTPException(400, "artifact title cannot be empty")
-    new_title = (body.title or parent["title"] or parent["name"]).strip()[:160]
-    content, sha = _sanitize_content(conn, render_mode, updated, new_title, body.summary)
+def _revision_epoch_and_labels(body: TaskArtifactReviseIn, conn, task, space, parent, new_title, content):
     from session_svc.access.viewer_access.threads import effective_thread_visibility
     from session_svc.governance.content_guard.checking import classify_and_check_room_content
 
@@ -68,6 +54,26 @@ def _save_revision(
     rev_epoch, lids, root_id = effective_thread_visibility(
         conn, space, epoch=rev_epoch, label_ids=lids, task=task
     )
+    return lids, rev_epoch, root_id
+
+
+def _save_revision(
+    task_id: str,
+    artifact_id: str,
+    body: TaskArtifactReviseIn,
+    conn,
+    task,
+    space,
+    parent,
+    render_mode,
+    updated,
+) -> dict:
+    if body.title is not None and not _has_visible_text(body.title):
+        raise HTTPException(400, "artifact title cannot be empty")
+    new_title = (body.title or parent["title"] or parent["name"]).strip()[:160]
+    content, sha = _sanitize_content(conn, render_mode, updated, new_title, body.summary)
+
+    lids, rev_epoch, root_id = _revision_epoch_and_labels(body, conn, task, space, parent, new_title, content)
 
     series_id = parent["series_id"]
     max_row = conn.execute(

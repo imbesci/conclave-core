@@ -58,22 +58,7 @@ class Guard:
                 return False
             raise
 
-    async def check(self, tool: str, *, args: dict[str, Any] | None = None) -> Call:
-        claims = current_claims()
-        full = f"{self.server}.{tool}"
-        bind_log_context(
-            task_id=claims.task_id,
-            root_task_id=claims.root_task,
-            space_id=claims.space,
-            epoch=claims.epoch,
-            principal_id=claims.requested_by,
-            agent=claims.agent,
-            jti=claims.jti,
-            tool=full,
-        )
-        if not claims.allows(full):
-            raise PermissionError(f"this token does not allow {full}")
-
+    async def _check_against_core(self, args: dict[str, Any] | None, claims, full) -> Call:
         if claims.args_digest:
             from conclave_mcp_kit.server import CURRENT_MCP_TOOL_ARGS
 
@@ -162,3 +147,21 @@ class Guard:
                     raise PermissionError(f"connector {self.server} is not enabled for this division")
                 break
         return Call(claims, epoch)
+
+    async def check(self, tool: str, *, args: dict[str, Any] | None = None) -> Call:
+        claims = current_claims()
+        full = f"{self.server}.{tool}"
+        bind_log_context(
+            task_id=claims.task_id,
+            root_task_id=claims.root_task,
+            space_id=claims.space,
+            epoch=claims.epoch,
+            principal_id=claims.requested_by,
+            agent=claims.agent,
+            jti=claims.jti,
+            tool=full,
+        )
+        if not claims.allows(full):
+            raise PermissionError(f"this token does not allow {full}")
+
+        return await self._check_against_core(args, claims, full)

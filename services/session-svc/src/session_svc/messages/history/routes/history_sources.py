@@ -10,45 +10,7 @@ from session_svc.spaces.membership.acting_for import rooms_behind
 from session_svc.spaces.membership.untrusted_reads import task_has_untrusted_reads
 
 
-def _load_thread_history(
-    conn,
-    task,
-    space,
-    permitted,
-    min_hist_epoch,
-    epoch_clause,
-    epoch_params: tuple[Any, ...],
-    thread_root,
-    earlier_hidden,
-):
-    root_meta = conn.execute(
-        f"""
-                    select message_id, created_at, label_ids
-                    from message m
-                    where m.message_id = %s
-                      and m.space_id = %s
-                      and {epoch_clause}
-                      and m.created_at <= %s
-                    """,
-        (thread_root, space["space_id"], *epoch_params, task["created_at"]),
-    ).fetchone()
-    if root_meta is None:
-        hidden_row = conn.execute(
-            """
-                        select exists (
-                          select 1
-                          from message
-                          where space_id = %s
-                            and (message_id = %s or thread_root_id = %s)
-                            and created_at <= %s
-                            and epoch < %s
-                        ) as hidden
-                        """,
-            (space["space_id"], thread_root, thread_root, task["created_at"], min_hist_epoch),
-        ).fetchone()
-        earlier_hidden = bool(hidden_row and hidden_row["hidden"])
-    elif not label_set_readable(root_meta["label_ids"], permitted):
-        earlier_hidden = True
+def _load_thread_rows(conn, task, space, epoch_clause, epoch_params: tuple[Any, ...], thread_root, root_meta):
     if root_meta:
         rows = conn.execute(
             f"""
@@ -117,6 +79,49 @@ def _load_thread_history(
                 task["created_at"],
             ),
         ).fetchall()
+    return rows
+
+
+def _load_thread_history(
+    conn,
+    task,
+    space,
+    permitted,
+    min_hist_epoch,
+    epoch_clause,
+    epoch_params: tuple[Any, ...],
+    thread_root,
+    earlier_hidden,
+):
+    root_meta = conn.execute(
+        f"""
+                    select message_id, created_at, label_ids
+                    from message m
+                    where m.message_id = %s
+                      and m.space_id = %s
+                      and {epoch_clause}
+                      and m.created_at <= %s
+                    """,
+        (thread_root, space["space_id"], *epoch_params, task["created_at"]),
+    ).fetchone()
+    if root_meta is None:
+        hidden_row = conn.execute(
+            """
+                        select exists (
+                          select 1
+                          from message
+                          where space_id = %s
+                            and (message_id = %s or thread_root_id = %s)
+                            and created_at <= %s
+                            and epoch < %s
+                        ) as hidden
+                        """,
+            (space["space_id"], thread_root, thread_root, task["created_at"], min_hist_epoch),
+        ).fetchone()
+        earlier_hidden = bool(hidden_row and hidden_row["hidden"])
+    elif not label_set_readable(root_meta["label_ids"], permitted):
+        earlier_hidden = True
+    rows = _load_thread_rows(conn, task, space, epoch_clause, epoch_params, thread_root, root_meta)
     return earlier_hidden, rows
 
 

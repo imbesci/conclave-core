@@ -40,6 +40,112 @@ def _mem_recency_key(m: dict[str, Any]) -> float:
     return ts.timestamp() if ts is not None else 0.0
 
 
+def _safe_for_auto_push(baseline_labels: set[int], m: dict[str, Any]) -> bool:
+    if m.get("untrusted"):
+        return False
+    m_lids = set(m.get("label_ids") or [])
+    return m_lids <= baseline_labels
+
+
+def _fill_memory_lanes(
+    conn,
+    eligible: list[dict[str, Any]],
+    baseline_labels: set[int],
+    prompt: str,
+    query_embedding: list[float] | None,
+    embedding_model_id: str | None,
+    used_ids: set[str],
+) -> dict[str, Any]:
+    standing_candidates = [
+        m
+        for m in eligible
+        if (m.get("effective_scope") or m.get("scope")) == "session"
+        and m.get("authority") == "directive"
+        and _safe_for_auto_push(baseline_labels, m)
+    ]
+    standing_candidates.sort(key=lambda m: (-_mem_recency_key(m), m["memory_id"]))
+    standing_raw = sorted(
+        standing_candidates[:MAX_STANDING_CORRECTIONS], key=lambda m: (_mem_recency_key(m), m["memory_id"])
+    )
+    used_ids.update(m["memory_id"] for m in standing_raw)
+
+    directive_pool = [
+        m
+        for m in eligible
+        if m["memory_id"] not in used_ids
+        and m.get("authority") == "directive"
+        and (m.get("effective_scope") or m.get("scope")) in ("division", "space", "personal", "shared")
+        and _safe_for_auto_push(baseline_labels, m)
+    ]
+    by_bucket: dict[str, list[dict[str, Any]]] = {"division": [], "space": [], "personal_shared": []}
+    for m in directive_pool:
+        sc = m.get("effective_scope") or m.get("scope") or ""
+        b = "personal_shared" if sc in ("personal", "shared") else sc
+        by_bucket[b].append(m)
+    picked_directives: list[dict[str, Any]] = []
+    for b in ("division", "space", "personal_shared"):
+        by_bucket[b].sort(key=lambda m: (-_mem_recency_key(m), m["memory_id"]))
+        picked_directives.extend(by_bucket[b][:MAX_ACTIVE_DIRECTIVES_PER_SCOPE])
+    directives_raw = sorted(
+        picked_directives[:MAX_ACTIVE_DIRECTIVES],
+        key=lambda m: (
+            {"division": 0, "space": 1, "personal": 2, "shared": 3}.get(
+                m.get("effective_scope") or m.get("scope") or "", 9
+            ),
+            m["memory_id"],
+        ),
+    )
+    used_ids.update(m["memory_id"] for m in directives_raw)
+
+    pinned_raw = sorted(
+        [
+            m
+            for m in eligible
+            if m["memory_id"] not in used_ids
+            and (m.get("effective_scope") or m.get("scope")) == "space"
+            and bool(m.get("pinned"))
+        ],
+        key=lambda m: (-_mem_recency_key(m), m["memory_id"]),
+    )[:10]
+    used_ids.update(m["memory_id"] for m in pinned_raw)
+
+    remaining_safe = [
+        m for m in eligible if m["memory_id"] not in used_ids and _safe_for_auto_push(baseline_labels, m)
+    ]
+
+    directory_raw = sorted(
+        remaining_safe,
+        key=lambda m: (m.get("effective_scope") or m.get("scope") or "", m["memory_id"]),
+    )[:MAX_DIRECTORY_ITEMS]
+
+    recalled_raw = (
+        rank_memories_hybrid(
+            conn,
+            remaining_safe,
+            prompt,
+            query_embedding=query_embedding,
+            embedding_model_id=embedding_model_id,
+            limit=MAX_RECALLED_ITEMS,
+            min_score=MIN_RECALL_RRF_SCORE,
+            strict_recall=True,
+        )
+        if prompt.strip() and remaining_safe
+        else []
+    )
+    remaining_discoverable = [m for m in eligible if m["memory_id"] not in used_ids]
+    return {
+        "standing_raw": standing_raw,
+        "directives_raw": directives_raw,
+        "pinned_raw": pinned_raw,
+        "directory_raw": directory_raw,
+        "recalled_raw": recalled_raw,
+        "remaining_discoverable": remaining_discoverable,
+        "has_restricted_discoverable": any(
+            not _safe_for_auto_push(baseline_labels, m) for m in remaining_discoverable
+        ),
+    }
+
+
 def classify_memory_lanes(
     conn,
     eligible: list[dict[str, Any]],
@@ -77,98 +183,11 @@ def classify_memory_lanes(
             "has_restricted_discoverable": False,
         }
 
-    def _safe_for_auto_push(m: dict[str, Any]) -> bool:
-        if m.get("untrusted"):
-            return False
-        m_lids = set(m.get("label_ids") or [])
-        return m_lids <= baseline_labels
-
     used_ids: set[str] = set()
 
-    standing_candidates = [
-        m
-        for m in eligible
-        if (m.get("effective_scope") or m.get("scope")) == "session"
-        and m.get("authority") == "directive"
-        and _safe_for_auto_push(m)
-    ]
-    standing_candidates.sort(key=lambda m: (-_mem_recency_key(m), m["memory_id"]))
-    standing_raw = sorted(
-        standing_candidates[:MAX_STANDING_CORRECTIONS], key=lambda m: (_mem_recency_key(m), m["memory_id"])
+    return _fill_memory_lanes(
+        conn, eligible, baseline_labels, prompt, query_embedding, embedding_model_id, used_ids
     )
-    used_ids.update(m["memory_id"] for m in standing_raw)
-
-    directive_pool = [
-        m
-        for m in eligible
-        if m["memory_id"] not in used_ids
-        and m.get("authority") == "directive"
-        and (m.get("effective_scope") or m.get("scope")) in ("division", "space", "personal", "shared")
-        and _safe_for_auto_push(m)
-    ]
-    by_bucket: dict[str, list[dict[str, Any]]] = {"division": [], "space": [], "personal_shared": []}
-    for m in directive_pool:
-        sc = m.get("effective_scope") or m.get("scope") or ""
-        b = "personal_shared" if sc in ("personal", "shared") else sc
-        by_bucket[b].append(m)
-    picked_directives: list[dict[str, Any]] = []
-    for b in ("division", "space", "personal_shared"):
-        by_bucket[b].sort(key=lambda m: (-_mem_recency_key(m), m["memory_id"]))
-        picked_directives.extend(by_bucket[b][:MAX_ACTIVE_DIRECTIVES_PER_SCOPE])
-    directives_raw = sorted(
-        picked_directives[:MAX_ACTIVE_DIRECTIVES],
-        key=lambda m: (
-            {"division": 0, "space": 1, "personal": 2, "shared": 3}.get(
-                m.get("effective_scope") or m.get("scope") or "", 9
-            ),
-            m["memory_id"],
-        ),
-    )
-    used_ids.update(m["memory_id"] for m in directives_raw)
-
-    pinned_raw = sorted(
-        [
-            m
-            for m in eligible
-            if m["memory_id"] not in used_ids
-            and (m.get("effective_scope") or m.get("scope")) == "space"
-            and bool(m.get("pinned"))
-        ],
-        key=lambda m: (-_mem_recency_key(m), m["memory_id"]),
-    )[:10]
-    used_ids.update(m["memory_id"] for m in pinned_raw)
-
-    remaining_safe = [m for m in eligible if m["memory_id"] not in used_ids and _safe_for_auto_push(m)]
-
-    directory_raw = sorted(
-        remaining_safe,
-        key=lambda m: (m.get("effective_scope") or m.get("scope") or "", m["memory_id"]),
-    )[:MAX_DIRECTORY_ITEMS]
-
-    recalled_raw = (
-        rank_memories_hybrid(
-            conn,
-            remaining_safe,
-            prompt,
-            query_embedding=query_embedding,
-            embedding_model_id=embedding_model_id,
-            limit=MAX_RECALLED_ITEMS,
-            min_score=MIN_RECALL_RRF_SCORE,
-            strict_recall=True,
-        )
-        if prompt.strip() and remaining_safe
-        else []
-    )
-    remaining_discoverable = [m for m in eligible if m["memory_id"] not in used_ids]
-    return {
-        "standing_raw": standing_raw,
-        "directives_raw": directives_raw,
-        "pinned_raw": pinned_raw,
-        "directory_raw": directory_raw,
-        "recalled_raw": recalled_raw,
-        "remaining_discoverable": remaining_discoverable,
-        "has_restricted_discoverable": any(not _safe_for_auto_push(m) for m in remaining_discoverable),
-    }
 
 
 def build_task_memory_context(

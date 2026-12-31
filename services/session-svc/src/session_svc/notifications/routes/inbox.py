@@ -21,6 +21,62 @@ from session_svc.teams.bridge.cards import approval_outcome
 from session_svc.teams.chat.router import build_chat_router
 
 
+def _mark(body: MarkIn, db: Database) -> dict:
+    where, value = "false", {}
+    if body.all:
+        where = "true"
+    elif body.ids:
+        where, value = "notification_id = any(%(ids)s)", {"ids": body.ids}
+    elif body.approval_id:
+        where, value = (
+            "source ->> 'approval_id' = %(a)s and source ? 'approval_id'",
+            {"a": body.approval_id},
+        )
+    elif body.link:
+        where, value = "link = %(link)s", {"link": body.link}
+    change = {
+        "read": "read_at = coalesce(read_at, now())",
+        "unread": "read_at = null",
+        "clear": "cleared_at = now(), read_at = coalesce(read_at, now())",
+    }[body.action]
+    still = {"read": "read_at is null", "unread": "read_at is not null", "clear": "true"}[body.action]
+    with db.tx() as conn:
+        _me(conn, body.principal_id)
+        rows = conn.execute(
+            f"""update notification set {change}
+                    where principal_id = %(pid)s and cleared_at is null and {still} and {where}
+                    returning source ->> 'message_id' as message_id, kind""",
+            {"pid": body.principal_id, **value},
+        ).fetchall()
+        seen = [r["message_id"] for r in rows if r["kind"] == "mention" and r["message_id"]]
+        if seen and body.action != "unread":
+            conn.execute(
+                "update message_mention set read_at = now() where principal_id = %s and message_id = any(%s) and read_at is null",
+                (body.principal_id, seen),
+            )
+        if body.approval_id and body.action == "read":
+            a = load_approval(conn, body.approval_id)
+            if a and a["status"] != "pending":
+                settle_approval(conn, a, approval_outcome(conn, a).rstrip("."))
+        if rows:
+            hub.publish_space_event(user_channel(body.principal_id), "read", conn=conn)
+    return {"changed": len(rows)}
+
+
+def _set_read_state(space_id: str, body: RoomIn, db: Database) -> dict:
+    with db.tx() as conn:
+        _me(conn, body.principal_id)
+        return mark_room(
+            conn,
+            body.principal_id,
+            space_id,
+            message_id=body.message_id,
+            unread=body.unread,
+            muted=body.muted,
+            thread_root_id=body.thread_root_id,
+        )
+
+
 def add_inbox_routes(router: APIRouter, db: Database) -> None:
     use_database(db)
 
@@ -78,45 +134,7 @@ def add_inbox_routes(router: APIRouter, db: Database) -> None:
 
     @router.post("/v1/notifications/mark")
     def mark(body: MarkIn, _=EdgeOrCoreCaller) -> dict:
-        where, value = "false", {}
-        if body.all:
-            where = "true"
-        elif body.ids:
-            where, value = "notification_id = any(%(ids)s)", {"ids": body.ids}
-        elif body.approval_id:
-            where, value = (
-                "source ->> 'approval_id' = %(a)s and source ? 'approval_id'",
-                {"a": body.approval_id},
-            )
-        elif body.link:
-            where, value = "link = %(link)s", {"link": body.link}
-        change = {
-            "read": "read_at = coalesce(read_at, now())",
-            "unread": "read_at = null",
-            "clear": "cleared_at = now(), read_at = coalesce(read_at, now())",
-        }[body.action]
-        still = {"read": "read_at is null", "unread": "read_at is not null", "clear": "true"}[body.action]
-        with db.tx() as conn:
-            _me(conn, body.principal_id)
-            rows = conn.execute(
-                f"""update notification set {change}
-                    where principal_id = %(pid)s and cleared_at is null and {still} and {where}
-                    returning source ->> 'message_id' as message_id, kind""",
-                {"pid": body.principal_id, **value},
-            ).fetchall()
-            seen = [r["message_id"] for r in rows if r["kind"] == "mention" and r["message_id"]]
-            if seen and body.action != "unread":
-                conn.execute(
-                    "update message_mention set read_at = now() where principal_id = %s and message_id = any(%s) and read_at is null",
-                    (body.principal_id, seen),
-                )
-            if body.approval_id and body.action == "read":
-                a = load_approval(conn, body.approval_id)
-                if a and a["status"] != "pending":
-                    settle_approval(conn, a, approval_outcome(conn, a).rstrip("."))
-            if rows:
-                hub.publish_space_event(user_channel(body.principal_id), "read", conn=conn)
-        return {"changed": len(rows)}
+        return _mark(body, db)
 
     @router.get("/v1/unread")
     def unread(principal_id: str, _=EdgeOrCoreCaller) -> dict:
@@ -127,14 +145,4 @@ def add_inbox_routes(router: APIRouter, db: Database) -> None:
     @router.post("/v1/spaces/{space_id}/read-state")
     def set_read_state(space_id: str, body: RoomIn, _=EdgeOrCoreCaller) -> dict:
         """Read up to a message, mark unread from one, read a thread, or mute."""
-        with db.tx() as conn:
-            _me(conn, body.principal_id)
-            return mark_room(
-                conn,
-                body.principal_id,
-                space_id,
-                message_id=body.message_id,
-                unread=body.unread,
-                muted=body.muted,
-                thread_root_id=body.thread_root_id,
-            )
+        return _set_read_state(space_id, body, db)

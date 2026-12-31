@@ -110,72 +110,133 @@ def _stop_work(conn, space_id: str) -> None:
     )
 
 
+def _mine(conn, space_id: str, actor: str) -> dict:
+    """The locked room, if ``actor`` is in it (or runs the division it belongs to) and may close it."""
+    conn.execute("select 1 from space where space_id = %s for update", (space_id,))
+    space = _space(conn, space_id)
+    if space["kind"] == "personal":
+        raise HTTPException(400, "a chat is archived, not closed")
+    if space["kind"] == "private" or not can(conn, actor, "spaces.manage", space.get("division_id")):
+        room_scope(conn, space_id, actor)
+    else:
+        require_permission(conn, actor, "spaces.manage", division_id=space.get("division_id"))
+    if not may_close(conn, space, actor):
+        raise HTTPException(
+            403,
+            "only the person who made this room can close or reopen it"
+            if space["kind"] == "private"
+            else "you need the 'manage division spaces' permission",
+        )
+    return space
+
+
+def _close_room(space_id: str, body: ActorIn, db: Database) -> dict:
+    with db.tx() as conn:
+        space = _mine(conn, space_id, body.actor)
+        if space.get("closed_by") is None:
+            name = _principal(conn, body.actor)["display_name"]
+            _event(conn, space_id, space["current_epoch"], f"{name} closed this room. It can still be read.")
+            conn.execute(
+                "update space set archived_at = now(), closed_by = %s where space_id = %s",
+                (body.actor, space_id),
+            )
+            hub.publish_space_event(space_id, "epoch", epoch=int(space["current_epoch"]), conn=conn)
+        state = closing_state(conn, _space(conn, space_id, for_update=False), body.actor)
+    with db.tx() as conn:
+        _stop_work(conn, space_id)
+    return state
+
+
+def _reopen_room(space_id: str, body: ActorIn, db: Database) -> dict:
+    with db.tx() as conn:
+        space = _mine(conn, space_id, body.actor)
+        if space.get("held_at") is not None:
+            raise HTTPException(409, "this room is on legal hold, so it can't be reopened. Ask Compliance")
+        if space.get("closed_by") is not None:
+            if space["kind"] == "private" and len(space.get("admission") or []) > 1:
+                from conclave_labels import Mode
+                from conclave_policy import effective_label_mode
+
+                if effective_label_mode(conn, space) == Mode.STRICT:
+                    raise HTTPException(
+                        409,
+                        "cannot reopen a strict-mode private room with multiple admission alternatives",
+                    )
+            conn.execute(
+                "update space set archived_at = null, closed_by = null where space_id = %s", (space_id,)
+            )
+            name = _principal(conn, body.actor)["display_name"]
+            _event(conn, space_id, space["current_epoch"], f"{name} reopened this room.")
+            hub.publish_space_event(space_id, "epoch", epoch=int(space["current_epoch"]), conn=conn)
+        return closing_state(conn, _space(conn, space_id, for_update=False), body.actor)
+
+
+def _closed_rooms(viewer: str, db: Database) -> dict:
+    with db.tx() as conn:
+        require_permission(conn, viewer, "rooms.hold")
+        keep = latest_platform_config(conn)["room_keep_days"]
+        rooms = conn.execute(
+            """select s.space_id, s.name, s.kind, s.division_id, s.archived_at as closed_at, p.display_name as closed_by,
+                          s.held_at, h.display_name as held_by, s.hold_reason,
+                          s.archived_at + make_interval(days => %(keep)s::int) as keep_until,
+                          coalesce(s.archived_at + make_interval(days => %(keep)s::int) < now(), false) as past_keeping
+                   from space s join principal p on p.principal_id = s.closed_by
+                   left join principal h on h.principal_id = s.held_by
+                   where s.closed_by is not null order by s.archived_at desc limit 1000""",
+            {"keep": keep},
+        ).fetchall()
+        return {"keep_days": keep, "rooms": rooms}
+
+
+def _set_keeping(body: KeepingIn, db: Database) -> dict:
+    with db.tx() as conn:
+        require_permission(conn, body.actor, "rooms.hold")
+        lock_platform_config(conn)
+        if latest_platform_config(conn)["room_keep_days"] != body.keep_days:
+            append_platform_config(
+                conn,
+                {"room_keep_days": body.keep_days},
+                changed_by=body.actor,
+                reason="Changed how long closed rooms are kept",
+            )
+    return {"keep_days": body.keep_days}
+
+
+def _set_hold(space_id: str, body: HoldIn, db: Database) -> dict:
+    with db.tx() as conn:
+        require_permission(conn, body.actor, "rooms.hold")
+        space = _space(conn, space_id, for_update=True)
+        if space.get("closed_by") is None:
+            raise HTTPException(404, "no closed room here")
+        if body.held and not body.reason.strip():
+            raise HTTPException(400, "say why this room is held")
+        conn.execute(
+            """update space set held_at = case when %(on)s then coalesce(held_at, now()) end,
+                          held_by = case when %(on)s then %(who)s end, hold_reason = case when %(on)s then %(why)s else '' end
+                   where space_id = %(id)s""",
+            {"on": body.held, "who": body.actor, "why": body.reason.strip(), "id": space_id},
+        )
+        conn.execute(
+            "insert into audit_event (stream, record_id, op, record) values ('legal_hold', %s, %s, %s)",
+            (
+                space_id,
+                "hold" if body.held else "release",
+                json.dumps({"space_id": space_id, "actor": body.actor, "reason": body.reason.strip()}),
+            ),
+        )
+    return {"held": body.held}
+
+
 def build_room_closing_router(db: Database) -> APIRouter:
     router = APIRouter()
 
-    def _mine(conn, space_id: str, actor: str) -> dict:
-        """The locked room, if ``actor`` is in it (or runs the division it belongs to) and may close it."""
-        conn.execute("select 1 from space where space_id = %s for update", (space_id,))
-        space = _space(conn, space_id)
-        if space["kind"] == "personal":
-            raise HTTPException(400, "a chat is archived, not closed")
-        if space["kind"] == "private" or not can(conn, actor, "spaces.manage", space.get("division_id")):
-            room_scope(conn, space_id, actor)
-        else:
-            require_permission(conn, actor, "spaces.manage", division_id=space.get("division_id"))
-        if not may_close(conn, space, actor):
-            raise HTTPException(
-                403,
-                "only the person who made this room can close or reopen it"
-                if space["kind"] == "private"
-                else "you need the 'manage division spaces' permission",
-            )
-        return space
-
     @router.post("/v1/spaces/{space_id}/close")
     def close_room(space_id: str, body: ActorIn, _=EdgeOrCoreCaller) -> dict:
-        with db.tx() as conn:
-            space = _mine(conn, space_id, body.actor)
-            if space.get("closed_by") is None:
-                name = _principal(conn, body.actor)["display_name"]
-                _event(
-                    conn, space_id, space["current_epoch"], f"{name} closed this room. It can still be read."
-                )
-                conn.execute(
-                    "update space set archived_at = now(), closed_by = %s where space_id = %s",
-                    (body.actor, space_id),
-                )
-                hub.publish_space_event(space_id, "epoch", epoch=int(space["current_epoch"]), conn=conn)
-            state = closing_state(conn, _space(conn, space_id, for_update=False), body.actor)
-        with db.tx() as conn:
-            _stop_work(conn, space_id)
-        return state
+        return _close_room(space_id, body, db)
 
     @router.post("/v1/spaces/{space_id}/reopen")
     def reopen_room(space_id: str, body: ActorIn, _=EdgeOrCoreCaller) -> dict:
-        with db.tx() as conn:
-            space = _mine(conn, space_id, body.actor)
-            if space.get("held_at") is not None:
-                raise HTTPException(
-                    409, "this room is on legal hold, so it can't be reopened. Ask Compliance"
-                )
-            if space.get("closed_by") is not None:
-                if space["kind"] == "private" and len(space.get("admission") or []) > 1:
-                    from conclave_labels import Mode
-                    from conclave_policy import effective_label_mode
-
-                    if effective_label_mode(conn, space) == Mode.STRICT:
-                        raise HTTPException(
-                            409,
-                            "cannot reopen a strict-mode private room with multiple admission alternatives",
-                        )
-                conn.execute(
-                    "update space set archived_at = null, closed_by = null where space_id = %s", (space_id,)
-                )
-                name = _principal(conn, body.actor)["display_name"]
-                _event(conn, space_id, space["current_epoch"], f"{name} reopened this room.")
-                hub.publish_space_event(space_id, "epoch", epoch=int(space["current_epoch"]), conn=conn)
-            return closing_state(conn, _space(conn, space_id, for_update=False), body.actor)
+        return _reopen_room(space_id, body, db)
 
     @router.post("/v1/spaces/{space_id}/exported")
     def exported(space_id: str, body: ActorIn, _=EdgeOrCoreCaller) -> dict:
@@ -191,58 +252,14 @@ def build_room_closing_router(db: Database) -> APIRouter:
     @router.get("/v1/closed-rooms")
     def closed_rooms(viewer: str, _=EdgeOrCoreCaller) -> dict:
         """Every closed room by name and date, for whoever manages holds. Never what was said in one."""
-        with db.tx() as conn:
-            require_permission(conn, viewer, "rooms.hold")
-            keep = latest_platform_config(conn)["room_keep_days"]
-            rooms = conn.execute(
-                """select s.space_id, s.name, s.kind, s.division_id, s.archived_at as closed_at, p.display_name as closed_by,
-                          s.held_at, h.display_name as held_by, s.hold_reason,
-                          s.archived_at + make_interval(days => %(keep)s::int) as keep_until,
-                          coalesce(s.archived_at + make_interval(days => %(keep)s::int) < now(), false) as past_keeping
-                   from space s join principal p on p.principal_id = s.closed_by
-                   left join principal h on h.principal_id = s.held_by
-                   where s.closed_by is not null order by s.archived_at desc limit 1000""",
-                {"keep": keep},
-            ).fetchall()
-            return {"keep_days": keep, "rooms": rooms}
+        return _closed_rooms(viewer, db)
 
     @router.put("/v1/closed-rooms/keeping")
     def set_keeping(body: KeepingIn, _=EdgeOrCoreCaller) -> dict:
-        with db.tx() as conn:
-            require_permission(conn, body.actor, "rooms.hold")
-            lock_platform_config(conn)
-            if latest_platform_config(conn)["room_keep_days"] != body.keep_days:
-                append_platform_config(
-                    conn,
-                    {"room_keep_days": body.keep_days},
-                    changed_by=body.actor,
-                    reason="Changed how long closed rooms are kept",
-                )
-        return {"keep_days": body.keep_days}
+        return _set_keeping(body, db)
 
     @router.put("/v1/closed-rooms/{space_id}/hold")
     def set_hold(space_id: str, body: HoldIn, _=EdgeOrCoreCaller) -> dict:
-        with db.tx() as conn:
-            require_permission(conn, body.actor, "rooms.hold")
-            space = _space(conn, space_id, for_update=True)
-            if space.get("closed_by") is None:
-                raise HTTPException(404, "no closed room here")
-            if body.held and not body.reason.strip():
-                raise HTTPException(400, "say why this room is held")
-            conn.execute(
-                """update space set held_at = case when %(on)s then coalesce(held_at, now()) end,
-                          held_by = case when %(on)s then %(who)s end, hold_reason = case when %(on)s then %(why)s else '' end
-                   where space_id = %(id)s""",
-                {"on": body.held, "who": body.actor, "why": body.reason.strip(), "id": space_id},
-            )
-            conn.execute(
-                "insert into audit_event (stream, record_id, op, record) values ('legal_hold', %s, %s, %s)",
-                (
-                    space_id,
-                    "hold" if body.held else "release",
-                    json.dumps({"space_id": space_id, "actor": body.actor, "reason": body.reason.strip()}),
-                ),
-            )
-        return {"held": body.held}
+        return _set_hold(space_id, body, db)
 
     return router

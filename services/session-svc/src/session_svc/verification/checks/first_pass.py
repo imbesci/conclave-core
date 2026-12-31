@@ -29,33 +29,7 @@ from session_svc.verification.checks.settings import (
 log = logging.getLogger("conclave.verification")
 
 
-def _first_pass(conn, check: dict) -> None:
-    """Split the content into claims, settle what the rules can, and hand only genuine exceptions to bounded
-    parallel checker batches."""
-    content = _CONTENT[check["subject_kind"]](conn, check["subject_id"])
-    if content is None or content[1] != check["content_sha256"]:
-        _fail(conn, check["check_id"], "This was changed after the check started. Check it again.")
-        return
-    text, _, attached = content
-    sources = run_sources(conn, check["root_task_id"]) if check["root_task_id"] else []
-    rec_perm = _recipient_permitted_labels(conn, check)
-    usable_sources = [s for s in sources if rec_perm is None or s.label_id in rec_perm]
-    primary_ids = {
-        i
-        for s in usable_sources
-        if is_primary(s)
-        for i in (s.object_ref, s.artifact_id, s.doc.split(":", 1)[-1])
-        if i
-    }
-    claims = split_claims(
-        text,
-        primary_ids,
-        include_fenced=_include_fenced(check),
-    )
-    if claims and _is_trivial_confirmation(conn, check, text, claims):
-        claims = []
-    for name in attached:
-        claims.append(Claim(len(claims) + 1, len(text), len(text), f"Attached file: {name}", "file"))
+def _check_claims_by_rule(conn, check: dict, rec_perm, usable_sources, claims):
     deadline = time.monotonic() + RULE_BUDGET_SECONDS
     timed_out = time.monotonic() >= deadline
     known = [] if timed_out else ready(usable_sources, deadline=deadline)
@@ -111,6 +85,37 @@ def _first_pass(conn, check: dict) -> None:
             len(claims) - len(found),
             len(claims),
         )
+    return check, found
+
+
+def _first_pass(conn, check: dict) -> None:
+    """Split the content into claims, settle what the rules can, and hand only genuine exceptions to bounded
+    parallel checker batches."""
+    content = _CONTENT[check["subject_kind"]](conn, check["subject_id"])
+    if content is None or content[1] != check["content_sha256"]:
+        _fail(conn, check["check_id"], "This was changed after the check started. Check it again.")
+        return
+    text, _, attached = content
+    sources = run_sources(conn, check["root_task_id"]) if check["root_task_id"] else []
+    rec_perm = _recipient_permitted_labels(conn, check)
+    usable_sources = [s for s in sources if rec_perm is None or s.label_id in rec_perm]
+    primary_ids = {
+        i
+        for s in usable_sources
+        if is_primary(s)
+        for i in (s.object_ref, s.artifact_id, s.doc.split(":", 1)[-1])
+        if i
+    }
+    claims = split_claims(
+        text,
+        primary_ids,
+        include_fenced=_include_fenced(check),
+    )
+    if claims and _is_trivial_confirmation(conn, check, text, claims):
+        claims = []
+    for name in attached:
+        claims.append(Claim(len(claims) + 1, len(text), len(text), f"Attached file: {name}", "file"))
+    check, found = _check_claims_by_rule(conn, check, rec_perm, usable_sources, claims)
     left = [c for c in claims if c.n not in found]
     for c in left[MAX_FOR_AGENT:]:
         found[c.n] = Finding("unchecked", "rule", note="Too many statements to check in one go.")

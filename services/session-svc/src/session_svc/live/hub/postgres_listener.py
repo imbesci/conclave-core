@@ -11,6 +11,37 @@ from session_svc.live.drafts import NOTIFY_CHANNEL, PRESENCE_TTL_SECONDS
 log = logging.getLogger("conclave.session.live")
 
 
+def _close_failed_listener(self, payload, sid, ptype) -> None:
+    try:
+        if ptype == "presence_op":
+            self._apply_presence_local(
+                sid,
+                str(payload.get("principal_id") or ""),
+                str(payload.get("display_name") or ""),
+                online=bool(payload.get("online")),
+                client_id=str(payload.get("client_id") or "default"),
+                ttl=float(payload.get("ttl") or PRESENCE_TTL_SECONDS),
+            )
+        elif ptype == "typing_op":
+            self._apply_typing_local(
+                sid,
+                str(payload.get("principal_id") or ""),
+                str(payload.get("display_name") or ""),
+                typing=bool(payload.get("typing")),
+                thread_root_id=payload.get("thread_root_id") or None,
+                vis_epoch=payload.get("_vis_epoch"),
+                vis_labels=payload.get("_vis_labels"),
+            )
+        elif ptype == "diagram_op":
+            from session_svc.diagrams.live_editing.hub import diagram_hub
+
+            diagram_hub.apply_pg_event(payload)
+        else:
+            self._dispatch_local(sid, payload, from_pg=True)
+    except Exception:
+        log.exception("live pg listener failed to dispatch %s event", ptype)
+
+
 class PostgresListener:
     def ensure_pg_listener(self) -> None:
         """Restart the cross-replica PG LISTEN thread if it ever exited unexpectedly (fixes C3)."""
@@ -94,34 +125,7 @@ class PostgresListener:
                                     payload.pop("origin", None)
                                     sid = payload.get("space_id") or sid
                                     ptype = payload.get("type")
-                                try:
-                                    if ptype == "presence_op":
-                                        self._apply_presence_local(
-                                            sid,
-                                            str(payload.get("principal_id") or ""),
-                                            str(payload.get("display_name") or ""),
-                                            online=bool(payload.get("online")),
-                                            client_id=str(payload.get("client_id") or "default"),
-                                            ttl=float(payload.get("ttl") or PRESENCE_TTL_SECONDS),
-                                        )
-                                    elif ptype == "typing_op":
-                                        self._apply_typing_local(
-                                            sid,
-                                            str(payload.get("principal_id") or ""),
-                                            str(payload.get("display_name") or ""),
-                                            typing=bool(payload.get("typing")),
-                                            thread_root_id=payload.get("thread_root_id") or None,
-                                            vis_epoch=payload.get("_vis_epoch"),
-                                            vis_labels=payload.get("_vis_labels"),
-                                        )
-                                    elif ptype == "diagram_op":
-                                        from session_svc.diagrams.live_editing.hub import diagram_hub
-
-                                        diagram_hub.apply_pg_event(payload)
-                                    else:
-                                        self._dispatch_local(sid, payload, from_pg=True)
-                                except Exception:
-                                    log.exception("live pg listener failed to dispatch %s event", ptype)
+                                _close_failed_listener(self, payload, sid, ptype)
                             self._sweep_stale()
                             try:
                                 from session_svc.diagrams.live_editing.hub import diagram_hub

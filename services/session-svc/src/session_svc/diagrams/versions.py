@@ -112,6 +112,104 @@ def _update_live_drawing(
     return new_seq
 
 
+def _next_version_numbers(conn, parent: dict[str, Any] | None, series_locked: bool):
+    artifact_id = new_id("art")
+    series_id = artifact_id
+    version = 1
+    parent_id: str | None = None
+
+    if parent is not None:
+        series_id = str(parent["series_id"])
+        parent_id = str(parent["artifact_id"])
+        if not series_locked:
+            conn.execute("select artifact_id from artifact where series_id = %s for update", (series_id,))
+        top = conn.execute(
+            "select max(version) as mv from artifact where series_id = %s", (series_id,)
+        ).fetchone()
+        version = int(top["mv"] or int(parent["version"])) + 1
+    return artifact_id, series_id, version, parent_id
+
+
+def _version_message_body(artifact_id, series_id, version, title, name, meta, text):
+    body = {
+        "text": text,
+        "attachments": [
+            {
+                "artifact_id": artifact_id,
+                "name": name,
+                "title": title,
+                "kind": DIAGRAM_KIND,
+                "render_mode": DIAGRAM_KIND,
+                "version": version,
+                "series_id": series_id,
+                "meta": meta,
+            }
+        ],
+    }
+    return body
+
+
+def _store_version_message(
+    conn,
+    space: dict[str, Any],
+    epoch: int,
+    label_ids: list[int],
+    actor_id: str,
+    thread_root_id: str | None,
+    msg_id,
+    body,
+) -> None:
+    conn.execute(
+        """
+            insert into message (message_id, space_id, epoch, author, kind, body, label_ids, thread_root_id)
+            values (%s, %s, %s, %s, 'chat', %s::jsonb, %s, %s)
+            """,
+        (
+            msg_id,
+            space["space_id"],
+            epoch,
+            actor_id,
+            json.dumps(body, separators=(",", ":")),
+            label_ids,
+            thread_root_id,
+        ),
+    )
+
+
+def _announce_diagram(
+    conn, space: dict[str, Any], epoch: int, label_ids: list[int], thread_root_id: str | None
+) -> None:
+    hub.publish_space_event(
+        space["space_id"],
+        "message",
+        epoch=epoch,
+        thread_root_id=thread_root_id,
+        vis_epoch=epoch,
+        vis_labels=label_ids,
+        conn=conn,
+    )
+
+
+def _announce_new_version(
+    conn,
+    space: dict[str, Any],
+    epoch: int,
+    label_ids: list[int],
+    task_id: str | None,
+    thread_root_id: str | None,
+) -> None:
+    hub.publish_space_event(
+        space["space_id"],
+        "diagram",
+        epoch=epoch,
+        task_id=task_id,
+        thread_root_id=thread_root_id,
+        vis_epoch=epoch,
+        vis_labels=label_ids,
+        conn=conn,
+    )
+
+
 def _insert_diagram_version(
     conn,
     *,
@@ -135,20 +233,7 @@ def _insert_diagram_version(
 ) -> dict[str, Any]:
     raw_json, size_bytes, sha = prepare_inline_json(doc, max_bytes=MAX_DIAGRAM_BYTES, label="diagram")
 
-    artifact_id = new_id("art")
-    series_id = artifact_id
-    version = 1
-    parent_id: str | None = None
-
-    if parent is not None:
-        series_id = str(parent["series_id"])
-        parent_id = str(parent["artifact_id"])
-        if not series_locked:
-            conn.execute("select artifact_id from artifact where series_id = %s for update", (series_id,))
-        top = conn.execute(
-            "select max(version) as mv from artifact where series_id = %s", (series_id,)
-        ).fetchone()
-        version = int(top["mv"] or int(parent["version"])) + 1
+    artifact_id, series_id, version, parent_id = _next_version_numbers(conn, parent, series_locked)
 
     title = doc["title"]
     name = _filename(title)
@@ -190,56 +275,11 @@ def _insert_diagram_version(
         msg_id = new_id("msg")
         verb = "Updated diagram" if version > 1 else "Created diagram"
         text = f"{verb} “{title}” (v{version})" + (f" — {save_note.strip()}" if save_note.strip() else "")
-        body = {
-            "text": text,
-            "attachments": [
-                {
-                    "artifact_id": artifact_id,
-                    "name": name,
-                    "title": title,
-                    "kind": DIAGRAM_KIND,
-                    "render_mode": DIAGRAM_KIND,
-                    "version": version,
-                    "series_id": series_id,
-                    "meta": meta,
-                }
-            ],
-        }
-        conn.execute(
-            """
-            insert into message (message_id, space_id, epoch, author, kind, body, label_ids, thread_root_id)
-            values (%s, %s, %s, %s, 'chat', %s::jsonb, %s, %s)
-            """,
-            (
-                msg_id,
-                space["space_id"],
-                epoch,
-                actor_id,
-                json.dumps(body, separators=(",", ":")),
-                label_ids,
-                thread_root_id,
-            ),
-        )
-        hub.publish_space_event(
-            space["space_id"],
-            "message",
-            epoch=epoch,
-            thread_root_id=thread_root_id,
-            vis_epoch=epoch,
-            vis_labels=label_ids,
-            conn=conn,
-        )
+        body = _version_message_body(artifact_id, series_id, version, title, name, meta, text)
+        _store_version_message(conn, space, epoch, label_ids, actor_id, thread_root_id, msg_id, body)
+        _announce_diagram(conn, space, epoch, label_ids, thread_root_id)
 
-    hub.publish_space_event(
-        space["space_id"],
-        "diagram",
-        epoch=epoch,
-        task_id=task_id,
-        thread_root_id=thread_root_id,
-        vis_epoch=epoch,
-        vis_labels=label_ids,
-        conn=conn,
-    )
+    _announce_new_version(conn, space, epoch, label_ids, task_id, thread_root_id)
     diagram_hub.publish_op(
         space_id=space["space_id"],
         series_id=series_id,

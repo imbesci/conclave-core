@@ -172,20 +172,7 @@ def _check_sensitivity(
                     _check_sensitivity(arg, inputs, arg_used, arg_val, has_extrema=arg_extrema)
 
 
-def _eval(node: ast.AST, inputs: Mapping[str, Decimal]) -> tuple[Decimal, bool, _Kind]:
-    if isinstance(node, ast.Constant):
-        if isinstance(node.value, bool) or not isinstance(node.value, (int, float)):
-            raise BadFormula("only numbers are allowed")
-        number = Decimal(str(node.value))
-        if number not in _CONSTANTS:
-            raise BadFormula(f"{number} is not one of the inputs")
-        return number, False, ("one" if number == 1 else "const")
-
-    if isinstance(node, ast.Name):
-        if node.id not in inputs:
-            raise BadFormula(f"{node.id[:40]} is not one of the inputs")
-        return inputs[node.id], True, "expr"
-
+def _eval_operator(node: ast.AST, inputs: Mapping[str, Decimal]):
     if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.USub, ast.UAdd)):
         v, used, kind = _eval(node.operand, inputs)
         if kind in ("factor", "factor_pow", "tiny_compound"):
@@ -271,6 +258,25 @@ def _eval(node: ast.AST, inputs: Mapping[str, Decimal]) -> tuple[Decimal, bool, 
             if lk == "ratio":
                 return val, True, "compound"
             return val, True, "expr"
+
+
+def _eval(node: ast.AST, inputs: Mapping[str, Decimal]) -> tuple[Decimal, bool, _Kind]:
+    if isinstance(node, ast.Constant):
+        if isinstance(node.value, bool) or not isinstance(node.value, (int, float)):
+            raise BadFormula("only numbers are allowed")
+        number = Decimal(str(node.value))
+        if number not in _CONSTANTS:
+            raise BadFormula(f"{number} is not one of the inputs")
+        return number, False, ("one" if number == 1 else "const")
+
+    if isinstance(node, ast.Name):
+        if node.id not in inputs:
+            raise BadFormula(f"{node.id[:40]} is not one of the inputs")
+        return inputs[node.id], True, "expr"
+
+    decided = _eval_operator(node, inputs)
+    if decided is not None:
+        return decided
 
     if (
         isinstance(node, ast.Call)

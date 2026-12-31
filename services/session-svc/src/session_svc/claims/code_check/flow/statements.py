@@ -15,6 +15,40 @@ if TYPE_CHECKING:
 
 
 class Statements(SimpleStatements, BlockStatements):
+    def _exec_import(self, stmt: ast.AST) -> None:
+        for alias in stmt.names:
+            local = alias.asname or alias.name.split(".")[0]
+            self._clear_binding(local)
+            self.imported.add(local)
+            self.imported_modules[local] = alias.name
+            if alias.name in _TRUSTED_LOADER_MODULES:
+                self.trusted_mod_aliases[local] = alias.name
+            elif alias.name == "pathlib":
+                self.trusted_path_mods.add(local)
+
+    def _note_mutated_unit_field(self, sl) -> None:
+        if isinstance(sl, ast.Constant) and isinstance(sl.value, str):
+            fld = sl.value.strip().casefold()
+            if fld in _SAFE_ADJ_UNIT_FIELDS:
+                self.mutated_unit_fields.add(fld)
+        elif (
+            not isinstance(sl, (ast.Slice, ast.Compare))
+            and not (isinstance(sl, ast.Constant) and isinstance(sl.value, int))
+            and not self._is_index_expr(sl)
+        ):
+            self.mutated_unit_fields.add("*")
+
+    def _exec_assert(self, stmt: ast.AST) -> None:
+        self.eval_expr(stmt.test)
+        if stmt.msg is not None:
+            self.eval_expr(stmt.msg)
+            if not (
+                isinstance(stmt.msg, ast.Constant)
+                and isinstance(stmt.msg.value, str)
+                and not _str_has_suspicious_digits(stmt.msg.value)
+            ):
+                self.rejected = True
+
     def _exec_stmt(
         self,
         stmt: ast.AST,
@@ -44,15 +78,7 @@ class Statements(SimpleStatements, BlockStatements):
             if in_branch and not in_try:
                 self.rejected = True
                 return
-            for alias in stmt.names:
-                local = alias.asname or alias.name.split(".")[0]
-                self._clear_binding(local)
-                self.imported.add(local)
-                self.imported_modules[local] = alias.name
-                if alias.name in _TRUSTED_LOADER_MODULES:
-                    self.trusted_mod_aliases[local] = alias.name
-                elif alias.name == "pathlib":
-                    self.trusted_path_mods.add(local)
+            self._exec_import(stmt)
         elif isinstance(stmt, ast.ImportFrom):
             if in_branch and not in_try:
                 self.rejected = True
@@ -91,23 +117,30 @@ class Statements(SimpleStatements, BlockStatements):
                 self.rejected = True
                 return
             sl = stmt.target.slice
-            if isinstance(sl, ast.Constant) and isinstance(sl.value, str):
-                fld = sl.value.strip().casefold()
-                if fld in _SAFE_ADJ_UNIT_FIELDS:
-                    self.mutated_unit_fields.add(fld)
-            elif (
-                not isinstance(sl, (ast.Slice, ast.Compare))
-                and not (isinstance(sl, ast.Constant) and isinstance(sl.value, int))
-                and not self._is_index_expr(sl)
-            ):
-                self.mutated_unit_fields.add("*")
+            self._note_mutated_unit_field(sl)
             rt = self.eval_expr(stmt.value)
             key_ok = self._is_safe_subscript_key(sl)
             if not key_ok:
                 self._untaint_with_aliases(vname)
                 return
             self._exec_item_augmentation(stmt, rt, vname)
-        elif isinstance(stmt, ast.With):
+        else:
+            self._exec_block_or_ending(
+                stmt, in_helper, allow_helper_print, in_branch, in_except, is_last, helper_returns, loop_exits
+            )
+
+    def _exec_block_or_ending(
+        self,
+        stmt: ast.stmt,
+        in_helper,
+        allow_helper_print,
+        in_branch,
+        in_except,
+        is_last,
+        helper_returns,
+        loop_exits,
+    ) -> None:
+        if isinstance(stmt, ast.With):
             self._exec_with(stmt, in_helper, allow_helper_print, in_branch, helper_returns, loop_exits)
         elif isinstance(stmt, ast.For):
             self._exec_for(stmt, in_helper, allow_helper_print, helper_returns)
@@ -121,15 +154,7 @@ class Statements(SimpleStatements, BlockStatements):
                     self.rejected = True
                     return
         elif isinstance(stmt, ast.Assert):
-            self.eval_expr(stmt.test)
-            if stmt.msg is not None:
-                self.eval_expr(stmt.msg)
-                if not (
-                    isinstance(stmt.msg, ast.Constant)
-                    and isinstance(stmt.msg.value, str)
-                    and not _str_has_suspicious_digits(stmt.msg.value)
-                ):
-                    self.rejected = True
+            self._exec_assert(stmt)
         elif isinstance(stmt, ast.Raise):
             if in_except:
                 self.terminated = True
