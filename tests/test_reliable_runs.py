@@ -81,16 +81,20 @@ def waiting(cf) -> list[dict]:
 
 
 def broken_launch(monkeypatch, error: Exception):
-    from session_svc.automation.workflows import runs as workflows_api_runs
+    from session_svc.automation.workflows import runs
     from session_svc.automation.workflows.routes import running
 
-    real = workflows_api_runs.launch_workflow_run
+    real = runs.launch_workflow_run
+
+    def patch(replacement):
+        for module in (runs, running):
+            monkeypatch.setattr(module, "launch_workflow_run", replacement)
 
     def fail(*a, **kw):
         raise error
 
-    monkeypatch.setattr(running, "launch_workflow_run", fail)
-    return lambda: monkeypatch.setattr(running, "launch_workflow_run", real)
+    patch(fail)
+    return lambda: patch(real)
 
 
 def test_a_workflow_waits_for_its_place_in_a_busy_room(env):

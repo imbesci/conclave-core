@@ -948,7 +948,7 @@ def test_tending_a_grid_does_not_overwrite_newly_completed_run_and_advances_trul
     )
 
     selected, proceed = threading.Event(), threading.Event()
-    orig_lock = lifecycle.lock_grid
+    orig_lock = ending.lock_grid
 
     def _delayed_lock(conn, gid):
         if gid == grid:
@@ -956,7 +956,7 @@ def test_tending_a_grid_does_not_overwrite_newly_completed_run_and_advances_trul
             proceed.wait(timeout=5)
         return orig_lock(conn, gid)
 
-    lifecycle.lock_grid = _delayed_lock
+    ending.lock_grid = _delayed_lock
     try:
 
         def _tend():
@@ -970,7 +970,7 @@ def test_tending_a_grid_does_not_overwrite_newly_completed_run_and_advances_trul
         proceed.set()
         t.join(timeout=5)
     finally:
-        lifecycle.lock_grid = orig_lock
+        ending.lock_grid = orig_lock
 
     assert cf.sql("select state from grid_run where run_id = %s", run_id)[0]["state"] == "done"
 

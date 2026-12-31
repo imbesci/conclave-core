@@ -2047,10 +2047,12 @@ def test_monitor_attention_settles_on_pause_edit_recovery_and_never_merges_settl
             fig_id = row["figures"][0]["id"]
             from decimal import Decimal
 
+            from session_svc.monitors.rules.values import Typed
+
             orig_confirm = finishing.confirm
             finishing.confirm = lambda *a, **kw: alerts.Found(
                 status="value",
-                typed=alerts.rules.Typed(kind="multiple", value=Decimal("3.0")),
+                typed=Typed(kind="multiple", value=Decimal("3.0")),
             )
             try:
                 finishing._on_check(
@@ -2093,7 +2095,7 @@ def test_monitor_attention_settles_on_pause_edit_recovery_and_never_merges_settl
 
 def test_reopened_approval_notifies_approver_again_and_counts_approval_notifications(w):
     """M2 + M4: reopening an approved outbound approval re-notifies the approver; /v1/unread splits approval_notifications."""
-    from session_svc.verification.send_gate import enforcement, requesting
+    from session_svc.verification.send_gate import requesting
 
     task_id = w.task(w.ada)
     aid = _approval(w, task_id, key=f"reopen-{w.tag}")
@@ -2109,10 +2111,10 @@ def test_reopened_approval_notifies_approver_again_and_counts_approval_notificat
 
     orig_modes = requesting.room_modes
     orig_check = requesting.check_approval
-    orig_problem = enforcement._problem
+    orig_problem = requesting._problem
     requesting.room_modes = lambda conn, sid: {"effective": "required"}
     requesting.check_approval = lambda conn, a, t, again=False: {}
-    enforcement._problem = lambda conn, kind, sid, sha: "needs check"
+    requesting._problem = lambda conn, kind, sid, sha: "needs check"
     try:
         with w.tx() as conn:
             a_row = conn.execute("select * from approval where approval_id = %s", (aid,)).fetchone()
@@ -2122,7 +2124,7 @@ def test_reopened_approval_notifies_approver_again_and_counts_approval_notificat
     finally:
         requesting.room_modes = orig_modes
         requesting.check_approval = orig_check
-        enforcement._problem = orig_problem
+        requesting._problem = orig_problem
 
     w.settle()
     reopened_unread = ok(w.s.get("/v1/unread", params={"principal_id": w.ada}))

@@ -403,14 +403,14 @@ def test_httpx_withholds_traceparent_on_external_hosts_only():
         )
         with httpx.Client() as client, start_span("parent.p3l2"):
             client.get(f"http://127.0.0.1:{port}/internal")
-            from conclave_telemetry import spans as tracing_spans
+            from conclave_telemetry import library_spans
 
-            orig_fn = tracing_spans._is_internal_url
-            tracing_spans._is_internal_url = lambda _u: False
+            orig_fn = library_spans._is_internal_url
+            library_spans._is_internal_url = lambda _u: False
             try:
                 client.get(f"http://127.0.0.1:{port}/external")
             finally:
-                tracing_spans._is_internal_url = orig_fn
+                library_spans._is_internal_url = orig_fn
         assert len(seen_headers) == 2
         assert "traceparent" in seen_headers[0], "internal host should receive traceparent"
         assert "traceparent" not in seen_headers[1], "external host must NOT receive traceparent"

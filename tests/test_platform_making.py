@@ -1010,16 +1010,14 @@ def test_one_call_makes_one_thing(m):
     ],
 )
 def test_making_one_by_hand_scans_it_before_looking_at_access(m, monkeypatch, path, doc):
-    from session_svc.calculators.scenarios import copying
-    from session_svc.calculators.scenarios.routes import versions
-    from session_svc.diagrams import copying
-    from session_svc.diagrams.routes import live_ops, versions
+    from session_svc.calculators.scenarios import copying as scenario_copying
+    from session_svc.calculators.scenarios.routes import versions as scenario_versions
+    from session_svc.diagrams import copying as diagram_copying
+    from session_svc.diagrams.routes import live_ops
+    from session_svc.diagrams.routes import versions as diagram_versions
 
-    monkeypatch.setattr(copying, "_division_upload_labels", lambda _conn, _space: [m.label])
-    monkeypatch.setattr(versions, "_division_upload_labels", lambda _conn, _space: [m.label])
-    monkeypatch.setattr(copying, "_division_upload_labels", lambda _conn, _space: [m.label])
-    monkeypatch.setattr(live_ops, "_division_upload_labels", lambda _conn, _space: [m.label])
-    monkeypatch.setattr(versions, "_division_upload_labels", lambda _conn, _space: [m.label])
+    for module in (scenario_copying, scenario_versions, diagram_copying, live_ops, diagram_versions):
+        monkeypatch.setattr(module, "_division_upload_labels", lambda _conn, _space: [m.label])
     body = {"created_by": m.id("joe"), "document": doc}
     assert m.s.post(f"/v1/spaces/{m.shared}/{path}", json=body).status_code == 400
     body["document"] = {**doc, "title": "Fine"}
