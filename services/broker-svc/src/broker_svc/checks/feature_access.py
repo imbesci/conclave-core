@@ -95,9 +95,7 @@ def _broker_feature_enabled(conn, feature_key: str, principal_id: str, space_row
     return True
 
 
-def _broker_feature_denial(
-    conn, task: dict, space_row: dict | None, server: str, eff_tools: list[str]
-) -> str | None:
+def feature_denial(conn, task: dict, space_row: dict | None, server: str, eff_tools: list[str]) -> str | None:
     pid = task["requested_by"]
     if server == "actions":
         if not _broker_feature_enabled(conn, "outbound_actions", pid, space_row):
