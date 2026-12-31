@@ -3,9 +3,9 @@ from __future__ import annotations
 import json
 
 from session_svc.calculators import plain_words as words
-from session_svc.calculators import templates as starter_templates
 from session_svc.calculators.library.text_cleaning import clean_tags, document_digest, strip_room_provenance
 from session_svc.calculators.model import normalising
+from session_svc.calculators.templates import catalog as starter_templates
 
 
 def ensure_builtin_library_calculators(conn) -> None:

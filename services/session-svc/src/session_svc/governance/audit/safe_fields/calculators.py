@@ -1,0 +1,92 @@
+from __future__ import annotations
+
+CALCULATORS_FIELDS: dict[str, frozenset[str]] = {
+    "calculator_def": frozenset(
+        {
+            "calc_id",
+            "scope",
+            "space_id",
+            "group_id",
+            "division_id",
+            "created_epoch",
+            "label_ids",
+            "agent_discoverable",
+            "required_for",
+            "status",
+            "active_version",
+            "origin_calc_id",
+            "is_builtin",
+            "created_by",
+            "updated_by",
+            "created_at",
+            "updated_at",
+        }
+    ),
+    "calculator_def_version": frozenset(
+        {
+            "calc_version_id",
+            "calc_id",
+            "version",
+            "document_sha256",
+            "approved_request_id",
+            "created_by",
+            "created_at",
+        }
+    ),
+    "calculator_promotion_request": frozenset(
+        {
+            "request_id",
+            "request_kind",
+            "source_calc_id",
+            "source_version",
+            "target_scope",
+            "target_space_id",
+            "target_group_id",
+            "target_division_id",
+            "target_slug",
+            "target_calc_id",
+            "desired_agent_discoverable",
+            "desired_required_for",
+            "document_sha256",
+            "requested_by",
+            "workflow_id",
+            "current_stage",
+            "allow_self_approve",
+            "reminder_hours",
+            "ttl_hours",
+            "status",
+            "applied_calc_id",
+            "applied_version",
+            "applied_at",
+            "created_at",
+            "updated_at",
+        }
+    ),
+    "calculator_approval_policy": frozenset(
+        {
+            "policy_id",
+            "target_scope",
+            "division_id",
+            "stages",
+            "allow_self_approve",
+            "reminder_hours",
+            "ttl_hours",
+            "updated_by",
+            "updated_at",
+        }
+    ),
+    "scenario_export": frozenset(
+        {
+            "export_id",
+            "scenario_id",
+            "series_id",
+            "space_id",
+            "epoch",
+            "label_ids",
+            "exported_by",
+            "actor",
+            "artifact_id",
+            "created_at",
+        }
+    ),
+}

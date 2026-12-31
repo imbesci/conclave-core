@@ -2,12 +2,12 @@ from __future__ import annotations
 
 from typing import Any
 
-from session_svc.governance.audit.safe_fields import (
+from session_svc.governance.audit.safe_fields.common import (
     _DEFAULT_SAFE_FIELDS,
     _GLOBAL_GOVERNANCE_STREAMS,
-    _SAFE_FIELDS,
     _SAFE_MESSAGE_BODY_FIELDS,
 )
+from session_svc.governance.audit.safe_fields.every_stream import _SAFE_FIELDS
 
 
 def _is_non_private_audit_record(

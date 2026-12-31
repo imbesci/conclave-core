@@ -1,0 +1,91 @@
+from __future__ import annotations
+
+MONITORS_FIELDS: dict[str, frozenset[str]] = {
+    "monitor": frozenset(
+        {
+            "monitor_id",
+            "space_id",
+            "epoch",
+            "label_ids",
+            "created_by",
+            "run_as",
+            "state",
+            "schedule",
+            "on_changes",
+            "tell",
+            "post_in_room",
+            "daily_limit",
+            "baseline_at",
+            "next_check_at",
+            "event_due_at",
+            "retry_at",
+            "fail_count",
+            "told_attention",
+            "source_task_id",
+            "source_message_id",
+            "created_at",
+            "updated_at",
+        }
+    ),
+    "monitor_check": frozenset(
+        {
+            "check_id",
+            "monitor_id",
+            "space_id",
+            "epoch",
+            "label_ids",
+            "trigger",
+            "status",
+            "launch_id",
+            "task_id",
+            "usage",
+            "created_at",
+            "ended_at",
+        }
+    ),
+    "monitor_reading": frozenset(
+        {
+            "reading_id",
+            "monitor_id",
+            "check_id",
+            "space_id",
+            "epoch",
+            "label_ids",
+            "subject_id",
+            "figure_id",
+            "status",
+            "kind",
+            "currency",
+            "created_at",
+        }
+    ),
+    "monitor_alert": frozenset(
+        {
+            "alert_id",
+            "monitor_id",
+            "check_id",
+            "space_id",
+            "epoch",
+            "label_ids",
+            "subject_id",
+            "figure_id",
+            "condition_id",
+            "created_at",
+        }
+    ),
+    "monitor_draft": frozenset(
+        {
+            "draft_id",
+            "space_id",
+            "requested_by",
+            "epoch",
+            "label_ids",
+            "message_id",
+            "status",
+            "launch_id",
+            "task_id",
+            "created_at",
+            "ended_at",
+        }
+    ),
+}

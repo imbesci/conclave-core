@@ -23,7 +23,7 @@ from fastapi import APIRouter, HTTPException
 from session_svc.access.permissions import can
 from session_svc.governance.audit.export import export_audit_batch
 from session_svc.governance.audit.redaction import _sanitize_audit_record
-from session_svc.governance.audit.safe_fields import _GLOBAL_GOVERNANCE_STREAMS
+from session_svc.governance.audit.safe_fields.common import _GLOBAL_GOVERNANCE_STREAMS
 from session_svc.governance.audit.verify_chain import verify_audit_chain
 
 

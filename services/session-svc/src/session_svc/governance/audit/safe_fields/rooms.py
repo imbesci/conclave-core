@@ -1,0 +1,165 @@
+from __future__ import annotations
+
+ROOMS_FIELDS: dict[str, frozenset[str]] = {
+    "message": frozenset(
+        {
+            "message_id",
+            "space_id",
+            "epoch",
+            "author",
+            "kind",
+            "label_ids",
+            "task_id",
+            "thread_root_id",
+            "created_at",
+        }
+    ),
+    "space": frozenset(
+        {
+            "space_id",
+            "kind",
+            "created_by",
+            "barriers",
+            "current_epoch",
+            "created_at",
+            "division_id",
+            "label_mode",
+            "archived_at",
+            "closed_by",
+            "held_at",
+            "held_by",
+            "verification_mode",
+            "verification_changed_by",
+            "verification_changed_at",
+        }
+    ),
+    "channel_binding": frozenset(
+        {
+            "binding_id",
+            "space_id",
+            "provider",
+            "post_agent_answers",
+            "post_approvals",
+            "enabled",
+            "created_by",
+            "created_at",
+            "updated_at",
+            "deleted_at",
+        }
+    ),
+    "channel_delivery": frozenset(
+        {
+            "delivery_id",
+            "binding_id",
+            "space_id",
+            "epoch",
+            "provider",
+            "kind",
+            "reference_id",
+            "status",
+            "created_at",
+        }
+    ),
+    "agent_question": frozenset(
+        {
+            "question_id",
+            "task_id",
+            "call_id",
+            "workflow_id",
+            "space_id",
+            "epoch",
+            "thread_root_id",
+            "message_id",
+            "label_ids",
+            "kind",
+            "status",
+            "answered_by",
+            "via",
+            "settled_at",
+            "expires_at",
+            "created_at",
+        }
+    ),
+    "run_stop": frozenset({"task_id", "space_id", "requested_by", "stopped_by", "reason", "stopped_at"}),
+    "agent_launch": frozenset(
+        {
+            "launch_id",
+            "space_id",
+            "requested_by",
+            "role",
+            "purpose",
+            "purpose_ref",
+            "group_key",
+            "group_limit",
+            "status",
+            "task_id",
+            "attempts",
+            "not_before",
+            "claimed_at",
+            "created_at",
+        }
+    ),
+    "skill": frozenset(
+        {
+            "skill_id",
+            "scope",
+            "owner_id",
+            "kind",
+            "preferred_role",
+            "enabled",
+            "created_by",
+            "updated_by",
+            "created_at",
+            "updated_at",
+        }
+    ),
+    "playbook": frozenset(
+        {
+            "playbook_id",
+            "division_id",
+            "space_id",
+            "slug",
+            "version",
+            "role",
+            "schedule_enabled",
+            "created_by",
+            "created_at",
+            "updated_at",
+        }
+    ),
+    "playbook_run": frozenset(
+        {
+            "run_id",
+            "playbook_id",
+            "playbook_slug",
+            "division_id",
+            "space_id",
+            "task_id",
+            "trigger_kind",
+            "triggered_by",
+            "status",
+            "delivered_message_id",
+            "previous_run_id",
+            "material_change",
+            "started_at",
+            "completed_at",
+            "epoch",
+            "label_ids",
+        }
+    ),
+    "memory": frozenset(
+        {
+            "memory_id",
+            "space_id",
+            "epoch",
+            "task_id",
+            "source_message_id",
+            "label_ids",
+            "created_by",
+            "pinned",
+            "untrusted",
+            "truncated",
+            "created_at",
+        }
+    ),
+}

@@ -10,7 +10,7 @@ from fastapi import APIRouter, HTTPException
 
 from session_svc.calculators.library import text_cleaning
 from session_svc.calculators.model import formats, normalising
-from session_svc.calculators.templates import list_templates as list_scenario_templates
+from session_svc.calculators.templates.catalog import list_templates as list_scenario_templates
 from session_svc.calculators.workbook import layout
 from session_svc.documents.artifacts.content_scan import _scan_inline_dlp
 from session_svc.files.room_files import AgentsOrCoreCaller, log_reads

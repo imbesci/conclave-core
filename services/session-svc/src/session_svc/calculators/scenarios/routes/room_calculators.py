@@ -9,7 +9,6 @@ from conclave_service import EdgeOrCoreCaller
 from fastapi import APIRouter, HTTPException
 
 from session_svc.access.viewer_access.calculators import can_remove_room_calculator, series_origin_creators
-from session_svc.calculators import templates
 from session_svc.calculators.model import formats, normalising
 from session_svc.calculators.scenarios.access import _require_viewer_space
 from session_svc.calculators.scenarios.copying import room_for_new_calculator
@@ -17,6 +16,7 @@ from session_svc.calculators.scenarios.schemas import HumanScenarioCreateIn
 from session_svc.calculators.scenarios.serializing import _list_item, _serialize_scenario, _visible_versions
 from session_svc.calculators.scenarios.stamps import _server_stamp, _strip_client_stamps
 from session_svc.calculators.scenarios.storage import SCENARIO_KIND, _insert_scenario_version
+from session_svc.calculators.templates import catalog as templates
 from session_svc.documents.versioned_artifacts import latest_in_own_rooms
 from session_svc.spaces.membership.lookups import _principal
 
