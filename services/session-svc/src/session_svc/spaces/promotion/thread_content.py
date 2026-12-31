@@ -8,10 +8,10 @@ from fastapi import HTTPException
 from session_svc.access.viewer_access.messages import visible_message
 from session_svc.spaces.promotion.collecting import (
     _collect_message_data,
-    _promote_artifact_row,
     _strip_removed_attachments,
 )
-from session_svc.spaces.promotion.schemas import PromoteIn, _check_labels_for_promote, _raise_promote_blocked
+from session_svc.spaces.promotion.promotion import Promotion
+from session_svc.spaces.promotion.schemas import PromoteIn, _raise_promote_blocked
 
 
 def _save_cleaned_message(conn, cur_ep, final_labels: list[int], msg, cleaned_body) -> None:
@@ -67,65 +67,35 @@ def _load_thread_messages(conn, space_id: str, body: PromoteIn):
     return all_msgs
 
 
-def _check_thread_labels(
-    conn, body: PromoteIn, space, min_ep, mine, cur_ep, permitted, promoted_ids: list[str], all_msgs
-) -> list[int]:
-    combined_labels: set[int] = set()
-    combined_texts: list[str] = []
-    combined_mips: list[str] = []
-    attached_by_id: dict[str, dict] = {}
-    removed_by_msg: dict[str, set[str]] = {}
-    locked_msgs: list[dict] = []
-    for m in all_msgs:
-        if int(m["epoch"]) < min_ep or not label_set_readable(m["label_ids"], mine):
+def _check_thread_labels(p: Promotion, messages: list[dict]) -> None:
+    """Settle the labels of the thread as a whole, then promote its files and its messages with them."""
+    labels: set[int] = set()
+    texts: list[str] = []
+    sensitivity_labels: list[str] = []
+    files: dict[str, dict] = {}
+    removed_files: dict[str, set[str]] = {}
+    locked: list[dict] = []
+    for found in messages:
+        if int(found["epoch"]) < p.min_epoch or not label_set_readable(found["label_ids"], p.readable_labels):
             _raise_promote_blocked()
-        if m["kind"] in ("chat", "agent", "task"):
-            lm, ml, mt, mm, arts, rm_ids = _collect_message_data(conn, space, m, body.actor)
-            locked_msgs.append(lm)
-            combined_labels |= ml
-            combined_texts.extend(mt)
-            combined_mips.extend(mm)
-            if rm_ids:
-                removed_by_msg[lm["message_id"]] = rm_ids
-            for art in arts:
-                attached_by_id[art["artifact_id"]] = art
-        else:
-            locked_msgs.append(dict(m))
-            combined_labels |= set(m["label_ids"] or [])
-    final_labels = _check_labels_for_promote(
-        conn,
-        space=space,
-        actor=body.actor,
-        cur_ep=cur_ep,
-        permitted=permitted,
-        texts=combined_texts,
-        sensitivity_labels=combined_mips,
-        existing_label_ids=combined_labels,
-    )
-    for art in attached_by_id.values():
-        if int(art["epoch"]) < cur_ep:
-            art_labels = sorted(set(art["label_ids"] or []) | set(final_labels))
-            _promote_artifact_row(conn, art, cur_ep=cur_ep, labels=art_labels)
-            promoted_ids.append(art["artifact_id"])
-    for m in locked_msgs:
-        m_labels = sorted(set(m["label_ids"] or []) | set(final_labels))
-        cleaned_body = _strip_removed_attachments(m.get("body"), removed_by_msg.get(m["message_id"], set()))
-        if cleaned_body is not None:
-            conn.execute(
-                """update message
-                          set epoch = greatest(epoch, %s),
-                              label_ids = array(select distinct unnest(label_ids || %s::int[]) order by 1),
-                              body = %s::jsonb
-                        where message_id = %s""",
-                (cur_ep, m_labels, json.dumps(cleaned_body), m["message_id"]),
-            )
-        else:
-            conn.execute(
-                """update message
-                          set epoch = greatest(epoch, %s),
-                              label_ids = array(select distinct unnest(label_ids || %s::int[]) order by 1)
-                        where message_id = %s""",
-                (cur_ep, m_labels, m["message_id"]),
-            )
-        promoted_ids.append(m["message_id"])
-    return final_labels
+        if found["kind"] not in ("chat", "agent", "task"):
+            locked.append(dict(found))
+            labels |= set(found["label_ids"] or [])
+            continue
+        message, its_labels, its_texts, its_sensitivity_labels, its_files, removed = _collect_message_data(
+            p.conn, p.space, found, p.body.actor
+        )
+        locked.append(message)
+        labels |= its_labels
+        texts.extend(its_texts)
+        sensitivity_labels.extend(its_sensitivity_labels)
+        removed_files[message["message_id"]] = removed
+        files.update((file["artifact_id"], file) for file in its_files)
+    p.check_labels(texts=texts, sensitivity_labels=sensitivity_labels, label_ids=labels)
+    p.promote_older_files(files.values())
+    for message in locked:
+        message_labels = sorted(set(message["label_ids"] or []) | set(p.labels))
+        removed = removed_files.get(message["message_id"]) or set()
+        cleaned = _strip_removed_attachments(message.get("body"), removed)
+        _save_cleaned_message(p.conn, p.epoch, message_labels, message, cleaned)
+        p.promoted_ids.append(message["message_id"])
