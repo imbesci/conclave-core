@@ -33,6 +33,7 @@ from session_svc.calculators.scenarios.access import _require_viewer_space
 from session_svc.calculators.scenarios.serializing import _serialize_scenario, _visible_versions
 from session_svc.calculators.scenarios.storage import _insert_scenario_version, _scan_doc_dlp
 from session_svc.files.uploads.known_files import _division_upload_labels
+from session_svc.spaces.epochs import epoch_info
 from session_svc.spaces.membership.lookups import _principal
 
 
@@ -506,8 +507,6 @@ def add_editing_routes(router: APIRouter, db: Database) -> None:
                     403, "you can't create a calculator in this space with your current access"
                 )
             if calc_labels:
-                from session_svc.spaces.membership import epoch_info
-
                 ep = epoch_info(conn, space["space_id"], int(space["current_epoch"]))
                 ep_permitted = set((ep or {}).get("permitted_label_ids") or [])
                 if not set(calc_labels).issubset(ep_permitted):

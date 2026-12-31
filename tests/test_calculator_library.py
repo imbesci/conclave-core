@@ -823,3 +823,30 @@ def test_calculators_saved_with_whole_percent_table_keys_can_still_be_used_but_n
         json={"saved_by": P + "ana", "document": saved["document"]},
     )
     assert changed.status_code == 422 and "write 0.15 for 15%" in changed.text
+
+
+def test_a_calculator_with_restricted_labels_is_copied_only_into_rooms_that_permit_them(env):
+    s = env["s"]
+    in_room = ok(
+        s.post(
+            f"/v1/spaces/{env['credit_space']}/scenarios",
+            json={"created_by": P + "ana", "template_id": "rate-shock"},
+        ),
+        201,
+    )["scenario_id"]
+    cid = ok(
+        s.post(
+            "/v1/calculators",
+            json={"actor": P + "ana", "from_scenario_id": in_room, "slug": "labelled-copy"},
+        ),
+        201,
+    )["calc_id"]
+    assert env["sql"]("select label_ids from calculator_def where calc_id = %s", cid)[0]["label_ids"]
+
+    def copy_into(space: str):
+        return s.post(f"/v1/calculators/{cid}/instantiate", json={"actor": P + "ana", "space_id": env[space]})
+
+    ok(copy_into("priv_credit"), 201)
+    refused = copy_into("priv_mixed")
+    assert refused.status_code == 403
+    assert "not permitted in the destination room" in refused.json()["detail"]
