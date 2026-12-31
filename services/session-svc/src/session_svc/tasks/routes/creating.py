@@ -13,7 +13,8 @@ from fastapi import APIRouter, HTTPException
 from session_svc.access.viewer_access.rooms import room_scope
 from session_svc.files.room_files import log_reads
 from session_svc.spaces.membership.task_context import _task
-from session_svc.tasks.creation import _create_task_in_tx
+from session_svc.tasks.creation.creating import create_task_in_tx
+from session_svc.tasks.creation.new_task import NewTask
 from session_svc.tasks.schemas import SteerScreenIn, TaskIn
 
 
@@ -36,20 +37,22 @@ def add_creating_routes(router: APIRouter, db: Database) -> None:
     @router.post("/v1/tasks", response_model=TaskRecord)
     def create_task(body: TaskIn, _=AppCaller) -> Any:
         with db.tx() as conn:
-            return _create_task_in_tx(
+            return create_task_in_tx(
                 conn,
-                agent_role=body.agent_role,
-                space_id=body.space_id,
-                requested_by=body.requested_by,
-                parent_task_id=body.parent_task_id,
-                title=body.title,
-                prompt=body.prompt,
-                thread_root_id=body.thread_root_id,
-                allowed_tools=body.allowed_tools,
-                source_artifact_ids=body.source_artifact_ids,
-                source_taint_label_ids=body.source_taint_label_ids,
-                check_answer=body.check_answer,
-                can_ask=body.can_ask,
+                NewTask(
+                    agent_role=body.agent_role,
+                    space_id=body.space_id,
+                    requested_by=body.requested_by,
+                    parent_task_id=body.parent_task_id,
+                    title=body.title,
+                    prompt=body.prompt,
+                    thread_root_id=body.thread_root_id,
+                    allowed_tools=body.allowed_tools,
+                    source_artifact_ids=body.source_artifact_ids,
+                    source_taint_label_ids=body.source_taint_label_ids,
+                    check_answer=body.check_answer,
+                    can_ask=body.can_ask,
+                ),
             )
 
     @router.post("/v1/tasks/{task_id}/steer:screen")

@@ -307,17 +307,20 @@ def test_runs_without_a_person_in_the_conversation_can_not_ask(d):
 
 def test_background_launches_are_created_without_the_right_to_ask(d):
     from session_svc.app import db
-    from session_svc.tasks.creation import _create_task_in_tx
+    from session_svc.tasks.creation.creating import create_task_in_tx
+    from session_svc.tasks.creation.new_task import NewTask
 
     with db.tx() as conn:
-        task = _create_task_in_tx(
+        task = create_task_in_tx(
             conn,
-            agent_role="lead",
-            space_id=d.room,
-            requested_by=d.ada,
-            purpose="monitor",
-            purpose_ref="m1",
-            can_ask=True,
+            NewTask(
+                agent_role="lead",
+                space_id=d.room,
+                requested_by=d.ada,
+                purpose="monitor",
+                purpose_ref="m1",
+                can_ask=True,
+            ),
         )
     assert task["can_ask"] is False
 

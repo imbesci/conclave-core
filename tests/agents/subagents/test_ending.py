@@ -54,11 +54,12 @@ def meanwhile(cf, fn):
 
 @pytest.mark.parametrize("ended", ["done", "cancelled"])
 def test_a_subagent_started_while_its_run_ends_ends_with_it(cf, world, ended):
-    from session_svc.tasks.creation import _create_task_in_tx
+    from session_svc.tasks.creation.creating import create_task_in_tx
+    from session_svc.tasks.creation.new_task import NewTask
 
     root = lead(cf, world)
     with cf.tx() as conn:
-        kid = _create_task_in_tx(conn, agent_role=world["role"], parent_task_id=root)["task_id"]
+        kid = create_task_in_tx(conn, NewTask(agent_role=world["role"], parent_task_id=root))["task_id"]
         with meanwhile(cf, lambda: cf.s.post(f"/v1/tasks/{root}/status", json={"status": ended})) as got:
             conn.commit()
     ok(got[0])

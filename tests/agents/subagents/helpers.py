@@ -41,17 +41,20 @@ def ask(cf, task):
 def background(cf, w, **extra):
     """A run that a feature started, which ends with a result."""
     from session_svc.app import db
-    from session_svc.tasks.creation import _create_task_in_tx
+    from session_svc.tasks.creation.creating import create_task_in_tx
+    from session_svc.tasks.creation.new_task import NewTask
 
     with db.tx() as conn:
-        return _create_task_in_tx(
+        return create_task_in_tx(
             conn,
-            agent_role=w["role"],
-            space_id=w["room"],
-            requested_by=w["ann"],
-            purpose="subagent_test",
-            purpose_ref="1",
-            **extra,
+            NewTask(
+                agent_role=w["role"],
+                space_id=w["room"],
+                requested_by=w["ann"],
+                purpose="subagent_test",
+                purpose_ref="1",
+                **extra,
+            ),
         )["task_id"]
 
 

@@ -75,7 +75,8 @@ from session_svc.spaces.membership.rescoping import _rescope_principal_spaces
 from session_svc.spaces.promotion.router import build_promote_router
 from session_svc.spaces.room_closing import build_room_closing_router
 from session_svc.spaces.router import build_spaces_router
-from session_svc.tasks.creation import _create_task_in_tx, _post_task_message_in_tx
+from session_svc.tasks.creation.creating import create_task_in_tx
+from session_svc.tasks.creation.task_message import post_task_message_in_tx
 from session_svc.tasks.launches.router import build_launches_router
 from session_svc.tasks.router import build_tasks_router
 from session_svc.tasks.runs_api import build_runs_router
@@ -210,7 +211,7 @@ app.include_router(build_compliance_router(db))
 app.include_router(build_audit_router(db))
 app.include_router(build_scim_router(db, _ensure_personal_space, _rescope_principal_spaces))
 app.include_router(build_config_router(db))
-app.include_router(build_scheduler_router(db, _create_task_in_tx, _post_task_message_in_tx))
+app.include_router(build_scheduler_router(db, create_task_in_tx, post_task_message_in_tx))
 app.include_router(build_bridge_router(db, _decide_approval_in_tx))
 app.include_router(build_uploads_router(db, _space))
 app.include_router(build_file_text_router(db))
@@ -224,7 +225,7 @@ app.include_router(build_events_router(db))
 app.include_router(build_event_bus_router(db))
 app.include_router(build_workflows_router(db))
 app.include_router(build_digest_router(db))
-app.include_router(build_launches_router(db, _create_task_in_tx))
+app.include_router(build_launches_router(db, create_task_in_tx))
 app.include_router(build_supervised_router(db))
 app.include_router(build_grids_router(db))
 app.include_router(build_verification_router(db))

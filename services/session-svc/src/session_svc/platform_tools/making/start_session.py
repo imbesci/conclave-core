@@ -21,7 +21,7 @@ from session_svc.spaces.epochs import epoch_info
 from session_svc.spaces.membership.acting_for import rooms_behind
 from session_svc.spaces.membership.lookups import _principal
 from session_svc.spaces.personal_sessions import open_personal_session
-from session_svc.tasks.creation import start_chat_run
+from session_svc.tasks.creation.chat_run import start_chat_run
 
 
 def _resolve_start_file(conn, ask: Ask, ref: str) -> tuple[dict, dict]:

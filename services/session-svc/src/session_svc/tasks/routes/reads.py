@@ -10,7 +10,7 @@ from session_svc.spaces.epochs import epoch_info
 from session_svc.spaces.membership.task_context import _context_label_set, _task
 from session_svc.spaces.membership.untrusted_reads import task_has_untrusted_reads
 from session_svc.tasks.evidence_limits import _cap_evidence
-from session_svc.tasks.new_task_scope import _INTERNAL_READ_SERVERS
+from session_svc.tasks.internal_servers import _INTERNAL_READ_SERVERS
 from session_svc.tasks.schemas import ReadsIn
 
 

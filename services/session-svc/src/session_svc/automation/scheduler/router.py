@@ -27,6 +27,7 @@ from session_svc.config.platform_settings import latest_platform_config
 from session_svc.config.playbook_access import can_view_playbook
 from session_svc.config.roles import _require_active
 from session_svc.governance.compliance.wall_crossings import expire_wall_crossings
+from session_svc.tasks.creation.new_task import NewTask
 
 
 def _build_playbook_prompt(pb: dict, user_input: str) -> str:
@@ -244,11 +245,13 @@ def build_scheduler_router(db: Database, create_task_fn, post_task_message_fn) -
             allowed_tools = list(pb.get("allowed_tools") or []) or None
             task = create_task_fn(
                 conn,
-                space_id=target_space_id,
-                requested_by=requester,
-                agent_role=role,
-                allowed_tools=allowed_tools,
-                allow_service_requester=(body.trigger_kind == "scheduled"),
+                NewTask(
+                    space_id=target_space_id,
+                    requested_by=requester,
+                    agent_role=role,
+                    allowed_tools=allowed_tools,
+                    allow_service_requester=(body.trigger_kind == "scheduled"),
+                ),
             )
             run_id = new_id("pbr")
             _record_run(body, conn, pb, target_space_id, triggered_by, task, run_id)

@@ -13,6 +13,7 @@ from conclave_telemetry import current_trace_headers, current_trace_id, log_even
 from fastapi import APIRouter, HTTPException
 
 from session_svc.spaces.epochs import epoch_info
+from session_svc.tasks.creation.new_task import NewTask
 from session_svc.tasks.launches.failures import _fail_launch
 from session_svc.tasks.launches.outcomes import _CLAIM_LOCK_KEY, RECLAIM_SECONDS, AgentsCaller
 from session_svc.tasks.launches.schemas import ClaimIn, _RoomBusy
@@ -84,16 +85,18 @@ def _start_launch(create_task, conn, row, spec, parent_carrier):
             raise _RoomBusy
     task = create_task(
         conn,
-        agent_role=row["role"],
-        space_id=row["space_id"],
-        requested_by=row["requested_by"],
-        allowed_tools=spec.get("allowed_tools"),
-        source_artifact_ids=spec.get("source_artifact_ids"),
-        allow_service_requester=True,
-        purpose=row["purpose"],
-        purpose_ref=row["purpose_ref"],
-        result_schema=row["result_schema"],
-        prompt=row["prompt"] if row["purpose"] in ("workflow", "chat") else None,
+        NewTask(
+            agent_role=row["role"],
+            space_id=row["space_id"],
+            requested_by=row["requested_by"],
+            allowed_tools=spec.get("allowed_tools"),
+            source_artifact_ids=spec.get("source_artifact_ids"),
+            allow_service_requester=True,
+            purpose=row["purpose"],
+            purpose_ref=row["purpose_ref"],
+            result_schema=row["result_schema"],
+            prompt=row["prompt"] if row["purpose"] in ("workflow", "chat") else None,
+        ),
     )
     if row["purpose"] == "workflow":
         ev_lids = [int(x) for x in (spec.get("event_label_ids") or [])]

@@ -4,7 +4,7 @@ from fastapi import HTTPException
 
 from session_svc.notifications.notify import notify
 from session_svc.spaces.membership.lookups import _ensure_personal_space
-from session_svc.tasks.creation import start_chat_run
+from session_svc.tasks.creation.chat_run import start_chat_run
 from session_svc.tasks.launches.outcomes import Outcome, on_result
 from session_svc.teams.bridge.deliveries import _check_bridge_egress
 from session_svc.teams.chat.linking import _open, _reply, _unlink
