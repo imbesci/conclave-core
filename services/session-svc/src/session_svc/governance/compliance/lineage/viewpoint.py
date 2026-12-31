@@ -28,10 +28,10 @@ class Viewpoint:
     viewer: Viewer
     space: dict[str, Any]
     first_epoch: int
-    is_compliance: bool
+    sees_everything: bool
 
     def visible(self, conn, rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
-        if self.is_compliance:
+        if self.sees_everything:
             return rows
         here = [
             row
@@ -52,7 +52,7 @@ class Viewpoint:
         ]
 
     def can_read(self, label_ids: list[int]) -> bool:
-        return self.is_compliance or label_set_readable(label_ids, self.viewer.label_ids)
+        return self.sees_everything or label_set_readable(label_ids, self.viewer.label_ids)
 
 
 def load_viewer(conn, principal_id: str) -> Viewer:
@@ -68,7 +68,7 @@ def view_from(conn, viewer: Viewer, asked: Asked, subject: Subject) -> Viewpoint
         "select joined_epoch from space_member where space_id = %s and principal_id = %s",
         (subject.space_id, viewer.principal_id),
     ).fetchone()
-    is_compliance = compliance_may_see_space_item(
+    sees_everything = compliance_may_see_space_item(
         conn,
         space,
         viewer.principal_id,
@@ -78,8 +78,8 @@ def view_from(conn, viewer: Viewer, asked: Asked, subject: Subject) -> Viewpoint
         task_id=subject.root_task_id if (asked.task_id or asked.approval_id) else None,
     )
     first_epoch = int(member["joined_epoch"]) if member and space["kind"] == "private" else 0
-    view = Viewpoint(viewer, space, first_epoch, is_compliance)
-    if not is_compliance and not (
+    view = Viewpoint(viewer, space, first_epoch, sees_everything)
+    if not sees_everything and not (
         member
         and subject.epoch >= first_epoch
         and view.can_read(subject.label_ids)

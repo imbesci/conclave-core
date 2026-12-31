@@ -50,14 +50,14 @@ def add_sources(conn, graph: Graph, view: Viewpoint, task_ids: list[str]) -> Non
         """,
         (task_ids,),
     ).fetchall()
-    if view.is_compliance:
+    if view.sees_everything:
         graph.load_labels(conn, sorted({read["label_id"] for read in reads}))
     for read in reads:
-        if not view.is_compliance and read["label_id"] not in view.viewer.label_ids:
+        if not view.sees_everything and read["label_id"] not in view.viewer.label_ids:
             continue
         ref = read["object_ref"] or "derived"
         details: dict[str, Any] = {"server": read["server"], "object_ref": ref}
-        if view.is_compliance:
+        if view.sees_everything:
             details["label_id"] = read["label_id"]
             details["label"] = graph.labels.get(read["label_id"])
         node = graph.add_node(

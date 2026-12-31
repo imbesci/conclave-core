@@ -27,7 +27,7 @@ def trace_origin(conn, principal_id: str, asked: Asked) -> dict:
     viewer = load_viewer(conn, principal_id)
     subject = find_subject(conn, asked)
     view = view_from(conn, viewer, asked, subject)
-    if view.is_compliance:
+    if view.sees_everything:
         subject = with_origin_elsewhere(conn, subject)
         record_compliance_view(conn, principal_id, asked)
 
@@ -46,10 +46,10 @@ def trace_origin(conn, principal_id: str, asked: Asked) -> dict:
     if subject.artifact and not subject.root_task_id:
         add_lone_artifact(graph, subject.artifact, space_node)
     return {
-        "compliance_view": view.is_compliance,
+        "compliance_view": view.sees_everything,
         "space_id": subject.space_id,
         "epoch": subject.epoch,
         "nodes": graph.nodes,
         "edges": graph.edges,
-        "labels": list(graph.labels.values()) if view.is_compliance else None,
+        "labels": list(graph.labels.values()) if view.sees_everything else None,
     }

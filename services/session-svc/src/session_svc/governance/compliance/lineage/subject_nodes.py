@@ -19,7 +19,7 @@ def add_space(conn, graph: Graph, view: Viewpoint, subject: Subject) -> str:
         epoch=subject.epoch,
         participants=epoch["participants"] if epoch else [],
     )
-    if view.is_compliance:
+    if view.sees_everything:
         graph.load_labels(conn, subject.label_ids)
     return node
 
@@ -36,7 +36,7 @@ def add_message(conn, graph: Graph, view: Viewpoint, subject: Subject, message: 
     )
     if body.get("release_id"):
         _add_release(conn, graph, view, body["release_id"], node)
-    elif view.is_compliance and body.get("shared_from_message_id"):
+    elif view.sees_everything and body.get("shared_from_message_id"):
         graph.link(f"message:{body['shared_from_message_id']}", node, "shared_as")
 
 
@@ -50,7 +50,7 @@ def _add_release(conn, graph: Graph, view: Viewpoint, release_id: str, message_n
         "approver": release["approver"],
         "decided_at": release["decided_at"],
     }
-    if view.is_compliance:
+    if view.sees_everything:
         details["justification"] = release["justification"]
         graph.link(f"message:{release['source_message_id']}", node, "redacted_from")
     graph.add_node(node, "release", f"Compliance release by {release['approver']}", **details)

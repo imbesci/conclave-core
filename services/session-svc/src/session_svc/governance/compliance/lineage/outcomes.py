@@ -26,7 +26,7 @@ def add_approvals(conn, graph: Graph, view: Viewpoint, task_ids: list[str]) -> N
         "select * from approval where task_id = any(%s) order by created_at", (task_ids,)
     ).fetchall()
     for approval in rows:
-        if not view.is_compliance and approval["approver"] != view.viewer.principal_id:
+        if not view.sees_everything and approval["approver"] != view.viewer.principal_id:
             continue
         node = graph.add_node(
             f"approval:{approval['approval_id']}",

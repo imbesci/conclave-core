@@ -17,7 +17,7 @@ def add_live_stream_routes(router: APIRouter, db: Database) -> None:
     async def diagram_live_stream(diagram_id: str, viewer: str, _=EdgeOrCoreCaller):
         """Per-viewer SSE stream for live multiplayer Excalidraw collaboration with strict C1/M19/L11 enforcement."""
         validation.validate_diagram_payload(diagram_id, viewer)
-        diagram = await asyncio.to_thread(open_diagram, db, diagram_id, viewer)
+        diagram = await asyncio.to_thread(lambda: open_diagram(db, diagram_id, viewer))
         return StreamingResponse(
             stream_diagram(diagram),
             media_type="text/event-stream",
