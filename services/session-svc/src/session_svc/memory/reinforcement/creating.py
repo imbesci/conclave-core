@@ -1,10 +1,7 @@
 from __future__ import annotations
 
-from datetime import UTC, datetime
 from typing import Any
 
-from conclave_labels import label_set_readable
-from conclave_policy import viewer_permitted
 from conclave_service import new_id
 from fastapi import HTTPException
 
@@ -12,12 +9,9 @@ from session_svc.features.evaluation import is_feature_enabled
 from session_svc.governance.content_guard.checking import classify_and_check_room_content
 from session_svc.memory.memory_rules import REPETITION_GRADUATION_SESSIONS, VALID_KINDS
 from session_svc.memory.quote_verification import (
-    _quote_is_explicit_permanent,
     _task_has_shared_or_teammate_exposure,
 )
 from session_svc.memory.reinforcement.confirming import (
-    _confirm_prior_memory,
-    _confirm_same_memory,
     _find_same_candidate,
     _notify_memory_saved,
     _notify_ready_for_review,
@@ -25,21 +19,76 @@ from session_svc.memory.reinforcement.confirming import (
     _reinforce_candidate,
     _verified_quote,
 )
-from session_svc.memory.reinforcement.similar_memories import _load_prior_on_subject, _load_similar_candidates
+from session_svc.memory.reinforcement.replacing import ReplaceExisting
+from session_svc.memory.reinforcement.row_checks import RowChecks
+from session_svc.memory.reinforcement.wording import Wording, choose_wording
 from session_svc.memory.text_safety import (
-    _norm_quote,
     assert_no_secrets,
     clean_keywords,
     clean_memory_body,
     clean_memory_title,
-    compute_memory_sha256,
     normalize_subject_key,
 )
 from session_svc.memory.versions import _record_version, add_memory_evidence, count_distinct_evidence_sessions
-from session_svc.spaces.epochs import epoch_info
 from session_svc.spaces.membership.acting_for import act_as
-from session_svc.spaces.membership.task_context import _context_label_set
 from session_svc.spaces.membership.untrusted_reads import task_has_untrusted_reads
+
+
+def _reinforce_same_candidate(
+    conn,
+    task: dict[str, Any],
+    space: dict[str, Any],
+    requester: str,
+    wording: Wording,
+    *,
+    kind: str,
+    subject_key: str,
+    keywords: list[str],
+    verified_msg,
+    matched_verbatim: str,
+    source_steer_id: str | None,
+    source_message_id: str | None,
+) -> dict[str, Any] | None:
+    existing_cand = _find_same_candidate(conn, kind, requester, wording.body, subject_key, wording.title)
+    if not existing_cand:
+        return None
+    merged_labels = sorted(set(existing_cand["label_ids"] or []) | set(wording.labels))
+    merged_kw = clean_keywords(list(existing_cand.get("keywords") or []) + keywords)
+    updated = _reinforce_candidate(
+        conn,
+        requester,
+        wording.body,
+        wording.title,
+        wording.untrusted,
+        existing_cand,
+        merged_labels,
+        merged_kw,
+    )
+    add_memory_evidence(
+        conn,
+        memory_id=existing_cand["memory_id"],
+        kind="reinforcement",
+        space_id=space["space_id"],
+        message_id=source_message_id,
+        task_id=task["task_id"],
+        steer_id=source_steer_id,
+        speaker_id=requester if verified_msg else None,
+        quote=matched_verbatim if verified_msg else "",
+        label_ids=wording.labels,
+    )
+    distinct_sessions = count_distinct_evidence_sessions(conn, existing_cand["memory_id"])
+    graduation_ready = distinct_sessions >= REPETITION_GRADUATION_SESSIONS
+    if graduation_ready:
+        _notify_ready_for_review(
+            conn, requester, wording.title, existing_cand, merged_labels, distinct_sessions
+        )
+    return {
+        **dict(updated),
+        "action": "reinforced",
+        "quote_verified": verified_msg is not None,
+        "distinct_sessions": distinct_sessions,
+        "graduation_ready": graduation_ready,
+    }
 
 
 def create_or_reinforce_autonomous_memory(
@@ -99,46 +148,25 @@ def create_or_reinforce_autonomous_memory(
     can_grant_trusted = (verified_msg is not None) and (origin == "extractor" or not agent_tainted)
     matched_verbatim = _refuse_removal_request(quote, origin, clean_body, verified_msg)
 
-    if can_grant_trusted and matched_verbatim and kind in ("correction", "preference", "procedure"):
-        clean_body = matched_verbatim
-        clean_title = clean_memory_title(matched_verbatim)[:90] or "Saved memory"
-        labels = list(verified_msg.get("label_ids") or [])
-        mem_untrusted = False
-        authority = "directive"
-        body_is_verbatim = True
-    elif can_grant_trusted and matched_verbatim and _norm_quote(clean_body) == _norm_quote(matched_verbatim):
-        clean_body = matched_verbatim
-        clean_title = clean_memory_title(matched_verbatim)[:90] or "Saved memory"
-        labels = list(verified_msg.get("label_ids") or [])
-        mem_untrusted = False
-        authority = "data"
-        body_is_verbatim = True
-    else:
-        clean_title = raw_clean_title or clean_memory_title(clean_body.splitlines()[0])[:90] or "Saved memory"
-        labels = sorted(
-            set(_context_label_set(conn, task))
-            | (set(verified_msg.get("label_ids") or []) if verified_msg else set())
-        )
-        mem_untrusted = bool(task_untrusted or (origin == "agent" and teammate_exposed))
-        authority = "data"
-        body_is_verbatim = False
-
-    core_explicit_permanent = bool(
-        can_grant_trusted and matched_verbatim and _quote_is_explicit_permanent(matched_verbatim)
+    wording, explicitly_permanent = choose_wording(
+        conn,
+        task,
+        scope=scope,
+        kind=kind,
+        title=raw_clean_title,
+        body=clean_body,
+        verified_msg=verified_msg,
+        matched_verbatim=matched_verbatim,
+        can_grant_trusted=can_grant_trusted,
+        paraphrase_untrusted=bool(task_untrusted or (origin == "agent" and teammate_exposed)),
     )
-    if scope == "personal" and core_explicit_permanent and not body_is_verbatim and matched_verbatim:
-        clean_body = matched_verbatim
-        clean_title = clean_memory_title(matched_verbatim)[:90] or "Saved memory"
-        labels = list(verified_msg.get("label_ids") or [])
-        mem_untrusted = False
-        body_is_verbatim = True
 
-    labels = classify_and_check_room_content(
+    wording.labels = classify_and_check_room_content(
         conn,
         space=space,
         actor=requester,
-        texts=[clean_title, clean_body, *kws],
-        existing_label_ids=labels,
+        texts=[wording.title, wording.body, *kws],
+        existing_label_ids=wording.labels,
         epoch=int(task["epoch"]),
         enforce_actor=True,
         enforce_epoch=True,
@@ -146,11 +174,11 @@ def create_or_reinforce_autonomous_memory(
         include_space_admission=(scope == "session"),
     )
 
-    if scope == "session" or core_explicit_permanent and body_is_verbatim:
+    if scope == "session" or explicitly_permanent and wording.is_verbatim:
         status = "active"
     else:
         status = "candidate"
-        authority = "data"
+        wording.authority = "data"
 
     eff_source_msg_id: str | None = verified_msg["message_id"] if verified_msg else None
     if eff_source_msg_id is None and source_message_id:
@@ -164,246 +192,53 @@ def create_or_reinforce_autonomous_memory(
     act_as(conn, requester)
 
     if status == "candidate":
-        existing_cand = _find_same_candidate(conn, kind, requester, clean_body, subj, clean_title)
-        if existing_cand:
-            merged_labels = sorted(set(existing_cand["label_ids"] or []) | set(labels))
-            merged_kw = clean_keywords(list(existing_cand.get("keywords") or []) + kws)
-            updated = _reinforce_candidate(
-                conn,
-                requester,
-                clean_body,
-                clean_title,
-                mem_untrusted,
-                existing_cand,
-                merged_labels,
-                merged_kw,
-            )
-            add_memory_evidence(
-                conn,
-                memory_id=existing_cand["memory_id"],
-                kind="reinforcement",
-                space_id=space["space_id"],
-                message_id=eff_source_msg_id,
-                task_id=task["task_id"],
-                steer_id=source_steer_id,
-                speaker_id=requester if verified_msg else None,
-                quote=matched_verbatim if verified_msg else "",
-                label_ids=labels,
-            )
-            distinct_sessions = count_distinct_evidence_sessions(conn, existing_cand["memory_id"])
-            graduation_ready = distinct_sessions >= REPETITION_GRADUATION_SESSIONS
-            if graduation_ready:
-                _notify_ready_for_review(
-                    conn, requester, clean_title, existing_cand, merged_labels, distinct_sessions
-                )
-            return {
-                **dict(updated),
-                "action": "reinforced",
-                "quote_verified": verified_msg is not None,
-                "distinct_sessions": distinct_sessions,
-                "graduation_ready": graduation_ready,
-            }
+        reinforced = _reinforce_same_candidate(
+            conn,
+            task,
+            space,
+            requester,
+            wording,
+            kind=kind,
+            subject_key=subj,
+            keywords=kws,
+            verified_msg=verified_msg,
+            matched_verbatim=matched_verbatim,
+            source_steer_id=source_steer_id,
+            source_message_id=eff_source_msg_id,
+        )
+        if reinforced:
+            return reinforced
 
     superseded_id: str | None = None
     if status == "active":
-        now_ts = datetime.now(UTC)
-        viewer_perm = set(viewer_permitted(conn, requester))
-        ep_info_now = epoch_info(conn, space["space_id"], int(task["epoch"]))
-        eff_permitted = (set(ep_info_now["permitted_label_ids"]) if ep_info_now else set()) & viewer_perm
-        task_ep = int(task["epoch"])
-        stale_task_epoch = task_ep != int(space["current_epoch"])
-
-        def _row_newer_epoch(r: dict[str, Any]) -> bool:
-            return scope == "session" and int(r.get("epoch") or 1) > task_ep
-
-        def _row_past_valid_until(r: dict[str, Any]) -> bool:
-            return bool(r.get("valid_until") and r["valid_until"] <= now_ts)
-
-        def _row_pre_epoch(r: dict[str, Any]) -> bool:
-            if scope != "session":
-                return False
-            return int(r.get("epoch") or 1) < quote_min_epoch
-
-        def _row_labels_readable_now(r: dict[str, Any]) -> bool:
-            return label_set_readable(r.get("label_ids") or [], eff_permitted)
-
-        def _row_unreadable_by_owner(r: dict[str, Any]) -> bool:
-            return not label_set_readable(r.get("label_ids") or [], viewer_perm)
-
-        def _can_retire_ineligible(r: dict[str, Any]) -> bool:
-            if stale_task_epoch:
-                return False
-            if _row_past_valid_until(r):
-                return True
-            if (
-                _row_pre_epoch(r)
-                or (scope == "session" and not _row_labels_readable_now(r))
-                or (scope == "personal" and _row_unreadable_by_owner(r))
-            ):
-                return bool(
-                    can_grant_trusted
-                    and body_is_verbatim
-                    and (r["authority"] != "directive" or authority == "directive")
-                )
-            return False
-
-        deferred_retires: list[tuple[str, str]] = []
-        deferred_retire_ids: set[str] = set()
-        deferred_supersedes_id: str | None = None
-
-        norm_new_body = _norm_quote(clean_body)
-        body_pool = _load_similar_candidates(conn, task, space, scope, requester)
-
-        for existing_same in body_pool:
-            if _norm_quote(existing_same["body"]) != norm_new_body:
-                continue
-            if _row_newer_epoch(existing_same):
-                return {
-                    **dict(existing_same),
-                    "action": "kept_existing",
-                    "quote_verified": verified_msg is not None,
-                    "distinct_sessions": count_distinct_evidence_sessions(conn, existing_same["memory_id"]),
-                    "graduation_ready": False,
-                }
-            is_ineligible = (
-                _row_past_valid_until(existing_same)
-                or _row_pre_epoch(existing_same)
-                or not _row_labels_readable_now(existing_same)
-            )
-            if is_ineligible:
-                if _can_retire_ineligible(existing_same):
-                    r_status = "expired" if _row_past_valid_until(existing_same) else "superseded"
-                    deferred_retires.append((existing_same["memory_id"], r_status))
-                    deferred_retire_ids.add(existing_same["memory_id"])
-                    if r_status == "superseded" and deferred_supersedes_id is None:
-                        deferred_supersedes_id = existing_same["memory_id"]
-                    continue
-                return {
-                    **dict(existing_same),
-                    "action": "kept_existing",
-                    "quote_verified": verified_msg is not None,
-                    "distinct_sessions": count_distinct_evidence_sessions(conn, existing_same["memory_id"]),
-                    "graduation_ready": False,
-                }
-            if existing_same.get("untrusted") and not mem_untrusted:
-                if (
-                    not stale_task_epoch
-                    and existing_same["authority"] != "directive"
-                    and can_grant_trusted
-                    and body_is_verbatim
-                ):
-                    deferred_retires.append((existing_same["memory_id"], "superseded"))
-                    deferred_retire_ids.add(existing_same["memory_id"])
-                continue
-            if existing_same["authority"] == authority or existing_same["authority"] == "directive":
-                return _confirm_same_memory(
-                    conn,
-                    task,
-                    space,
-                    source_steer_id,
-                    requester,
-                    verified_msg,
-                    matched_verbatim,
-                    labels,
-                    eff_source_msg_id,
-                    existing_same,
-                )
-
-        if subj:
-            prior = _load_prior_on_subject(conn, task, space, scope, requester, subj)
-            if prior and prior["memory_id"] in deferred_retire_ids:
-                prior = None
-            if prior:
-                if _row_newer_epoch(prior):
-                    return {
-                        **dict(prior),
-                        "action": "kept_existing",
-                        "quote_verified": verified_msg is not None,
-                        "distinct_sessions": count_distinct_evidence_sessions(conn, prior["memory_id"]),
-                        "graduation_ready": False,
-                    }
-                prior_ineligible = (
-                    _row_past_valid_until(prior)
-                    or _row_pre_epoch(prior)
-                    or not _row_labels_readable_now(prior)
-                )
-                if prior_ineligible:
-                    if _can_retire_ineligible(prior):
-                        r_status = "expired" if _row_past_valid_until(prior) else "superseded"
-                        deferred_retires.append((prior["memory_id"], r_status))
-                        deferred_retire_ids.add(prior["memory_id"])
-                        if r_status == "superseded":
-                            deferred_supersedes_id = prior["memory_id"]
-                        prior = None
-                    else:
-                        return {
-                            **dict(prior),
-                            "action": "kept_existing",
-                            "quote_verified": verified_msg is not None,
-                            "distinct_sessions": count_distinct_evidence_sessions(conn, prior["memory_id"]),
-                            "graduation_ready": False,
-                        }
-            if prior:
-                new_sha = compute_memory_sha256(clean_title, clean_body)
-                same_body = prior["body_sha256"] == new_sha or _norm_quote(prior["body"]) == norm_new_body
-                if (
-                    same_body
-                    and not (prior.get("untrusted") and not mem_untrusted)
-                    and (prior["authority"] == authority or prior["authority"] == "directive")
-                ):
-                    return _confirm_prior_memory(
-                        conn,
-                        task,
-                        space,
-                        source_steer_id,
-                        requester,
-                        verified_msg,
-                        matched_verbatim,
-                        labels,
-                        eff_source_msg_id,
-                        prior,
-                    )
-                replacing_untrusted_squat = (
-                    not stale_task_epoch
-                    and bool(prior.get("untrusted"))
-                    and not mem_untrusted
-                    and prior["authority"] != "directive"
-                    and can_grant_trusted
-                    and body_is_verbatim
-                    and verified_msg is not None
-                )
-                can_supersede = (
-                    supersede_existing
-                    and can_grant_trusted
-                    and body_is_verbatim
-                    and verified_msg is not None
-                    and (verified_msg["created_at"] > prior["created_at"] or replacing_untrusted_squat)
-                    and (prior["authority"] != "directive" or authority == "directive")
-                )
-                if can_supersede:
-                    deferred_retires.append((prior["memory_id"], "superseded"))
-                    deferred_retire_ids.add(prior["memory_id"])
-                    deferred_supersedes_id = prior["memory_id"]
-                else:
-                    return {
-                        **dict(prior),
-                        "action": "kept_existing",
-                        "quote_verified": verified_msg is not None,
-                        "distinct_sessions": count_distinct_evidence_sessions(conn, prior["memory_id"]),
-                        "graduation_ready": False,
-                    }
-
-        applied_retire: set[str] = set()
-        for r_mid, r_status in deferred_retires:
-            if r_mid in applied_retire:
-                continue
-            applied_retire.add(r_mid)
-            conn.execute(
-                "update memory set status = %s, updated_at = now(), updated_by = %s where memory_id = %s",
-                (r_status, requester, r_mid),
-            )
-            conn.execute("delete from memory_embedding where memory_id = %s", (r_mid,))
-        superseded_id = deferred_supersedes_id
+        checks = RowChecks(
+            conn,
+            task,
+            space,
+            scope,
+            requester,
+            quote_min_epoch,
+            has_proof=can_grant_trusted and wording.is_verbatim,
+            authority=wording.authority,
+        )
+        existing = ReplaceExisting(
+            conn,
+            task,
+            space,
+            scope,
+            requester,
+            wording,
+            checks,
+            verified_msg=verified_msg,
+            matched_verbatim=matched_verbatim,
+            source_steer_id=source_steer_id,
+            source_message_id=eff_source_msg_id,
+            supersede_existing=supersede_existing,
+        )
+        kept = existing.run(subj)
+        if kept is not None:
+            return kept
+        superseded_id = existing.retirements.supersedes_id
 
     memory_id = new_id("mem")
     mem_space_id = space["space_id"] if scope == "session" else None
@@ -433,16 +268,16 @@ def create_or_reinforce_autonomous_memory(
             mem_epoch,
             task["task_id"],
             eff_source_msg_id,
-            labels,
-            clean_title,
-            clean_body,
+            wording.labels,
+            wording.title,
+            wording.body,
             requester,
-            mem_untrusted,
+            wording.untrusted,
             scope,
             requester,
             mem_thread,
             kind,
-            authority,
+            wording.authority,
             status,
             subj,
             kws,
@@ -457,21 +292,21 @@ def create_or_reinforce_autonomous_memory(
     add_memory_evidence(
         conn,
         memory_id=memory_id,
-        kind="quote" if (verified_msg is not None and body_is_verbatim) else "agent_note",
+        kind="quote" if (verified_msg is not None and wording.is_verbatim) else "agent_note",
         space_id=space["space_id"],
         message_id=eff_source_msg_id,
         task_id=task["task_id"],
         steer_id=source_steer_id,
         speaker_id=requester if verified_msg else None,
         quote=matched_verbatim if verified_msg else "",
-        label_ids=labels,
+        label_ids=wording.labels,
     )
     if (
         status == "active"
         and origin in ("agent", "extractor")
         and (scope == "personal" or superseded_id is not None)
     ):
-        _notify_memory_saved(conn, scope, requester, clean_title, labels, superseded_id, memory_id)
+        _notify_memory_saved(conn, scope, requester, wording.title, wording.labels, superseded_id, memory_id)
     return {
         **mem,
         "action": "superseded" if superseded_id else "created",
