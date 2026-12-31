@@ -6,7 +6,7 @@ from conclave_db import Database
 from fastapi import APIRouter, HTTPException
 
 from session_svc.approvals.stage_approval import NotifyReminderIn
-from session_svc.memory.applying_changes import apply_memory_change_in_tx
+from session_svc.memory.applying.applying import apply_memory_change_in_tx
 from session_svc.memory.change_decisions import notify_memory_change_stage
 from session_svc.memory.closing_changes import expire_memory_change_in_tx
 from session_svc.memory.embeddings.backfill import embed_pending_memories_with_db

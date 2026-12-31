@@ -11,7 +11,7 @@ from session_svc.approvals.stage_approval import (
     resolve_target_principals,
     window_over,
 )
-from session_svc.memory.applying_changes import apply_memory_change_in_tx
+from session_svc.memory.applying.applying import apply_memory_change_in_tx
 from session_svc.memory.change_stages import can_decide_memory_change_stage
 from session_svc.memory.closing_changes import expire_memory_change_in_tx
 from session_svc.memory.evidence_copies import _redact_snapshot
