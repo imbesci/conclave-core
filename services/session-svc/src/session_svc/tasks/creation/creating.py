@@ -24,10 +24,8 @@ def create_task_in_tx(conn, new: NewTask) -> dict:
     _insert_task(conn, task_id, new, place, definition["version"])
     record_starting_sources(conn, task_id, new, place)
     is_new_chat = place.parent_task_id is None and new.purpose == "chat"
-    return {
-        **_task(conn, task_id),
-        "auto_title": is_new_chat and _claim_room_title(conn, place.space_id),
-    }
+    auto_title = is_new_chat and _claim_room_title(conn, place.space_id)
+    return {**_task(conn, task_id), "auto_title": auto_title}
 
 
 def _agent_definition(conn, new: NewTask):
