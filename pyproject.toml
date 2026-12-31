@@ -31,7 +31,8 @@ dev = [
 [tool.pytest.ini_options]
 testpaths = ["packages", "services", "tests"]
 asyncio_mode = "auto"
-addopts = "-q"
+addopts = "-q --import-mode=importlib"
+pythonpath = ["."]
 
 [tool.ruff]
 line-length = 110

@@ -14,6 +14,8 @@ import psycopg
 import pytest
 from psycopg.rows import dict_row
 
+from tests.clean_database import CleanDatabase
+
 BASE = os.environ.get("CONCLAVE_TEST_PG", "postgresql://postgres@localhost:5432")
 DB = os.environ.get("CONCLAVE_TEST_DB", "conclave_core_test")
 assert re.fullmatch(r"conclave_core_test[a-z0-9_]*", DB), (
@@ -205,7 +207,7 @@ def settle() -> None:
 
 
 @pytest.fixture(scope="session")
-def apps():
+def _services():
     with psycopg.connect(f"{BASE}/postgres", autocommit=True) as conn:
         conn.execute(f"drop database if exists {DB} with (force)")
         conn.execute(f"create database {DB}")
@@ -235,11 +237,20 @@ def apps():
 
     os.environ["CONCLAVE_APP_DB_URL"] = url
     headers = {"Authorization": "Bearer test-token", "X-Conclave-Service": "tests"}
-    return {
+    clients = {
         "session": TestClient(session, headers=headers),
         "policy": TestClient(policy, headers=headers),
         "broker": TestClient(broker, headers=headers),
     }
+    return clients, CleanDatabase(url)
+
+
+@pytest.fixture(scope="module")
+def apps(_services):
+    """Core's three services. Every test file starts with a database that holds only what the migrations put there."""
+    clients, database = _services
+    database.restore()
+    return clients
 
 
 @pytest.fixture
@@ -247,7 +258,7 @@ def cf(apps) -> CoreFactory:
     return CoreFactory(apps)
 
 
-@pytest.fixture(scope="session")
+@pytest.fixture(scope="module")
 def db_sql(apps):
     def _run(query: str, *args: Any):
         with psycopg.connect(
