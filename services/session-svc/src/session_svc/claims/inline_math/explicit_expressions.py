@@ -1,8 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
-from dataclasses import dataclass, replace
-from decimal import Decimal
+from dataclasses import dataclass
 from itertools import pairwise
 from typing import Any
 
@@ -18,12 +17,11 @@ from session_svc.claims.inline_math.expressions import (
 )
 from session_svc.claims.inline_math.metric_match import _strategy_a_metric_compatible
 from session_svc.claims.inline_math.operands import Operand, Target, worked_calculation
-from session_svc.claims.rounding import _equals, _show
+from session_svc.claims.rounding import _equals, _show, as_fraction
 from session_svc.claims.subjects.names import names_in, owners_in
 from session_svc.claims.vocabulary import Claim
 
 _OPERATORS = {"−": "-", "×": "*"}
-_RATIO_DIVISORS = {"percent": Decimal(100), "bps": Decimal(10_000)}
 
 
 @dataclass(frozen=True, slots=True)
@@ -161,7 +159,7 @@ def _evaluate_expression(target: Target, expression: ExplicitExpression) -> dict
     first, second = expression.first, expression.second
     a, b = first.figure, second.figure
     if expression.op in ("*", "/"):
-        a, b = _as_fraction(a), _as_fraction(b)
+        a, b = as_fraction(a), as_fraction(b)
     written = f"a {expression.op} b"
     try:
         value = evaluate(written, {"a": a.value, "b": b.value})
@@ -177,12 +175,3 @@ def _evaluate_expression(target: Target, expression: ExplicitExpression) -> dict
     ):
         return None
     return worked_calculation(target, written, first, second, _show(value))
-
-
-def _as_fraction(figure: Figure) -> Figure:
-    divisor = _RATIO_DIVISORS.get(figure.kind)
-    if divisor is None:
-        return figure
-    return replace(
-        figure, value=figure.value / divisor, kind="amount", has_unit=False, step=figure.step / divisor
-    )

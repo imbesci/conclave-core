@@ -2,11 +2,24 @@ from __future__ import annotations
 
 import ast
 from collections.abc import Mapping, Sequence
+from dataclasses import replace
 from decimal import Decimal
 
 from session_svc.claims.code_check.syntax import _num_literal
 from session_svc.claims.evidence.figures import Figure, figures_in
 from session_svc.claims.evidence.headers import TableRowContext
+
+_RATIO_DIVISORS = {"percent": Decimal(100), "bps": Decimal(10_000)}
+
+
+def as_fraction(figure: Figure) -> Figure:
+    """The figure itself, or for a percentage or basis points the plain fraction it stands for."""
+    divisor = _RATIO_DIVISORS.get(figure.kind)
+    if divisor is None:
+        return figure
+    return replace(
+        figure, value=figure.value / divisor, kind="amount", has_unit=False, step=figure.step / divisor
+    )
 
 
 def _scale_const_exp(node: ast.AST) -> int | None:

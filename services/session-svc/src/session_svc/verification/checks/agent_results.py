@@ -9,7 +9,7 @@ from conclave_labels import label_set_readable
 from session_svc.claims.evidence.sources import run_sources
 from session_svc.claims.model import PASSING
 from session_svc.claims.ready_source.candidates import is_primary
-from session_svc.claims.rechecking import recheck
+from session_svc.claims.rechecking.verdict import recheck
 from session_svc.claims.splitting import split_claims
 from session_svc.claims.vocabulary import Finding
 from session_svc.spaces.epochs import epoch_info

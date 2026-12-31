@@ -5,7 +5,7 @@ from decimal import Decimal
 import pytest
 from conclave_contracts import EvidenceRef
 from session_svc.claims.arithmetic import BadFormula, evaluate
-from session_svc.claims.rechecking import recheck
+from session_svc.claims.rechecking.verdict import recheck
 from session_svc.claims.splitting import split_claims
 
 from tests.claims.rules.helpers import REVIEW, calc, said, src, verdict

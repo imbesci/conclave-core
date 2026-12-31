@@ -3,7 +3,7 @@ from __future__ import annotations
 from decimal import Decimal
 
 import pytest
-from session_svc.claims.rechecking import recheck
+from session_svc.claims.rechecking.verdict import recheck
 from session_svc.claims.splitting import split_claims
 
 from tests.claims.rules.helpers import calc, said, src, verdict, verdicts

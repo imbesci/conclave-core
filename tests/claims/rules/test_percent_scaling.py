@@ -5,7 +5,7 @@ import time
 from conclave_contracts import EvidenceRef
 from session_svc.claims.calculator_identities import identities_from_calculator
 from session_svc.claims.ready_source.preparing import ready
-from session_svc.claims.rechecking import recheck
+from session_svc.claims.rechecking.verdict import recheck
 from session_svc.claims.rule_check import check_by_rule
 from session_svc.claims.splitting import split_claims
 
@@ -363,7 +363,7 @@ def test_scope_paths_part_years_and_whitespace():
     from session_svc.claims.code_check.provenance import _sandbox_code_provenance_ok as sb_ok
     from session_svc.claims.evidence.figures import figures_in
     from session_svc.claims.ready_source.preparing import ready
-    from session_svc.claims.rechecking import recheck
+    from session_svc.claims.rechecking.verdict import recheck
     from session_svc.claims.rule_check import check_by_rule
     from session_svc.claims.splitting import split_claims
 
