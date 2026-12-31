@@ -14,8 +14,6 @@ from conclave_labels import label_set_readable
 from conclave_policy import viewer_permitted
 
 log = logging.getLogger("conclave.notifications")
-
-
 MAX_DECIDERS = 200
 
 

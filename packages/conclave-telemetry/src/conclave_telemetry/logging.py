@@ -11,11 +11,7 @@ from conclave_telemetry.log_context import _LOG_CONTEXT
 from conclave_telemetry.scrubbing import safe_error_summary, scrub_text, scrub_value
 
 _SERVICE_NAME: str = "conclave"
-
-
 _FACTORY_INSTALLED: bool = False
-
-
 _PREV_RECORD_FACTORY = logging.getLogRecordFactory()
 
 

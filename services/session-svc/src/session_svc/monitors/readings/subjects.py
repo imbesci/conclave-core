@@ -19,8 +19,6 @@ from session_svc.claims.evidence.tables import normalize
 from session_svc.monitors.rules.values import Typed
 
 Earlier = Literal["", "keep", "ask"]
-
-
 READABLE = ("store1", "docs", "room_files", "crm")
 
 

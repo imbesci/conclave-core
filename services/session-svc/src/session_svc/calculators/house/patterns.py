@@ -5,14 +5,8 @@ import re
 from session_svc.calculators.house.figures import MAX_CHECKED_TEXT, key
 
 _FENCE = re.compile(r"^(```|~~~).*?(?:^\1\s*$|\Z)", re.MULTILINE | re.DOTALL)
-
-
 _CODE = re.compile(r"`([^`\n]*)`")
-
-
 _LINK = re.compile(r"!?\[([^\[\]\n]{0,300})\]\([^()\n]{0,2000}\)")
-
-
 _ID = re.compile(r"\[[a-z]{1,20}[-_][\w:.#-]{1,120}\]", re.IGNORECASE)
 
 
@@ -47,8 +41,6 @@ _BOUND = re.compile(
 
 
 _YARDSTICK = r"(?:targets?|targeted|hurdles?|thresholds?|minimum|min|maximum|max|limits?|floor|cap|require[sd]?|requirement|benchmark|goal|covenants?|test level|peers?|market|industry|change|variance|difference|delta)"
-
-
 _YARDSTICK_NEAR = re.compile(rf"\b{_YARDSTICK}\b", re.IGNORECASE)
 
 

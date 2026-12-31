@@ -8,17 +8,9 @@ AgentsOrCoreCaller = require_caller_roles(
 
 
 MAX_INLINE_ARTIFACT_BYTES = 200_000
-
-
 MAX_CHART_DATA_ROWS = 200
-
-
 MAX_CHART_SERIES = 8
-
-
 MAX_AGENT_COMMENTS = 25
-
-
 VALID_INTERACTIVE_MODES = frozenset({"chart", "html", "svg", "mermaid", "markdown"})
 
 

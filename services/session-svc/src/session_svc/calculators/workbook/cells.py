@@ -18,11 +18,7 @@ from session_svc.calculators.formula.grammar import Failure, Node
 from session_svc.calculators.model.formats import format_value
 
 MAX_COPY_CELLS = 20_000
-
-
 MAX_COPY_COLUMNS = 400
-
-
 MAX_FORMULA = 8000
 
 
@@ -40,20 +36,10 @@ _DIRECT = {
 
 
 _LISTS = {"sum": "SUM", "avg": "AVERAGE", "min": "MIN", "max": "MAX"}
-
-
 _LEVEL = {"=": 1, "!=": 1, "<": 1, "<=": 1, ">": 1, ">=": 1, "+": 2, "-": 2, "*": 3, "/": 3, "^": 4}
-
-
 _ATOM = 9
-
-
 _MIN_DAY = grammar.MIN_DAY
-
-
 _MAX_DAY = grammar.MAX_DAY
-
-
 _MIN_DATE_MONTH = 1900 * 12 + 2
 
 

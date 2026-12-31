@@ -13,11 +13,7 @@ from session_svc.approvals.tool_approvals.defaults import TOOL_REQUIRED_PERMISSI
 from session_svc.platform_tools.task_access import is_alone
 
 _MAX_FOLDER_IMPORT_BYTES = 25 * 1024 * 1024
-
-
 ShortStr = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=120)]
-
-
 OptShort = Annotated[str, StringConstraints(strip_whitespace=True, max_length=120)]
 
 

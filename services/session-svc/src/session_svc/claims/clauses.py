@@ -8,8 +8,6 @@ from session_svc.claims.evidence.number_patterns import _RANGE_GAP_RE
 from session_svc.claims.vocabulary import _CLAUSE_SEP_RE, _DOMAIN_COMPOUNDS_RE, _EXCLUSIONS, _NEGATIONS
 
 _SENT_BREAK_RE = re.compile(r"[.!?]\s+")
-
-
 _SENT_STOP_RE = re.compile(r"[.!?](?=\s|$)")
 
 

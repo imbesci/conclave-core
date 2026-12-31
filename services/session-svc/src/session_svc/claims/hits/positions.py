@@ -8,8 +8,6 @@ from session_svc.claims.evidence.dates import DateMention
 from session_svc.claims.evidence.sources import Source
 
 _INDEX_MAX = Decimal("1e290")
-
-
 _WORD_ALPHA_RE = re.compile(r"[a-z]+")
 
 
@@ -91,8 +89,6 @@ _SHEET_ROW_SPAN_RE = re.compile(
 
 
 _SHEET_ROW_START_RE = re.compile(r"\brows?\s+(\d+)", re.IGNORECASE)
-
-
 _REF_ORD_RE = re.compile(r"#(\d+)$")
 
 

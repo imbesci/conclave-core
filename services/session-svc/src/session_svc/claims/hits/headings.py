@@ -12,14 +12,8 @@ _HEADING_BOLD_RE = re.compile(
 
 
 _HEADING_NUM_RE = re.compile(r"^(?:\d+(?:\.\d+)*[.)][ \t]+)([^\n|]{1,120})$")
-
-
 _HEADING_SETEXT_RE = re.compile(r"^(?:=+|-+)$")
-
-
 _PLAIN_TITLE_LINE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 &/'’().,:#–—-]{0,120}$")
-
-
 _TABLE_RULE_ROW_RE = re.compile(r"^\|?[ \t]*:?-{2,}:?[ \t]*(?:\|[ \t]*:?-{2,}:?[ \t]*)*\|?$")
 
 

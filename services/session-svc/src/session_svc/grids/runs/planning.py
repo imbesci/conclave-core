@@ -21,32 +21,14 @@ from session_svc.grids.runs.prompting import _open_columns, _prompt, _schema
 from session_svc.tasks.launches.queueing import enqueue_run
 
 log = logging.getLogger("conclave.grids")
-
-
 PURPOSE = "grid.row"
-
-
 ROLE = "extractor"
-
-
 TOOLS = ["room_files.search", "room_files.read"]
-
-
 QUESTIONS_PER_RUN = 12
-
-
 RUNS_AT_ONCE = 6
-
-
 RUNS_AHEAD = RUNS_AT_ONCE + 2
-
-
 RESTARTS = 1
-
-
 NOTIFY_FROM = 5
-
-
 STUCK_SECONDS = 180
 
 

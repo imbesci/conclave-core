@@ -16,11 +16,7 @@ from zoneinfo import ZoneInfo
 from conclave_labels import label_set_readable
 
 log = logging.getLogger("conclave.brief")
-
-
 MAX_LINES = 8
-
-
 LATE_HOURS = 4
 
 
@@ -50,8 +46,6 @@ class Reader:
 
 
 Section = Callable[[Any, Reader], list[Line]]
-
-
 _SECTIONS: dict[str, tuple[int, str, Section]] = {}
 
 

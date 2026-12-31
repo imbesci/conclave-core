@@ -35,8 +35,6 @@ def _visible_room_scenarios_for_task(
 
 
 MAX_LISTED = 50
-
-
 CITE_RUN = "Put the run_id in backticks beside each figure you take from this run, so that people can see how it was worked out."
 
 

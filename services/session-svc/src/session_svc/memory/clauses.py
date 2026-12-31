@@ -23,8 +23,6 @@ _FIRST_PERSON_SUBJ_RE = re.compile(
 
 
 _ATTRIB_VERB_RE = re.compile(r"(?i)\b(?:claims?|claimed|alleged|said|says|thinks?|thought|suggested)\b")
-
-
 _ATTRIB_TAIL_RE = re.compile(r"(?i)(?:\s+(?!and\b|but\b|or\b|yet\b|so\b)[a-z']+){0,5}\s*$")
 
 
@@ -33,11 +31,7 @@ def _normalize_apostrophes(text: str) -> str:
 
 
 _MAX_REMOVAL_CLAUSE_CHARS = 300
-
-
 _CLAUSE_DELIM_RE = re.compile(r"(?i)(?:[.!?;:\n—–]+|,\s*|\s+--\s+|\s+(?:and|but|then|so)\s+)")
-
-
 _GO_AHEAD_END_RE = re.compile(r"(?i)(?:^|\s)go\s+ahead$")
 
 

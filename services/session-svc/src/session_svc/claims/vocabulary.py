@@ -19,14 +19,8 @@ _DOWN = {"fell", "fall", "falls", "falling", "down", "decrease", "decreased", "d
 
 
 _BELOW = {"below", "under", "beneath", "maximum", "cap", "capped"}
-
-
 _ABOVE = {"above", "over", "exceeds", "exceeded", "exceeding", "minimum", "floor"}
-
-
 _GROSS = {"gross"}
-
-
 _NET = {"net"}
 
 
@@ -302,11 +296,7 @@ _REFERENCE_WORD_RE = re.compile(
 
 
 _AFTER_REF_RE = re.compile(r"[A-Za-z]|-[A-Za-z]")
-
-
 _ID_RE = re.compile(r"(?<![\w$€£¥.])[A-Za-z][A-Za-z0-9]*(?:[-_#:/][A-Za-z0-9]+)+(?:\.[a-z]{2,5})?\b")
-
-
 _URL_RE = re.compile(r"https?://\S+|(?<=\])\([^)\s]*\)")
 
 
@@ -318,11 +308,7 @@ _ABBREV_RE = re.compile(
 
 
 _QUOTED_RE = re.compile(r"“([^”\n]{8,600})”|\"([^\"\n]{8,600})\"")
-
-
 _BULLET_RE = re.compile(r"\s*(?:[-*+•]|\d{1,3}[.)])\s+(?:\[[ xX]\]\s+)?")
-
-
 _TABLE_RULE_RE = re.compile(r"^\s*\|?\s*:?-{2,}:?\s*(?:\|\s*:?-{2,}:?\s*)*\|?\s*$")
 
 

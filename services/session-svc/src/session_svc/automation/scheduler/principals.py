@@ -5,11 +5,7 @@ import re
 from conclave_service import require_caller_roles
 
 _ITEM_LINE_RE = re.compile(r"^\s*[-*•]\s+(.+?)\s*$")
-
-
 _LIST_PREFIX_RE = re.compile(r"^\s*(?:[-*•]|\d+[.)])\s+")
-
-
 _ID_REF_RE = re.compile(r"\(([a-z][a-z0-9_-]{2,40})\)", re.IGNORECASE)
 
 
@@ -38,14 +34,8 @@ _UNIT_MULT = {
 
 
 _MAX_EXTRACT_CHARS = 16_000
-
-
 _MAX_ITEMS = 100
-
-
 _MAX_NUMBERS = 100
-
-
 TriggerCaller = require_caller_roles("edge:conclave-edge-api", "core:conclave-core", "agents:conclave-agents")
 
 

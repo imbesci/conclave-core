@@ -23,38 +23,16 @@ from typing import Any
 from fastapi import HTTPException
 
 log = logging.getLogger(__name__)
-
-
 _SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9-]{1,47}$")
-
-
 _CONTROL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
-
-
 _WS_RUN_RE = re.compile(r"[\r\n\t]+")
-
-
 VALID_SCOPES = ("personal", "space", "group", "division", "global")
-
-
 PROMOTION_SCOPES = ("space", "group", "division", "global")
-
-
 VALID_STAGE_KINDS = ("role", "permission", "group", "user", "room_peer")
-
-
 MAX_TEST_CASES = 20
-
-
 MAX_LIBRARY_IN_CONTEXT = 20
-
-
 MAX_ROOM_IN_CONTEXT = 10
-
-
 MAX_CALCULATORS_IN_CONTEXT = MAX_LIBRARY_IN_CONTEXT + MAX_ROOM_IN_CONTEXT
-
-
 MAX_BATCH_RUNS = 50
 
 

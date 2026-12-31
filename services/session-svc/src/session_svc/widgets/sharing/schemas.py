@@ -7,11 +7,7 @@ from pydantic import BaseModel, Field, field_validator
 from session_svc.pages.schemas import ShareIn
 
 APPROVE_STAGE = {"kind": "permission", "id": "widgets.approve", "label": "Widget approver"}
-
-
 NOT_FOUND = "this isn't shared with you any more"
-
-
 OWN = "somebody else has to check your own widget"
 
 

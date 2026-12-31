@@ -16,41 +16,17 @@ from datetime import UTC, datetime
 from typing import Any
 
 log = logging.getLogger("conclave.session.live")
-
-
 MAX_DRAFT_CHARS = 131_072
-
-
 MAX_ACTIVITIES_PER_AGENT = 40
-
-
 MAX_TOTAL_ACTIVITIES = 200
-
-
 MAX_SUBAGENTS = 100
-
-
 ENDED = ("done", "failed", "cancelled")
-
-
 DRAFT_TTL_SECONDS = 3600.0
-
-
 CLOSED_TOMBSTONE_TTL_SECONDS = 120.0
-
-
 PRESENCE_TTL_SECONDS = 40.0
-
-
 TYPING_TTL_SECONDS = 6.0
-
-
 SWEEP_INTERVAL_SECONDS = 5.0
-
-
 NOTIFY_CHANNEL = "conclave_live"
-
-
 AUTH_EVICT_CHANNEL = "auth:evict"
 
 

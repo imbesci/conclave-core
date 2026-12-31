@@ -7,11 +7,7 @@ from __future__ import annotations
 import re
 
 _NAME_RE = re.compile(r"(?<![\w$€£¥.])[A-Z][\w&’'-]*")
-
-
 _POSSESSIVE_RE = re.compile(r"[’']s?$")
-
-
 _STARTS_RE = re.compile(r"(?:^|[.!?:|·\n•]|\s[-*])[\s\"“'(*]*$")
 
 
@@ -106,8 +102,6 @@ _DOWN_MOVES = frozenset(
 
 
 _MOVES = _UP_MOVES | _DOWN_MOVES | frozenset({"changed", "change"})
-
-
 _WORD_RE = re.compile(r"[a-z][a-z&-]*")
 
 

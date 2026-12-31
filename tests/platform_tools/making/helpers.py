@@ -11,8 +11,6 @@ from tests.calculators.scenarios.helpers import _simple_doc
 from tests.conftest import ok
 
 COPY, GRID, POST = "conclave.copy_to_room", "conclave.create_grid", "conclave.post_to_room"
-
-
 LAW = {"title": "Law", "question": "Which law governs it?"}
 
 

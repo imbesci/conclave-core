@@ -24,20 +24,10 @@ from fastapi import HTTPException
 from session_svc.governance.compliance.wall_crossings import expire_wall_crossings
 
 AGENT = "agent"
-
-
 BATCH = 50
-
-
 MAX_BATCHES = 6
-
-
 SECTIONS = 8
-
-
 Key = tuple[datetime, str, str]
-
-
 OLDEST_CHECKED = 2000
 
 

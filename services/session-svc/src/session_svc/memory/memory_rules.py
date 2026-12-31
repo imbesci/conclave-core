@@ -24,44 +24,18 @@ from __future__ import annotations
 import re
 
 VALID_SCOPES = ("session", "personal", "space", "division")
-
-
 VALID_KINDS = ("correction", "preference", "procedure", "decision", "fact", "reference")
-
-
 VALID_AUTHORITIES = ("directive", "data")
-
-
 VALID_STATUSES = ("candidate", "active", "superseded", "expired", "removed")
-
-
 REPETITION_GRADUATION_SESSIONS = 2
-
-
 CANDIDATE_EXPIRY_DAYS = 30
-
-
 SESSION_MEMORY_IDLE_DAYS = 14
-
-
 MAX_AGENT_REMOVALS_PER_RUN = 3
-
-
 MAX_STANDING_CORRECTIONS = 12
-
-
 MAX_ACTIVE_DIRECTIVES = 12
-
-
 MAX_ACTIVE_DIRECTIVES_PER_SCOPE = 4
-
-
 MAX_DIRECTORY_ITEMS = 30
-
-
 MAX_RECALLED_ITEMS = 6
-
-
 MIN_RECALL_RRF_SCORE = 0.008
 
 
@@ -89,8 +63,6 @@ _SECRET_PATTERNS = (
 
 
 _TOKEN_RE = re.compile(r"[a-z0-9]{2,}", re.IGNORECASE)
-
-
 _SUBJECT_KEY_RE = re.compile(r"[^a-z0-9._-]+")
 
 

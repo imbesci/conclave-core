@@ -19,41 +19,17 @@ from session_svc.grids.reading import MAX_COLUMNS, MAX_ROWS
 from session_svc.platform_tools.task_access import SERVER
 
 START, COPY = f"{SERVER}.start_session", f"{SERVER}.copy_to_room"
-
-
 GRID, POST = f"{SERVER}.create_grid", f"{SERVER}.post_to_room"
-
-
 DRAFT = f"{SERVER}.save_draft"
-
-
 MAX_EACH = 3
-
-
 MAX_TITLE, MAX_BRIEF, MAX_POST, MAX_INSTRUCTIONS = 120, 8000, 8000, 16_000
-
-
 MAX_START_FILES = 25
-
-
 NAMES_SHOWN = 6
-
-
 MAX_PATTERNS = 20
-
-
 NO_ROOM = "none of this person's open rooms has that name or link"
-
-
 NOT_THERE = "this includes information that this person can't take into a session of their own"
-
-
 NOT_TO_KEEP = "this includes information that this person can't keep in a draft of their own"
-
-
 NOT_FOR_ALL = "this includes information that not everyone in that room may see"
-
-
 JOINED = "somebody joined that room after this was confirmed, so ask the person again"
 
 
@@ -63,8 +39,6 @@ def one_line(value: Any) -> Any:
 
 
 OneLine = Annotated[str, BeforeValidator(one_line), StringConstraints(min_length=1, max_length=MAX_TITLE)]
-
-
 Named = Annotated[str, StringConstraints(strip_whitespace=True, max_length=300)]
 
 

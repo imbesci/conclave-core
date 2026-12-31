@@ -8,11 +8,7 @@ from session_svc.monitors.rules.units import NUMERIC, Kind, ValueProblem
 from session_svc.monitors.rules.values import Typed, parse_value, show
 
 LEVELS = ("below", "above", "crosses")
-
-
 TYPES = (*LEVELS, "change", "becomes", "any_change", "new_document")
-
-
 DEFAULT_MARGIN = Decimal("0.02")
 
 

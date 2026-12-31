@@ -1,8 +1,6 @@
 from __future__ import annotations
 
 TRUSTED_READ_SERVERS_CHAT = ("memory", "history", "prompt", "steer")
-
-
 TRUSTED_READ_SERVERS_STRICT = ("memory", "prompt")
 
 

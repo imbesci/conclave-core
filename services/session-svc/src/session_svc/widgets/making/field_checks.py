@@ -5,17 +5,9 @@ from datetime import date
 from session_svc.widgets.spec import FIELDS, KINDS, WidgetQuery
 
 MAX_DRAFTS = 12
-
-
 MOST_BARS = 12
-
-
 NUMBERS = {f["field"] for f in FIELDS if f["type"] == "number"}
-
-
 NAMES = {f["field"]: f["label"] for f in FIELDS}
-
-
 KIND_NAMES = {k["kind"]: k["label"] for k in KINDS}
 
 

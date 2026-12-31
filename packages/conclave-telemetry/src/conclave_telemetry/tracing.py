@@ -40,26 +40,12 @@ from conclave_telemetry.providers import ConclaveTracerProvider, XRayCompatibleI
 from conclave_telemetry.spans import _ConclaveTraceparentPropagator
 
 _INIT_LOCK = threading.Lock()
-
-
 _PROVIDER: TracerProvider | None = None
-
-
 _OTLP_ATTACHED = False
-
-
 _HTTPX_INSTRUMENTED = False
-
-
 _PSYCOPG_INSTRUMENTED = False
-
-
 _BOTOCORE_INSTRUMENTED = False
-
-
 _ATEXIT_REGISTERED = False
-
-
 _log = logging.getLogger("conclave.telemetry")
 
 

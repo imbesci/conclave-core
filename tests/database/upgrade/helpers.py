@@ -11,8 +11,6 @@ import psycopg
 from psycopg.rows import dict_row
 
 BASE = os.environ.get("CONCLAVE_TEST_PG", "postgresql://postgres@localhost:5432")
-
-
 DB = "conclave_core_test_upgrade"
 
 
@@ -27,11 +25,7 @@ GONE = (
 
 
 NEW = ("encrypted_secret", "run_wake", "replay_guard", "ephemeral_token", "principal_barrier")
-
-
 READERS = ("notifications", "monitors", "verification", "launch-outcomes")
-
-
 BUS: dict = {}
 
 

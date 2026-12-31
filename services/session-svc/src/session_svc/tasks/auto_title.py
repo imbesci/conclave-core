@@ -5,8 +5,6 @@ import re
 from fastapi import HTTPException
 
 _AUTO_TITLE_THINK_CLOSED_RE = re.compile(r"<think>[\s\S]*?</think>", re.IGNORECASE)
-
-
 _AUTO_TITLE_THINK_UNCLOSED_RE = re.compile(r"<think>[\s\S]*$", re.IGNORECASE)
 
 
@@ -16,8 +14,6 @@ _AUTO_TITLE_CTRL_RE = re.compile(
 
 
 _AUTO_TITLE_MD_LEAD_RE = re.compile(r"^(?:#+\s+|[-*•]\s+)")
-
-
 _AUTO_TITLE_PREFIX_RE = re.compile(r"^(?:(?:session\s+)?title|name)\s*:\s*", re.IGNORECASE)
 
 
@@ -39,8 +35,6 @@ _AUTO_TITLE_GENERIC = frozenset(
 
 
 _AUTO_TITLE_TRAIL_PERIOD_RE = re.compile(r"(?<![A-Za-z]\.[A-Za-z])\.+$")
-
-
 _AUTO_TITLE_ALNUM_RE = re.compile(r"[^\W_]", re.UNICODE)
 
 

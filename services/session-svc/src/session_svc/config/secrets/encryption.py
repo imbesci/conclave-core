@@ -10,11 +10,7 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from fastapi import HTTPException
 
 _EPHEMERAL_DEV_SECRET_KEY: bytes | None = None
-
-
 _AGENTS_WORKER_OR_CORE = require_caller_roles("agents:conclave-agents-worker", "core:conclave-core")
-
-
 _SUPPORTED_SECRET_PROVIDERS = frozenset({"openrouter"})
 
 

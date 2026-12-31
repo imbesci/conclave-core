@@ -97,8 +97,6 @@ class OpenRouterMemoryEmbedder:
 
 
 _LOCAL_ONNX_LOCK = threading.Lock()
-
-
 _LOCAL_ONNX_CACHE: dict[str, Any] = {}
 
 

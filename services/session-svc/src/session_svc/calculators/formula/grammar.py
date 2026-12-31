@@ -23,23 +23,11 @@ import re
 from dataclasses import dataclass
 
 MAX_CHARS = 600
-
-
 MAX_NODES = 240
-
-
 MAX_DEPTH = 24
-
-
 MAX_STEPS = 400_000
-
-
 EPOCH = dt.date(1899, 12, 30)
-
-
 MIN_DAY, MAX_DAY = 61, 109_574
-
-
 Node = tuple
 
 
@@ -76,11 +64,7 @@ _TIDY = str.maketrans(
 
 
 _SAME_OP = {"**": "^", "==": "=", "<>": "!="}
-
-
 _COMPARE = {"=", "!=", "<", "<=", ">", ">="}
-
-
 KEYWORDS = {"and", "or", "not", "true", "false", "if", "prev", "period", "periods"}
 
 
@@ -96,8 +80,6 @@ FUNCTIONS: dict[str, tuple[int, int]] = {
 
 
 FLEXIBLE = {"sum", "avg", "min", "max"}
-
-
 WHOLE = {"npv", "irr", "xirr", "at", "first", "last"}
 
 

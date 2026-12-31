@@ -9,8 +9,6 @@ from typing import Any
 from fastapi import HTTPException
 
 _UUID_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
-
-
 log = logging.getLogger("conclave.scim")
 
 

@@ -31,11 +31,7 @@ _RATIO_RE = re.compile(
 
 
 _FROM_RE = re.compile(r"\b(?:from|between)\s*$", re.IGNORECASE)
-
-
 _RANGE_GAP_RE = re.compile(r"\s*(?:-|–|—|−|to|and)\s*", re.IGNORECASE)
-
-
 _SCALE_TOKEN = r"thousands?|'?000s?|millions?|billions?|trillions?|mm|mn|bn|tn|[kmbt]"
 
 
@@ -81,14 +77,8 @@ _HEADER_MINOR_RE = re.compile(
 
 
 _LABEL_END_CUR_RE = re.compile(rf"(?:,\s*|\bin\s+)(?P<cur>{_CURRENCY_NAMED})\s*$", re.IGNORECASE)
-
-
 _CURRENCY_RE = re.compile(_CURRENCY)
-
-
 _HEADER_BREAK_RE = re.compile(r"[();:|\t\n]|\.\s+(?=[A-Z])")
-
-
 _LOSS_DELIM_RE = re.compile(r"(?:^|[|\t:=,;—–/\n])\s*$")
 
 

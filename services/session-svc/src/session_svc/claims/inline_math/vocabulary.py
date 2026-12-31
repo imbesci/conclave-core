@@ -6,8 +6,6 @@ from session_svc.claims.excerpts import _stem
 from session_svc.claims.vocabulary import _DOWN, _UP
 
 _INLINE_UP = _UP - {"profit", "growth"}
-
-
 _INLINE_DOWN = _DOWN - {"loss", "losses", "lost"}
 
 

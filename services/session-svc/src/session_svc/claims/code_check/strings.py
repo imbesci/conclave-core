@@ -34,8 +34,6 @@ def _str_has_suspicious_digits(text: str) -> bool:
 
 
 _SANDBOX_MAX_STEPS = 10_000
-
-
 _SQL_COMMENT_RE = re.compile(r"--[^\n]*|/\*.*?\*/", re.DOTALL)
 
 

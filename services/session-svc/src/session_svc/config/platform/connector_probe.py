@@ -9,11 +9,7 @@ from urllib.parse import urlparse, urlunparse
 import httpx
 
 _MAX_PROBE_BODY_BYTES = 262_144
-
-
 _MAX_CATALOG_TOOLS = 500
-
-
 _MAX_CATALOG_PAGES = 50
 
 

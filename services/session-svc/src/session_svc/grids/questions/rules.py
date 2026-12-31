@@ -14,8 +14,6 @@ from pydantic import BaseModel, Field, StringConstraints, model_validator
 from session_svc.grids.questions.dates import parse_answer
 
 AnswerType = Literal["text", "number", "date", "yes_no", "choice", "list"]
-
-
 Short = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=80)]
 
 

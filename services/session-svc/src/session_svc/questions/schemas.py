@@ -8,17 +8,9 @@ from pydantic import BaseModel, Field
 from session_svc.questions.limits import MAX_TEXT
 
 FEATURE = "agent_questions"
-
-
 MAX_CARDS = 3
-
-
 WAIT = timedelta(days=3)
-
-
 MAX_SPEC_BYTES = 60_000
-
-
 OFF = "Agent questions are turned off, so the agent goes on without an answer."
 
 

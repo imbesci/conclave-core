@@ -93,8 +93,6 @@ class PromotionDecisionIn(BaseModel):
 
 
 PromotionCancelIn = CancelRequestIn
-
-
 PromotionNotifyIn = NotifyReminderIn
 
 

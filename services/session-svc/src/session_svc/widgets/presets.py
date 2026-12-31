@@ -5,17 +5,9 @@ from typing import Any
 from session_svc.widgets.spec import _measure
 
 EXPOSURE = _measure("total_exposure", "sum", "exposure")
-
-
 LIMIT = _measure("total_limit", "sum", "limit")
-
-
 NOTIONAL = _measure("total_notional", "sum", "notional")
-
-
 PNL = _measure("total_pnl", "sum", "pnl")
-
-
 USED = {"name": "used", "numerator": "total_exposure", "denominator": "total_limit"}
 
 

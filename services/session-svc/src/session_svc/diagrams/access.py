@@ -19,11 +19,7 @@ AgentsOrCoreCaller = require_caller_roles(
 
 
 DIAGRAM_KIND = "diagram"
-
-
 DIAGRAM_MIME = "application/vnd.conclave.diagram+json"
-
-
 MAX_DIAGRAM_BYTES = 1_500_000
 
 

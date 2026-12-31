@@ -12,38 +12,16 @@ from __future__ import annotations
 import re
 
 MAX_ELEMENTS = 2000
-
-
 MAX_LIVE_TOMBSTONES = 500
-
-
 MAX_NODES_PER_OP = 250
-
-
 MAX_EDGES_PER_OP = 400
-
-
 MAX_TEXT_LEN = 8000
-
-
 MAX_TITLE_LEN = 160
-
-
 MAX_DESC_LEN = 1000
-
-
 MAX_FREEDRAW_POINTS = 10_000
-
-
 MAX_PAYLOAD_BYTES = 2_000_000
-
-
 MAX_VERSION_JUMP_EXISTING = 200
-
-
 MAX_VERSION_NEW = 10_000
-
-
 VALID_NODE_TYPES = frozenset({"rectangle", "ellipse", "diamond", "text", "frame"})
 
 
@@ -53,8 +31,6 @@ VALID_ELEMENT_TYPES = frozenset(
 
 
 VALID_FILL_STYLES = frozenset({"solid", "hachure", "cross-hatch"})
-
-
 VALID_STROKE_STYLES = frozenset({"solid", "dashed", "dotted"})
 
 
@@ -64,11 +40,7 @@ VALID_ARROWHEADS = frozenset(
 
 
 VALID_LAYOUTS = frozenset({"lr", "tb", "grid", "none"})
-
-
 VALID_TEXT_ALIGNS = frozenset({"left", "center", "right"})
-
-
 VALID_VERTICAL_ALIGNS = frozenset({"top", "middle", "bottom"})
 
 
@@ -95,20 +67,10 @@ COLOR_PALETTE: dict[str, tuple[str, str]] = {
 
 
 _HEX_COLOR_RE = re.compile(r"^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{4}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$")
-
-
 _SAFE_ID_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,80}$")
-
-
 _SAFE_INDEX_RE = re.compile(r"^[A-Za-z0-9]{1,64}$")
-
-
 _SAFE_REL_LINK_RE = re.compile(r"^/[A-Za-z0-9._~/?#=&%-]{0,512}$")
-
-
 _B62 = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
-
-
 DEFAULT_FONT_FAMILY = 5
 
 

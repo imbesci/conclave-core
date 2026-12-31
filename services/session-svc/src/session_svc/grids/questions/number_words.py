@@ -39,8 +39,6 @@ _TENS = {
 
 
 _WORD = "|".join([*sorted(_ONES, key=len, reverse=True), *_TENS, "hundred"])
-
-
 _NUMBER_WORDS = re.compile(rf"\b(?:{_WORD})(?:(?:[\s-]+|\s+and\s+)(?:{_WORD}))*\b", re.IGNORECASE)
 
 

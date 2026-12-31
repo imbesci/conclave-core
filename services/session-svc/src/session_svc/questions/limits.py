@@ -38,29 +38,13 @@ KINDS = (
 
 
 OPTION_LIMITS = {"pick_one": (2, 8), "pick_several": (2, 12), "rank": (2, 8), "compare": (2, 4)}
-
-
 MAX_POINTS = 8
-
-
 MAX_ASSUMPTIONS = 10
-
-
 QUESTIONNAIRE_LIMITS = (2, 8)
-
-
 SHORT_TEXT, LONG_TEXT, MAX_TEXT = 200, 4000, 5000
-
-
 MAX_OTHER = 1000
-
-
 MAX_DECIMALS = 6
-
-
 MAX_NUMBER = Decimal(10) ** 15
-
-
 MAX_PROBLEMS = 8
 
 

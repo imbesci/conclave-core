@@ -5,17 +5,9 @@ import hashlib
 from typing import Any
 
 MAX_DIFF_LINES = 1_500
-
-
 MAX_DIFF_CHARS = 160_000
-
-
 MAX_DIFF_CHUNKS = 200
-
-
 MAX_DIFF_HUNKS = 120
-
-
 CONTEXT_LINES = 2
 
 

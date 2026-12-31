@@ -124,8 +124,6 @@ _PLAIN_SHEET_WORDS = (
 
 
 _UNDOTTED_RE = re.compile(r"\b([A-Z])\.([A-Z])\b\.?")
-
-
 _CURRENCY_SIGNS = {"usd": "$", "eur": "€", "gbp": "£"}
 
 

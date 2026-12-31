@@ -9,23 +9,11 @@ from urllib.parse import urlparse
 from conclave_service import require_caller_roles
 
 log = logging.getLogger("conclave.chat")
-
-
 ChatAdapter = require_caller_roles("edge:conclave-chat-adapter", "core:conclave-core")
-
-
 Provider = Literal["teams"]
-
-
 NAMES = {"teams": "Teams"}
-
-
 LINK_MINUTES = 10
-
-
 MAX_TRIES = 5
-
-
 MAX_ASK = 4000
 
 

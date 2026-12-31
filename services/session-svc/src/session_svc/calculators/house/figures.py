@@ -19,23 +19,11 @@ from fastapi import HTTPException
 from session_svc.calculators.library import test_cases, text_cleaning
 
 log = logging.getLogger(__name__)
-
-
 MAX_FIGURES = 10
-
-
 MAX_SHOWN_RUNS = 12
-
-
 MAX_CITED_RUNS = 40
-
-
 MAX_CHECKED_TEXT = 60_000
-
-
 MAX_SENTENCE = 1_500
-
-
 _FIGURE_DROP = re.compile(r"[^\w %/&().,'+-]+")
 
 

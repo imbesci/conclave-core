@@ -8,8 +8,6 @@ from pydantic import BaseModel, Field
 from session_svc.tasks.creation.attached_files import MAX_ATTACHED_ARTIFACTS
 
 _AGENTS_WORKER_OR_CORE = require_caller_roles("agents:conclave-agents-worker", "core:conclave-core")
-
-
 _AGENTS = require_caller_roles("agents:conclave-agents-worker", "agents:conclave-agents-api")
 
 

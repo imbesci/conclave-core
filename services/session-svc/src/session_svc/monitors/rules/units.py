@@ -13,8 +13,6 @@ from datetime import date
 from typing import Literal
 
 Kind = Literal["percent", "multiple", "amount", "number", "rating", "date", "text"]
-
-
 NUMERIC = ("percent", "multiple", "amount", "number")
 
 
@@ -59,11 +57,7 @@ _CURRENCIES = {
 
 
 _CODES = ("USD", "EUR", "GBP", "JPY", "CHF", "CAD", "AUD", "SEK", "NOK", "DKK", "SGD", "HKD", "NZD")
-
-
 _DOLLAR_PREFIXES = "|".join(re.escape(k) for k in sorted(_CURRENCIES, key=len, reverse=True) if len(k) > 1)
-
-
 _SYMBOL = {"USD": "$", "EUR": "€", "GBP": "£", "JPY": "¥"}
 
 
@@ -74,14 +68,8 @@ _SCALE_WORDS = {
 
 
 _PERCENT_WORDS = ("%", "percent", "per cent", "pct", "percentage", "percentage points")
-
-
 _MULTIPLE_WORDS = ("x", "multiple", "times", "turns")
-
-
 _MONTH_NAMES = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
-
-
 _MONTHS = {name.casefold(): i for i, name in enumerate(_MONTH_NAMES, 1)}
 
 

@@ -14,44 +14,18 @@ from typing import Any, Literal
 from session_svc.config.platform_settings import latest_platform_config
 
 log = logging.getLogger("conclave.verification")
-
-
 Mode = Literal["off", "on", "required"]
-
-
 MODES: tuple[Mode, ...] = ("off", "on", "required")
-
-
 PURPOSE = "verify.message"
-
-
 ANSWER_CHECKS = "verification.answers"
-
-
 MAX_FOR_AGENT = 60
-
-
 AGENT_BATCH_SIZE = 8
-
-
 AGENT_BATCH_BUDGET_MS = 90_000
-
-
 AGENT_MINUTES = 6
-
-
 QUEUED_MINUTES = 20
-
-
 MAX_CHECK_MINUTES = 30
-
-
 MAX_INLINE_CHECKS_PER_TICK = 15
-
-
 _BATCH_FAILED_NOTE = "This verification batch stopped before finishing. Try again."
-
-
 _TOO_LONG = "The check took too long and was stopped. Try again."
 
 
@@ -66,8 +40,6 @@ def has_failed_batches(conn, check_id: str) -> bool:
 
 
 RULE_BUDGET_SECONDS = 5.0
-
-
 _STRUCTURED = {"sql_row", "sql_aggregate", "crm_note"}
 
 

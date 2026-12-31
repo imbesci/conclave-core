@@ -9,11 +9,7 @@ from typing import Any
 from urllib.parse import urlparse
 
 log = logging.getLogger("conclave.audit")
-
-
 GENESIS_HASH = "sha256:" + ("0" * 64)
-
-
 AUDIT_LOCK_KEY = 88421077
 
 

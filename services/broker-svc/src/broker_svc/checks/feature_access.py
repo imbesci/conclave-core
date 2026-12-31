@@ -1,8 +1,6 @@
 from __future__ import annotations
 
 _SCOPE_RANK = {"global": 0, "division": 1, "group": 2, "space": 3, "user": 4}
-
-
 _SANDBOX_PYTHON_TOOLS = frozenset({"sandbox.python", "sandbox.exec", "sandbox.job_status"})
 
 

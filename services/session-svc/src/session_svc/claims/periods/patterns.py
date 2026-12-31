@@ -268,8 +268,6 @@ _ANNUAL_WEEKS_PREFIX_RE = re.compile(
 
 
 _ANNUAL_DAYS_PREFIX_RE = re.compile(r"\b(?:365|366)\s*(?:\(\s*(?:365|366)\s*\)\s*)?$", re.IGNORECASE)
-
-
 _PERIOD_ENDING_RE = re.compile(r"\bperiods?\s+(?:ended|ending|through|to)\b", re.IGNORECASE)
 
 

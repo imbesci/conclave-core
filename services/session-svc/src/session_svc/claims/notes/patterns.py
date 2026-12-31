@@ -57,8 +57,6 @@ _SHORT_LABEL_VERB_RE = re.compile(
 
 
 _CLEAN_METRIC_FIG = r"[$€£¥+\-−]?\d[\d,.]*(?:\s*(?:%|bps|x|[kmbt]n?|million|billion|thousand))?"
-
-
 _CLEAN_METRIC_PER = r"(?:FY|CY|Q[1-4]|H[12])?\s*(?:19|20)\d{2}"
 
 

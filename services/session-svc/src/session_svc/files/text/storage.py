@@ -8,26 +8,12 @@ from pydantic import BaseModel, Field
 from session_svc.automation.events.emitting import emit
 
 MAX_FILE_BYTES = 128 * 1024 * 1024
-
-
 MAX_PAGES = 20_000
-
-
 MAX_INLINE_SECTIONS = 2_000
-
-
 MAX_SECTIONS = 60_000
-
-
 MAX_SECTION_CHARS = 8_000
-
-
 MAX_ATTEMPTS = 3
-
-
 STALE_SECONDS = 180
-
-
 TextState = Literal["waiting", "reading", "ready", "no_text", "failed"]
 
 

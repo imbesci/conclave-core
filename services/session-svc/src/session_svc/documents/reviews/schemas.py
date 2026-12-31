@@ -9,26 +9,12 @@ from session_svc.documents.artifacts.render_modes import MAX_INLINE_ARTIFACT_BYT
 from session_svc.files.stored_files import StoredFile
 
 log = logging.getLogger("conclave.reviews")
-
-
 PURPOSE = "review.apply"
-
-
 TEXT_MODES = VALID_INTERACTIVE_MODES | {"text", "csv", "json"}
-
-
 OFFICE_MODES = frozenset({"docx", "xlsx", "pptx"})
-
-
 MAX_PROMPT_CHARS = 200_000
-
-
 LEASE_SECONDS = 120
-
-
 MAX_ATTEMPTS = 3
-
-
 ACTIVE = ("running", "ready", "applying")
 
 

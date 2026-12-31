@@ -3,17 +3,9 @@ from __future__ import annotations
 import logging
 
 log = logging.getLogger("conclave.events")
-
-
 RETENTION_DAYS = 30
-
-
 MAX_EVENT_ATTEMPTS = 4
-
-
 RETRY_AFTER_SECONDS = (10, 60, 300)
-
-
 EXTERNAL_KINDS = {"data.changed", "document.added", "document.changed"}
 
 

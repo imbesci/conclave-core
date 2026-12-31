@@ -8,11 +8,7 @@ import re2
 from session_svc.governance.content_guard.normalizing import _HOMOGLYPH_TABLE
 
 _DASH_HOMOGLYPHS = frozenset({"\u2010", "\u2011", "\u2012", "\u2013", "\u2014", "\u2212"})
-
-
 _PATTERN_HOMOGLYPH_TABLE = {k: v for k, v in _HOMOGLYPH_TABLE.items() if chr(k) not in _DASH_HOMOGLYPHS}
-
-
 _REGEX_META_CHARS = frozenset(r"()[]{}.*+?^$|\-")
 
 

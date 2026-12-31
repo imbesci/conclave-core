@@ -8,11 +8,7 @@ import re2
 from fastapi import HTTPException
 
 _RE2_UNICODE_SPACE = r"\t\n\x0b\x0c\r \x1c-\x1f\x{0085}\p{Z}"
-
-
 _RE2_UNICODE_WORD = r"\p{L}\p{M}\p{N}_"
-
-
 _RE2_EMPTY_BOUND_RE = re.compile(r"^\{,\d+\}")
 
 

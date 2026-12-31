@@ -9,12 +9,6 @@ from __future__ import annotations
 from typing import Literal
 
 Verdict = Literal["supported", "calculated", "partial", "unsupported", "unchecked"]
-
-
 PASSING: frozenset[str] = frozenset({"supported", "calculated"})
-
-
 MAX_CLAIMS = 200
-
-
 MAX_CLAIM_CHARS = 800

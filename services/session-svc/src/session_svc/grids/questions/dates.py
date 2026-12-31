@@ -9,8 +9,6 @@ from session_svc.grids.questions.currencies import _DISPLAY_CUR_PREFIX_RE
 from session_svc.grids.questions.numbers import _parse_number
 
 MAX_LIST_ITEMS = 40
-
-
 MAX_TEXT = 2_000
 
 

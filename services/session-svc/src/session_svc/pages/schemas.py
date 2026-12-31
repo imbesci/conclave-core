@@ -11,29 +11,13 @@ AgentsOrCoreCaller = require_caller_roles(
 
 
 FEATURE = "pages"
-
-
 STORE_FEATURE = "pages.store"
-
-
 LIBRARIES_FEATURE = "pages.libraries"
-
-
 SAVED_STAYS = "something people saved on this page may not leave its session; remove it from the page first"
-
-
 MAX_HTML_BYTES = 2_000_000
-
-
 MAX_VERSIONS = 200
-
-
 TICKET_SECONDS = 120
-
-
 APPROVE_STAGE = {"kind": "permission", "id": "pages.approve", "label": "Page approver"}
-
-
 NOT_FOUND = "page not found"
 
 

@@ -46,11 +46,7 @@ CONFIRM_TOOLS: set[str] = {
 
 
 FOR_THE_PERSON: set[str] = set(CONFIRM_TOOLS) | {"conclave.save_draft"}
-
-
 KEPT = ("confirm", "plan", "elsewhere", "content_labels", "content_rooms")
-
-
 CONFIRMATION = {"policy_id": None, "name": "Your confirmation", "owner_tier": "platform"}
 
 

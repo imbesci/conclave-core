@@ -19,26 +19,12 @@ AgentsCaller = require_caller_roles(
 
 
 RECLAIM_SECONDS = 120
-
-
 MAX_ATTEMPTS = 3
-
-
 START_WINDOW_SECONDS = 24 * 3600
-
-
 MAX_START_DELAY_SECONDS = 300
-
-
 MAX_HANDLE_ATTEMPTS = events_settings.MAX_EVENT_ATTEMPTS
-
-
 MAX_SCHEMA_BYTES = 40_000
-
-
 MAX_RESULT_BYTES = 400_000
-
-
 _CLAIM_LOCK_KEY = zlib.crc32(b"conclave.launches.claim")
 
 

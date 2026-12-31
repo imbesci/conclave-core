@@ -24,50 +24,20 @@ import threading
 import time
 
 log = logging.getLogger("conclave.memory_embedder")
-
-
 DEFAULT_OPENROUTER_EMBED_MODEL = "openai/text-embedding-3-small"
-
-
 DEFAULT_OPENROUTER_EMBED_DIMS = 512
-
-
 DEFAULT_LOCAL_ONNX_MODEL = "BAAI/bge-small-en-v1.5"
-
-
 DEFAULT_LOCAL_ONNX_DIMS = 384
-
-
 OPENROUTER_EMBEDDINGS_URL = "https://openrouter.ai/api/v1/embeddings"
-
-
 MAX_EMBED_TEXT_CHARS = 8_000
-
-
 QUERY_EMBED_TIMEOUT_SECONDS = 2.5
-
-
 BATCH_EMBED_TIMEOUT_SECONDS = 6.0
-
-
 _CIRCUIT_LOCK = threading.Lock()
-
-
 _CIRCUIT_CONSECUTIVE_FAILURES = 0
-
-
 _CIRCUIT_OPEN_UNTIL = 0.0
-
-
 _CIRCUIT_THRESHOLD = 3
-
-
 _CIRCUIT_COOLDOWN_SECONDS = 60.0
-
-
 _BACKOFF_LOCK = threading.Lock()
-
-
 _EMBED_BACKOFF: dict[tuple[str, str], tuple[int, float]] = {}
 
 

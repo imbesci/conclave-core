@@ -6,8 +6,6 @@ from collections.abc import Callable
 from session_svc.calculators.formula.numbers import _date_value, _divide, _fail, _finite, _signs
 
 _NO_RATE = "no rate makes these cash flows balance"
-
-
 _MANY_RATES = "more than one rate makes these cash flows balance, so none of them is the return"
 
 
@@ -47,14 +45,8 @@ def _solve(f: Callable[[float], float], grid: list[float], unique: bool) -> floa
 
 
 _MIN_LOG_RATE = -math.log(100.0)
-
-
 _MAX_LOG_RATE = math.log(10_000.0)
-
-
 _FACTORS = [10.0 ** (-4.0 + 6.0 * i / 400) for i in range(401)]
-
-
 _LOG_RATES = [_MIN_LOG_RATE + (_MAX_LOG_RATE - _MIN_LOG_RATE) * i / 400 for i in range(401)]
 
 

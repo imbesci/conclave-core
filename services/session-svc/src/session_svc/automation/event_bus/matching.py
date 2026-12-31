@@ -11,35 +11,15 @@ from typing import Any
 from conclave_service import require_caller_roles
 
 log = logging.getLogger("conclave.event_bus")
-
-
 _SOURCE_ID_RE = re.compile(r"^[a-z][a-z0-9_-]{1,47}$")
-
-
 _HEADER_NAME_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
-
-
 _EVENT_TYPE_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{1,95}$")
-
-
 _RESERVED_INTERNAL_PREFIXES = ("room.", "approval.", "workflow.", "data.", "document.")
-
-
 _EMIT_CALLER = require_caller_roles("agents:conclave-agents-worker", "core:conclave-core")
-
-
 MAX_WEBHOOK_BYTES = 262_144
-
-
 MAX_CHAIN_DEPTH = 3
-
-
 MAX_LAUNCH_ATTEMPTS = 20
-
-
 MAX_LAUNCH_DELAY_SECONDS = 900
-
-
 MAX_TIMESTAMP_SKEW_SECONDS = 300
 
 

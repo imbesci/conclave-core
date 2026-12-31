@@ -21,23 +21,11 @@ SandboxOrAgentsOrCoreCaller = require_caller_roles(
 
 
 _SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9-]{1,47}$")
-
-
 _SHA256_RE = re.compile(r"^[0-9a-fA-F]{64}$")
-
-
 _CONTROL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
-
-
 _WS_RUN_RE = re.compile(r"[\r\n\t]+")
-
-
 MAX_PACKS_IN_CONTEXT = 20
-
-
 MAX_CATALOG_JSON_BYTES = 250_000
-
-
 _SCOPE_RANK = {"space": 0, "group": 1, "division": 2, "global": 3}
 
 

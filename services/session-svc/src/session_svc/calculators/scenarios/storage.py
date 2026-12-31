@@ -26,14 +26,8 @@ AgentsOrCoreCaller = require_caller_roles(
 
 
 SCENARIO_KIND = "scenario"
-
-
 SCENARIO_MIME = "application/vnd.conclave.scenario+json"
-
-
 MAX_SCENARIO_BYTES = 200_000
-
-
 _FIX_SOURCE = "quote the words that give this figure, or omit `source` to show it as an assumption"
 
 

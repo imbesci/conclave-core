@@ -31,11 +31,7 @@ from broker_svc.task_context import TaskContext, load_task_context, load_workflo
 from broker_svc.tool_call import ToolCall, load_approval_mode
 
 log = logging.getLogger("conclave.broker")
-
-
 app = create_app("broker-svc", ready=lambda: db.check())
-
-
 db = Database()
 
 

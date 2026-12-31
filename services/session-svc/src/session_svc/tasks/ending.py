@@ -115,11 +115,7 @@ def end_run(conn, task_id: str, status: str, usage: dict[str, Any] | None = None
 
 
 LOST_MARGIN_SECONDS = 3600
-
-
 LOST_CHAT_SECONDS = 24 * 3600
-
-
 UNSTARTED_SECONDS = 600
 
 

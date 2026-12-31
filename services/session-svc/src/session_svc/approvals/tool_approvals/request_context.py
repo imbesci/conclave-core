@@ -4,8 +4,6 @@ import contextvars
 from typing import Any
 
 CURRENT_APPROVAL_ID: contextvars.ContextVar[str] = contextvars.ContextVar("conclave_approval_id", default="")
-
-
 CURRENT_CALL_ID: contextvars.ContextVar[str] = contextvars.ContextVar("conclave_call_id", default="")
 
 

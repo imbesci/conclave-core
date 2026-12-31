@@ -15,20 +15,10 @@ from session_svc.monitors.readings.subjects import READING_SCHEMA
 from session_svc.monitors.store import last_values, newest_member_epoch, reading_floor
 
 BURST = timedelta(minutes=3)
-
-
 BACKOFF = (timedelta(minutes=15), timedelta(hours=1), timedelta(hours=4), timedelta(hours=24))
-
-
 FAILS_BEFORE_ATTENTION = 3
-
-
 DOCUMENTS_PER_CHECK = 10
-
-
 STUCK_AFTER = timedelta(hours=3)
-
-
 LIVE = ("watching", "attention")
 
 

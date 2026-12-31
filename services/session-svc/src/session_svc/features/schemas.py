@@ -61,6 +61,4 @@ class FeatureDecisionIn(BaseModel):
 
 
 FeatureNotifyIn = NotifyReminderIn
-
-
 FeatureCancelIn = CancelRequestIn

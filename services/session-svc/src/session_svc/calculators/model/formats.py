@@ -18,38 +18,16 @@ from session_svc.calculators.formula import grammar, numbers
 from session_svc.calculators.formula.grammar import Failure
 
 NUMBER_TYPES = ("number", "percent", "bps", "multiple", "currency")
-
-
 INPUT_TYPES = (*NUMBER_TYPES, "date", "choice", "switch")
-
-
 FORMATS = (*NUMBER_TYPES, "date", "yes_no")
-
-
 SCALE = {"percent": 100.0, "bps": 10_000.0}
-
-
 OPS = ("=", "!=", "<", "<=", ">", ">=")
-
-
 MAX_INPUTS, MAX_FORMULAS, MAX_TABLES, MAX_ROWS = 40, 80, 8, 50
-
-
 MAX_OUTPUTS, MAX_CHARTS, MAX_CASES, MAX_PERIODS, MAX_GRID = 16, 4, 20, 60, 9
-
-
 MAX_PROBLEMS = 12
-
-
 SWEEP_POINTS = 25
-
-
 MAX_TOTAL_STEPS = 2_000_000
-
-
 BIGGEST = 1e15
-
-
 _NAME_RE = re.compile(r"[a-z][a-z0-9_]{0,39}")
 
 

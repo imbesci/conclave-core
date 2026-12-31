@@ -8,8 +8,6 @@ from session_svc.grids.questions.rules import Question
 from session_svc.grids.reading import MAX_COLUMNS, MAX_ROWS
 
 MAX_GRIDS_LISTED = 60
-
-
 NEWEST_FIRST = 10
 
 

@@ -13,8 +13,6 @@ from session_svc.files.room_files import active_task
 from session_svc.platform_tools.task_access import check_person, is_alone
 
 ALL_BRIEF_SECTIONS = ("waiting", "alerts", "mentions", "finished", "monitors", "grids", "today")
-
-
 MAX_READ_ITEM_CHARS = 16_000
 
 

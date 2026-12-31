@@ -13,41 +13,17 @@ AgentsOrCoreCaller = require_caller_roles(
 
 
 FEATURE = "board"
-
-
 TOOL = "store1.query"
-
-
 PREVIEW = "preview"
-
-
 MAX_WIDGETS = 40
-
-
 MAX_READS_PER_MINUTE = 30
-
-
 MAX_STORED_ROWS = 400
-
-
 MAX_SOURCE_ROWS = 200
-
-
 MAX_STORED_BYTES = 200_000
-
-
 READING_SECONDS = 40
-
-
 RETRY_SECONDS = 60
-
-
 FORCE_SECONDS = 5
-
-
 Name = Field(pattern=r"^[a-z][a-z0-9_]{0,39}$")
-
-
 RecordKind = Literal["exposure", "position", "deal", "memo", "note"]
 
 

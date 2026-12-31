@@ -87,8 +87,6 @@ _SQL_UNIT_ALIAS_RE = re.compile(
 
 
 _FORBIDDEN_EXPORT_SEGMENTS = frozenset({"", "..", "dev", "proc", "sys", "fd", "stdout", "stderr", "stdin"})
-
-
 _ALLOWED_ABS_EXPORT_ROOTS = frozenset({"work", "workspace", "tmp"})
 
 

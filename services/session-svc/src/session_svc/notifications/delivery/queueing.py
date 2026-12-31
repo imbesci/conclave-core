@@ -28,26 +28,12 @@ from session_svc.notifications.preferences import (
 )
 
 log = logging.getLogger("conclave.notifications")
-
-
 LEASE_SECONDS = 90
-
-
 MAX_ATTEMPTS = 6
-
-
 STALE_HOURS = 24
-
-
 WATCHING_GRACE = 45
-
-
 EMAIL_GATHER = 120
-
-
 GATHER_AT = 4
-
-
 _NAMES = {c: name for c, name, _ in CATEGORIES}
 
 

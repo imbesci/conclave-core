@@ -5,17 +5,9 @@ from typing import Any, Literal
 from pydantic import BaseModel, Field
 
 MAX_TEMPLATE_BYTES = 9_500_000
-
-
 MAX_FONT_BYTES = 4_000_000
-
-
 MAX_FONTS_PER_PACK = 4
-
-
 ScopeKind = Literal["global", "division", "group", "space"]
-
-
 LogoPosKind = Literal["top_right", "top_left", "bottom_right", "bottom_left", "none"]
 
 

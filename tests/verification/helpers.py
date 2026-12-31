@@ -9,8 +9,6 @@ Covenant headroom is 18%. EBITDA was $344 million in Q4 2026."""
 
 
 GOOD = "Net leverage is 4.1x. Covenant headroom is 18%."
-
-
 MIXED = "Net leverage is 4.1x. Leverage has to fall by 14.6% to reach the target."
 
 

@@ -55,8 +55,6 @@ _AMBIGUOUS_REMOVAL_VERB = (
 
 
 _PERSONAL_DET = r"(?:my|our|that|this|those|these|your|all(?:\s+of)?\s+(?:my|our|those|these|your))"
-
-
 _GENERIC_DET = r"(?:the|any|all(?:\s+of)?(?:\s+the)?)"
 
 
@@ -95,8 +93,6 @@ _REMOVAL_CLAUSE_RE = re.compile(
 
 
 _EXPLICIT_VERB_CHECK_RE = re.compile(r"(?i)^(?:" + _EXPLICIT_REMOVAL_VERB + r")$")
-
-
 _UNAMBIGUOUS_NOUN_CHECK_RE = re.compile(r"(?i)^(?:" + _UNAMBIGUOUS_MEM_NOUN + r")$")
 
 

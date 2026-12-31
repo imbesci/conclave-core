@@ -15,11 +15,7 @@ AgentsOrCoreCaller = require_caller_roles(
 
 
 MAX_PARAM_VALUES = 20
-
-
 MAX_PARAM_VALUE_CHARS = 500
-
-
 MAX_RENDERED_PROMPT_CHARS = 16_000
 
 

@@ -17,17 +17,9 @@ from session_svc.notifications.delivery.results import record_result
 log = logging.getLogger("conclave.notifications")
 
 _db: Database | None = None
-
-
 _pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="conclave-send")
-
-
 _busy: set[Future] = set()
-
-
 _busy_lock = threading.Lock()
-
-
 _MAX_BUSY = 16
 
 

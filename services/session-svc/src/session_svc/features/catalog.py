@@ -19,26 +19,12 @@ from dataclasses import dataclass
 from typing import Any
 
 log = logging.getLogger("conclave.features")
-
-
 GLOBAL_FEATURES_CHANNEL = "global:features"
-
-
 VALID_CATEGORIES = ("workspaces", "automations", "room_tools", "integrations", "ai_controls")
-
-
 VALID_PRIVATE_ROOM_POLICIES = ("acting_user", "intersection")
-
-
 VALID_SCOPE_KINDS = ("global", "division", "space", "group", "user")
-
-
 VALID_OWNER_KINDS = ("role", "permission", "group", "user")
-
-
 VALID_STAGE_KINDS = ("owner", "role", "permission", "group", "user")
-
-
 MAX_FUTURE_DAYS = 365
 
 

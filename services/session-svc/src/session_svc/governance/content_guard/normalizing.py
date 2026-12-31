@@ -27,20 +27,10 @@ from typing import Any
 from fastapi import HTTPException
 
 NEUTRAL_RESTRICTED_MSG = "This content is restricted and cannot be shared in this room."
-
-
 UNREADABLE_MIP_SENTINEL = "__conclave_unreadable_sensitivity_label__"
-
-
 DLP_WINDOW_CHARS = 65_536
-
-
 DLP_WINDOW_OVERLAP = 512
-
-
 MAX_ADMISSION_CLAUSES = 16
-
-
 _UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", re.IGNORECASE)
 
 

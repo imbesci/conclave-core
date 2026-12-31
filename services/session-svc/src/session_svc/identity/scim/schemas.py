@@ -11,20 +11,10 @@ from pydantic import BaseModel, Field
 from session_svc.config.roles import IS_COMPLIANCE_SQL
 
 SCIM_USER_SCHEMA = "urn:ietf:params:scim:schemas:core:2.0:User"
-
-
 SCIM_GROUP_SCHEMA = "urn:ietf:params:scim:schemas:core:2.0:Group"
-
-
 SCIM_LIST_SCHEMA = "urn:ietf:params:scim:api:messages:2.0:ListResponse"
-
-
 SCIM_PATCH_SCHEMA = "urn:ietf:params:scim:api:messages:2.0:PatchOp"
-
-
 CONCLAVE_EXT_SCHEMA = "urn:conclave:params:scim:schemas:extension:1.0:User"
-
-
 _edge_or_core = require_caller_roles("edge:conclave-edge-api", "core:conclave-core")
 
 
@@ -49,8 +39,6 @@ def require_scim_or_core(
 
 
 ScimCaller = Depends(require_scim_or_core)
-
-
 _SCIM_PERSON = f"select principal.*, {IS_COMPLIANCE_SQL} as is_compliance from principal"
 
 

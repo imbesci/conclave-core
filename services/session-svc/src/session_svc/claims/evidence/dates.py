@@ -16,8 +16,6 @@ _MONTH = (
 
 
 _YEAR = r"(?:19|20)\d\d"
-
-
 _ORDINALS = {"first": 1, "second": 2, "third": 3, "fourth": 4}
 
 

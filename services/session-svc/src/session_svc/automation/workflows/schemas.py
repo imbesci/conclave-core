@@ -7,17 +7,9 @@ from typing import Any, Literal
 from pydantic import BaseModel, Field
 
 log = logging.getLogger("conclave.workflows")
-
-
 _STATE_KEY_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,119}$")
-
-
 MAX_STATE_VALUE_BYTES = 65_536
-
-
 MAX_STATE_KEYS_PER_WORKFLOW = 100
-
-
 MAX_MANUAL_RUNS_PER_HOUR = 30
 
 

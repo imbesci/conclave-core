@@ -3,14 +3,8 @@ from __future__ import annotations
 import re
 
 _DIVISION_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_]{1,48}$")
-
-
 _SPACE_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{1,60}$")
-
-
 _TOOL_PATTERN_RE = re.compile(r"^[a-z0-9_-]+\.(\*|[a-z0-9_-]+)$")
-
-
 _VALID_AGENT_ROLES = {"lead", "subagent", "analyst", "researcher", "reviewer"}
 
 
@@ -30,11 +24,7 @@ _PROMPT_ROLES = {
 
 
 _MAX_SYSTEM_PROMPT_CHARS = 32_000
-
-
 _VALID_BARRIERS = {"public", "private"}
-
-
 _BARRIER_RE = re.compile(r"^[a-z0-9][a-z0-9:_-]{0,63}$")
 
 

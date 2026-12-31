@@ -46,8 +46,6 @@ _UNIT = r"""%|percent(?:age\spoints?)?\b|per\s?cent\b|ppts?\b|pp\b|bps\b|basis\s
 
 
 _MINOR_UNITS = {"p": "GBP", "pence": "GBP", "¢": "USD", "cents": "USD", "cent": "CENT", "c": "CENT"}
-
-
 _MINOR_SCALE = -2
 
 
