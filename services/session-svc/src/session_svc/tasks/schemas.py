@@ -5,7 +5,7 @@ from typing import Any, Literal
 from conclave_service import require_caller_roles
 from pydantic import BaseModel, Field
 
-from session_svc.tasks.creation import MAX_ATTACHED_ARTIFACTS
+from session_svc.tasks.task_attachments import MAX_ATTACHED_ARTIFACTS
 
 _AGENTS_WORKER_OR_CORE = require_caller_roles("agents:conclave-agents-worker", "core:conclave-core")
 

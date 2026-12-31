@@ -1,387 +1,43 @@
 from __future__ import annotations
 
 import hashlib
-import json
-import re
-from datetime import UTC, datetime, timedelta
-from pathlib import Path
 from typing import Any
 
 from conclave_contracts import server_of_tool
 from conclave_db import Database
 from conclave_labels import label_set_readable
-from conclave_policy import flow_allowed
-from conclave_service import EdgeOrCoreCaller, ServiceCaller, new_id
+from conclave_service import EdgeOrCoreCaller, ServiceCaller
 from fastapi import APIRouter, HTTPException
 
 from session_svc.access.permissions import can
-from session_svc.approvals.approval_cards import post_card
 from session_svc.approvals.confirmations import (
     FOR_THE_PERSON,
     IN_ROOM,
-    KEPT,
     RULE_ASKS_HERE,
     RULE_ASKS_MEMBER,
     RULE_ASKS_SOURCE,
     _both_rules,
-    new_stages,
     person_first,
 )
-from session_svc.approvals.policy_matching import (
-    _args_digest,
-    call_digest,
-    evaluate_approval_policies,
-    expire_pending_approvals,
-)
+from session_svc.approvals.policy_matching import evaluate_approval_policies
 from session_svc.approvals.policy_schemas import SimulateApprovalIn, ToolGateCheckIn, _NobodyToApprove
-from session_svc.approvals.stages import ensure_approval_satisfies_stages, rewrite_stages_for_service_workflow
+from session_svc.approvals.routes.approval_evidence import (
+    _add_connector_evidence,
+    _attachment_bytes,
+    _check_email_recipients,
+    _evidence_without_policy,
+    _read_labels_and_trust,
+)
+from session_svc.approvals.routes.approval_requests import (
+    _announce_request,
+    _recheck_attachments,
+    _request_approval,
+)
 from session_svc.approvals.tool_approvals.modes import requires_default_approval
-from session_svc.approvals.who_decides import nobody_for
-from session_svc.config.connector_ids import _BUILTIN_MCP_SERVERS
 from session_svc.config.playbook_access import workflow_for_task
 from session_svc.config.roles import _require_active
 from session_svc.config.tool_arguments import canonical_tool_args
 from session_svc.config.tool_policy import check_tool_policy_allowed, is_connector_write_tool
-
-
-def _attachment_bytes(art, uri):
-    if art.get("inline_content") is not None:
-        att_bytes = str(art["inline_content"]).encode()
-    elif uri.startswith("file://"):
-        p = Path(uri.removeprefix("file://"))
-        if not p.is_file():
-            raise ValueError("file not found")
-        att_bytes = p.read_bytes()
-    elif uri.startswith("s3://"):
-        import boto3
-
-        bkt, _, key = uri.removeprefix("s3://").partition("/")
-        if not bkt or not key:
-            raise ValueError("invalid s3 URI")
-        att_bytes = boto3.client("s3").get_object(Bucket=bkt, Key=key)["Body"].read()
-    else:
-        raise ValueError("attachment bytes unavailable")
-    return att_bytes
-
-
-def _check_email_recipients(conn, label_ids, canon):
-    recipients = canon["to"]
-    if not recipients:
-        return {"status": "declined", "reason": "no recipients"}
-    known = {
-        r["principal_id"]
-        for r in conn.execute(
-            "select principal_id from principal where principal_id = any(%s)", (recipients,)
-        ).fetchall()
-    }
-    unknown = sorted(set(recipients) - known)
-    if unknown:
-        return {"status": "declined", "reason": f"unknown recipients: {', '.join(unknown)}"}
-    if not flow_allowed(conn, label_ids, recipients):
-        return {
-            "status": "declined",
-            "reason": "This work includes information that can't go to all of these recipients.",
-        }
-
-
-def _add_connector_evidence(body: ToolGateCheckIn, conn, server, wf, is_write_connector, ev):
-    if (
-        wf
-        and is_write_connector
-        and server == "actions"
-        and not ev["required"]
-        and requires_default_approval(conn, body.tool)
-    ):
-        ev = {
-            **ev,
-            "required": True,
-            "stages": [{"role": "requester"}],
-            "matched_policies": [
-                {
-                    "policy_id": None,
-                    "name": f"Workflow outbound action approval ({wf['name']})",
-                    "owner_tier": "platform",
-                }
-            ],
-        }
-    return ev
-
-
-def _approval_summary(
-    body: ToolGateCheckIn, canon, untrusted, email_attachments_meta: list[dict[str, Any]], ev, stages_init
-) -> dict[str, Any]:
-    _tool_actions = {
-        "actions.email_send": "Send email",
-        "actions.teams_send": "Send Teams message",
-        "crm.create_note": "Save CRM client note",
-        "docs.publish": "Publish document to library",
-        "sandbox.export": "Export sandbox file",
-        "sandbox.snapshot": "Snapshot sandbox workspace",
-        "sandbox.office_create": "Create Office document",
-        "sandbox.office_mutate": "Edit Office document",
-        "sandbox.render_deliverable": "Generate Office deliverable",
-        "sandbox.exec": "Run sandbox command",
-        "sandbox.python": "Run Python analysis",
-        "artifacts.create": "Create artifact",
-        "artifacts.revise": "Revise artifact",
-        "conclave.start_session": "Start a private session",
-        "conclave.copy_to_room": "Copy to another room",
-        "conclave.create_grid": "Set up a review grid",
-        "conclave.post_to_room": "Post to another room",
-        "conclave.save_draft": "Save a draft",
-        "conclave.create_room": "Create a shared room",
-        "conclave.invite_member": "Invite member to room",
-        "conclave.fork_room": "Fork conversation into new room",
-        "conclave.update_room": "Update room settings",
-        "conclave.promote_item": "Promote pre-join item to room",
-        "grids.add_columns": "Add questions to review grid",
-        "grids.add_files": "Add files to review grid",
-        "grids.rerun": "Re-run review grid cells",
-        "grids.stop": "Stop active review grid",
-        "monitors.update": "Update monitor configuration",
-        "monitors.resume": "Resume paused monitor",
-        "monitors.check_now": "Run immediate monitor check",
-        "monitors.follow": "Update monitor alert subscription",
-        "monitors.delete": "Delete monitor",
-        "calculators.propose_promotion": "Propose calculator library promotion",
-        "workflows.run": "Trigger autonomous workflow run",
-        "memory.pin": "Pin note to room context",
-        "memory.unpin": "Remove pinned room note",
-        "comments.add": "Add review comment",
-        "comments.resolve": "Resolve or reopen review comment",
-        "reviews.apply_comments": "Apply review comments as tracked changes",
-        "file_sources.import": "Import file from external source",
-        "digest.mark": "Update Daily Digest item state",
-        "notifications.manage": "Update notifications or mute settings",
-        "admin.propose_feature_request": "Propose feature flag change",
-        "compliance.propose_request": "Propose compliance exception or release",
-    }
-    human_action = _tool_actions.get(body.tool)
-    if not human_action:
-        leaf = body.tool.split(".", 1)[-1].replace("_", " ").strip().title()
-        human_action = f'Run "{leaf}"' if leaf else f"Run {body.tool}"
-    compact_summary: dict[str, Any] = {
-        "action": human_action,
-        "tool": body.tool,
-        "matched_policies": [p["name"] for p in ev["matched_policies"]],
-        "stages": stages_init,
-        "integrity": "untrusted_data_read" if untrusted else "user_only",
-    }
-    if isinstance(canon.get("to"), list):
-        compact_summary["to"] = canon["to"]
-    if canon.get("subject"):
-        compact_summary["subject"] = str(canon["subject"])[:200]
-    if canon.get("path"):
-        compact_summary["path"] = str(canon["path"])[:200]
-    if canon.get("source"):
-        compact_summary["source"] = str(canon["source"])[:200]
-    if canon.get("output_path"):
-        compact_summary["output_path"] = str(canon["output_path"])[:200]
-    if canon.get("artifact_id"):
-        compact_summary["artifact_id"] = str(canon["artifact_id"])[:120]
-    if "export_artifact" in canon:
-        compact_summary["export_artifact"] = bool(canon["export_artifact"])
-    if canon.get("bytes") is not None:
-        compact_summary["bytes"] = canon["bytes"]
-    if canon.get("content_sha256"):
-        compact_summary["content_sha256"] = str(canon["content_sha256"])[:80]
-    if canon.get("body"):
-        compact_summary["preview"] = str(canon["body"])[:280]
-    if email_attachments_meta:
-        compact_summary["attachments"] = email_attachments_meta
-    if body.tool == "docs.publish":
-        if canon.get("label_groups"):
-            compact_summary["audience"] = f"Groups: {', '.join(canon['label_groups'])}"
-        elif canon.get("audience") == "firm_wide":
-            compact_summary["audience"] = "Firm-wide (all employees)"
-    return compact_summary
-
-
-def _add_proposal_to_summary(server, canon, proposal, compact_summary: dict[str, Any]) -> None:
-    if (
-        canon
-        and not proposal
-        and (
-            server not in _BUILTIN_MCP_SERVERS
-            or not any(
-                k in compact_summary
-                for k in ("to", "subject", "path", "source", "output_path", "artifact_id", "preview")
-            )
-        )
-    ):
-        _secret_key_re = re.compile(
-            r"(?:token|secret|password|passwd|api[_-]?key|authorization|cookie|bearer)", re.IGNORECASE
-        )
-        safe_preview = {
-            str(k)[:48]: ("[redacted]" if _secret_key_re.search(str(k)) else v)
-            for k, v in list(canon.items())[:12]
-        }
-        compact_summary["args_preview"] = json.dumps(safe_preview, default=str, separators=(",", ":"))[:360]
-
-
-def _read_labels_and_trust(conn, task, wf):
-    from session_svc.spaces.membership.untrusted_reads import task_has_untrusted_reads
-
-    reads = conn.execute(
-        "select distinct label_id from read_log where root_task_id = %s order by label_id",
-        (task["root_task_id"],),
-    ).fetchall()
-    label_ids = [r["label_id"] for r in reads]
-    untrusted = task_has_untrusted_reads(conn, task["root_task_id"], exempt_history=True)
-    tier1_tainted = bool(
-        untrusted
-        or task_has_untrusted_reads(conn, task["root_task_id"], exempt_history=False)
-        or (wf and wf.get("untrusted_trigger"))
-    )
-    return label_ids, untrusted, tier1_tainted
-
-
-def _evidence_without_policy(space, wf, ev):
-    ev = {
-        **ev,
-        "required": True,
-        "stages": rewrite_stages_for_service_workflow(ev["stages"], space, wf, require_human_stage=True),
-    }
-    if not ev["matched_policies"]:
-        ev["matched_policies"] = [
-            {
-                "policy_id": None,
-                "name": f"Workflow write approval ({wf['name']})",
-                "owner_tier": "platform",
-            }
-        ]
-    return ev
-
-
-def _request_approval(
-    body: ToolGateCheckIn,
-    conn,
-    server,
-    task,
-    canon,
-    proposal,
-    wf,
-    untrusted,
-    email_attachments_meta: list[dict[str, Any]],
-    ev,
-):
-    if server == "actions" or not body.call_id:
-        digest = _args_digest(canon)
-    else:
-        digest = call_digest(canon, body.call_id)
-    root = conn.execute(
-        "select requested_by from task where task_id = %s", (task["root_task_id"],)
-    ).fetchone()
-    approver = root["requested_by"]
-    stages_init = new_stages(conn, ev["stages"])
-    compact_summary = _approval_summary(body, canon, untrusted, email_attachments_meta, ev, stages_init)
-    _add_proposal_to_summary(server, canon, proposal, compact_summary)
-    full_summary = {
-        **compact_summary,
-        "args": canon,
-        **({"call_id": body.call_id} if body.call_id and server != "actions" else {}),
-        **(proposal or {}),
-    }
-    if canon.get("body"):
-        full_summary["body"] = str(canon["body"])
-
-    policy_id = ev["matched_policies"][0]["policy_id"]
-    expire_pending_approvals(conn, space_id=task["space_id"])
-    ttl_min = int(ev.get("ttl_minutes") or 4320)
-    if wf:
-        ttl_min = min(ttl_min, 1440)
-    expires_at = datetime.now(UTC) + timedelta(minutes=ttl_min)
-    row = conn.execute(
-        """
-                insert into approval (approval_id, task_id, approver, tool, args_digest, summary, policy_id, stages, current_stage, expires_at)
-                values (%s, %s, %s, %s, %s, %s, %s, %s, 0, %s)
-                on conflict (task_id, tool, args_digest) do update set summary = approval.summary
-                returning *
-                """,
-        (
-            new_id("apr"),
-            body.task_id,
-            approver,
-            body.tool,
-            digest,
-            json.dumps(full_summary, default=str),
-            policy_id,
-            json.dumps(stages_init),
-            expires_at,
-        ),
-    ).fetchone()
-    if proposal:
-        full_summary |= {k: row["summary"][k] for k in KEPT if k in row["summary"]}
-    row = ensure_approval_satisfies_stages(
-        conn,
-        row,
-        required_stages=ev["stages"],
-        policy_id=policy_id,
-        summary_doc=full_summary,
-    )
-    if row["status"] == "pending":
-        nobody = nobody_for(conn, row, task=task)
-        if nobody:
-            raise _NobodyToApprove(nobody)
-    from session_svc.verification.send_gate.requesting import approval_requested
-
-    row = approval_requested(conn, row, task)
-    return approver, compact_summary, row
-
-
-def _recheck_attachments(email_attachments_meta: list[dict[str, Any]], row):
-    if row["status"] == "approved" and email_attachments_meta:
-        existing_atts = {
-            str(a.get("artifact_id")): str(a.get("sha256") or "")
-            for a in ((row.get("summary") or {}).get("attachments") or [])
-            if isinstance(a, dict)
-        }
-        for item in email_attachments_meta:
-            if existing_atts.get(item["artifact_id"]) != item["sha256"]:
-                return {
-                    "status": "declined",
-                    "approval_id": row["approval_id"],
-                    "reason": f"attachment {item['artifact_id']} changed after approval",
-                }
-
-
-def _announce_request(
-    conn, space, label_ids, task, proposal, ev, approver, compact_summary, row
-) -> dict | None:
-    if row["status"] == "pending":
-        post_card(
-            conn,
-            space=space,
-            task=task,
-            approval=row,
-            label_ids=label_ids,
-            card={
-                "approval_id": row["approval_id"],
-                "approver": approver,
-                **compact_summary,
-                **({"confirm": row["summary"]["confirm"]} if proposal else {}),
-                "stages": row["stages"],
-                "expires_at": row["expires_at"].isoformat() if row.get("expires_at") else None,
-            },
-        )
-        res_out = {
-            "status": "approval_required",
-            "approval_id": row["approval_id"],
-            "approver": approver,
-            "stages": row["stages"],
-            "expires_at": row["expires_at"].isoformat() if row.get("expires_at") else None,
-            "matched_policies": ev["matched_policies"],
-        }
-    else:
-        res_out = {
-            "status": "approved"
-            if row["status"] == "approved"
-            else ("expired" if row["status"] == "expired" else "declined"),
-            "approval_id": row["approval_id"],
-            "stages": row["stages"],
-            "matched_policies": ev["matched_policies"],
-        }
-    return res_out
 
 
 def add_tool_gate_routes(router: APIRouter, db: Database) -> None:

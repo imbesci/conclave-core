@@ -4,7 +4,8 @@ from collections import defaultdict
 from copy import deepcopy
 from typing import Any
 
-from session_svc.diagrams.model.compiling import _wins_over, compile_semantic_spec, sanitize_app_state
+from session_svc.diagrams.model.compiling import _wins_over, compile_semantic_spec
+from session_svc.diagrams.model.compiling_nodes import sanitize_app_state
 from session_svc.diagrams.model.indices import assign_missing_indices
 from session_svc.diagrams.model.limits import (
     MAX_DESC_LEN,

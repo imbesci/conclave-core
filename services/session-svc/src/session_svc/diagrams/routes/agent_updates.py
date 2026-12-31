@@ -15,7 +15,8 @@ from session_svc.diagrams.access import (
     _scan_diagram_dlp,
     _true_latest_meta,
 )
-from session_svc.diagrams.model import describing, limits, patching, validation
+from session_svc.diagrams.model import describing, limits, validation
+from session_svc.diagrams.model.patching import applying
 from session_svc.diagrams.schemas import AgentDiagramUpdateIn
 from session_svc.diagrams.versions import (
     _conflict_409_opaque,
@@ -111,7 +112,7 @@ def _save_agent_update(
     live_vis_epoch: int | None,
 ) -> dict[str, Any]:
     try:
-        doc = patching.apply_patch(
+        doc = applying.apply_patch(
             parent_doc,
             title=body.title,
             description=body.description,

@@ -16,7 +16,7 @@ from session_svc.memory.lanes import build_task_memory_context
 from session_svc.memory.ranking import rank_memories_hybrid
 from session_svc.memory.reading_rights import can_viewer_read_memory
 from session_svc.memory.reads import record_memory_read
-from session_svc.memory.reinforcement import create_or_reinforce_autonomous_memory
+from session_svc.memory.reinforcement.creating import create_or_reinforce_autonomous_memory
 from session_svc.memory.route_helpers import (
     _check_memory_task_policy,
     _claim_tool_call,

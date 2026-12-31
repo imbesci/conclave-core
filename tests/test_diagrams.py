@@ -7,8 +7,9 @@ import json
 
 import pytest
 from conftest import CoreFactory, ok
-from session_svc.diagrams.model import compiling, describing, limits, merging, patching, sanitizing
+from session_svc.diagrams.model import compiling, describing, limits, merging, sanitizing
 from session_svc.diagrams.model import indices as model_indices
+from session_svc.diagrams.model.patching import applying
 
 
 def test_compile_semantic_spec_auto_layout_magnetic_arrows_frames_and_indices():
@@ -137,7 +138,7 @@ def test_apply_patch_preserves_human_freedraw_reroutes_arrows_and_fixes_m14():
     )
     old_arrow_x = next(e["x"] for e in v1["elements"] if e["id"] == "e1")
 
-    v2 = patching.apply_patch(
+    v2 = applying.apply_patch(
         v1,
         update_nodes=[{"id": "b", "x": 650, "y": 240, "label": "Compliance Review"}],
         add_nodes=[
@@ -151,7 +152,7 @@ def test_apply_patch_preserves_human_freedraw_reroutes_arrows_and_fixes_m14():
     assert by_id["e1"]["x"] != old_arrow_x or by_id["e1"]["points"][-1][1] > 0
     assert by_id["z1"]["x"] + by_id["z1"]["width"] >= by_id["a2"]["x"] + by_id["a2"]["width"]
 
-    v3 = patching.apply_patch(
+    v3 = applying.apply_patch(
         v2,
         remove_ids=["c"],
         add_nodes=[{"id": "c", "type": "ellipse", "label": "Reborn Approved", "color": "blue"}],
@@ -170,7 +171,7 @@ def test_apply_patch_preserves_human_freedraw_reroutes_arrows_and_fixes_m14():
         ({"update_edges": [{"id": "e1", "bogus_field": 123}]}, "bogus_field"),
     ):
         with pytest.raises(limits.DiagramProblems) as exc:
-            patching.apply_patch(v3, **kw)
+            applying.apply_patch(v3, **kw)
         assert expected in str(exc.value)
 
 

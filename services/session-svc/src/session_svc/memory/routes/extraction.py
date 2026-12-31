@@ -12,7 +12,7 @@ from session_svc.memory.lanes import _mem_recency_key
 from session_svc.memory.memory_rules import MAX_STANDING_CORRECTIONS
 from session_svc.memory.quote_verification import space_baseline_labels, verify_requester_quote
 from session_svc.memory.reading_rights import _personal_min_non_revoked_epoch
-from session_svc.memory.reinforcement import create_or_reinforce_autonomous_memory
+from session_svc.memory.reinforcement.creating import create_or_reinforce_autonomous_memory
 from session_svc.memory.route_helpers import _claim_tool_call, _finish_tool_call, _lock_root_task
 from session_svc.memory.schemas import ExtractedMemoryItem, ExtractMemoriesIn
 from session_svc.messages.history.taint import _active_task_for_context
