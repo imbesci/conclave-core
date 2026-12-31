@@ -18,6 +18,8 @@ SESSION_SVC_DIR = (
     pathlib.Path(__file__).resolve().parents[1] / "services" / "session-svc" / "src" / "session_svc"
 )
 
+VIEWER_ACCESS_PACKAGE = "access.viewer_access"
+
 VIEWER_ACCESS_FUNCTIONS = frozenset(
     {
         "require_active_principal",
@@ -33,7 +35,6 @@ VIEWER_ACCESS_FUNCTIONS = frozenset(
         "visible_task",
         "visible_artifact_scope",
         "visible_artifact",
-        "is_active_compliance",
         "approval_has_compliance_stage",
         "compliance_may_see_space_item",
         "viewer_may_read_approval",
@@ -48,18 +49,19 @@ ROLE_CHECK_STRINGS = frozenset(
 ROLE_CHECK_CALLS = frozenset({"can", "can_any", "require_permission", "permission_scopes", "permissions_of"})
 CENTRAL_ROLE_HELPERS = frozenset(
     {
-        ("viewer_access", "compliance_may_see_space_item"),
-        ("viewer_access", "viewer_may_read_approval"),
-        ("viewer_access", "approval_still_authorized_to_send"),
-        ("approval_engine", "can_decide_approval_stage"),
-        ("approval_engine", "stage_key"),
-        ("approval_engine", "stage_spec"),
-        ("features", "can_decide_feature_stage"),
-        ("calculator_library", "can_decide_promotion_stage"),
-        ("memory_engine", "can_decide_memory_change_stage"),
-        ("pages_api", "can_decide_page_share"),
-        ("widget_shares", "can_decide_widget_share"),
-        ("notify_events", "deciders"),
+        ("access.viewer_access.approvals", "compliance_may_see_space_item"),
+        ("access.viewer_access.approvals", "viewer_may_read_approval"),
+        ("access.viewer_access.cancelling", "approval_still_authorized_to_send"),
+        ("approvals.stages", "can_decide_approval_stage"),
+        ("approvals.confirmations", "stage_key"),
+        ("approvals.confirmations", "stage_spec"),
+        ("features.validation", "can_decide_feature_stage"),
+        ("calculators.library.promotion_stages", "can_decide_promotion_stage"),
+        ("memory.change_stages", "can_decide_memory_change_stage"),
+        ("pages.sharing", "can_decide_page_share"),
+        ("widgets.sharing.rules", "can_decide_widget_share"),
+        ("notifications.event_notices.settling", "deciders"),
+        ("config.playbook_access", "can_view_playbook"),
     }
 )
 
@@ -663,17 +665,26 @@ def _collect_routes(obj: Any, prefix: str = "") -> list[tuple[str, APIRoute]]:
     return out
 
 
+def _module_name(path: pathlib.Path) -> str:
+    parts = path.relative_to(SESSION_SVC_DIR).with_suffix("").parts
+    return ".".join(parts[:-1] if parts[-1] == "__init__" else parts)
+
+
+def _is_viewer_access(mod: str) -> bool:
+    return mod == VIEWER_ACCESS_PACKAGE or mod.startswith(f"{VIEWER_ACCESS_PACKAGE}.")
+
+
 def _build_call_graph() -> tuple[dict[tuple[str, str], set[str]], dict[str, dict[str, tuple[str, str]]]]:
     func_calls: dict[tuple[str, str], set[str]] = {}
     mod_imports: dict[str, dict[str, tuple[str, str]]] = {}
 
-    for py in sorted(SESSION_SVC_DIR.glob("*.py")):
+    for py in sorted(SESSION_SVC_DIR.rglob("*.py")):
         tree = ast.parse(py.read_text(), filename=str(py))
-        mod = py.stem
+        mod = _module_name(py)
         imp = mod_imports.setdefault(mod, {})
         for node in ast.walk(tree):
-            if isinstance(node, ast.ImportFrom) and node.level >= 1 and node.module:
-                tmod = node.module.split(".")[-1]
+            if isinstance(node, ast.ImportFrom) and (node.module or "").startswith("session_svc."):
+                tmod = node.module.removeprefix("session_svc.")
                 for alias in node.names:
                     imp[alias.asname or alias.name] = (tmod, alias.name)
 
@@ -718,8 +729,8 @@ def _uses_viewer_access(
     def _resolve(cur_mod: str, sym: str, hops: int = 0) -> tuple[str, str] | None:
         if hops > 4:
             return None
-        if cur_mod == "viewer_access" and sym in VIEWER_ACCESS_FUNCTIONS:
-            return ("viewer_access", sym)
+        if _is_viewer_access(cur_mod) and sym in VIEWER_ACCESS_FUNCTIONS:
+            return (cur_mod, sym)
         if (cur_mod, sym) in func_calls:
             return (cur_mod, sym)
         imp = mod_imports.get(cur_mod, {})
@@ -732,11 +743,19 @@ def _uses_viewer_access(
         target = _resolve(mod, callee)
         if target:
             tmod, tname = target
-            if tmod == "viewer_access" and tname in VIEWER_ACCESS_FUNCTIONS:
+            if _is_viewer_access(tmod) and tname in VIEWER_ACCESS_FUNCTIONS:
                 found.add(tname)
             else:
                 found |= _uses_viewer_access(tmod, tname, func_calls, mod_imports, depth=depth + 1, seen=seen)
     return found
+
+
+def test_guard_reads_the_whole_service():
+    func_calls, mod_imports = _build_call_graph()
+    names = {name for mod, name in func_calls if _is_viewer_access(mod)}
+    assert VIEWER_ACCESS_FUNCTIONS <= names
+    assert CENTRAL_ROLE_HELPERS <= set(func_calls)
+    assert len(mod_imports) > 400
 
 
 def test_every_viewer_and_room_route_uses_shared_viewer_access_helper(apps):
@@ -748,12 +767,12 @@ def test_every_viewer_and_room_route_uses_shared_viewer_access_helper(apps):
     assert len(routes) > 200, f"Expected full session_svc route table, found only {len(routes)}"
 
     for mod, fn in (
-        ("file_text", "readable_file"),
-        ("artifacts_api", "viewer_artifact"),
-        ("grid_read", "open_grid"),
-        ("search_sources", "load_viewer"),
-        ("config_common", "_require_active"),
-        ("notifications_api", "_me"),
+        ("files.text.storage", "readable_file"),
+        ("documents.artifacts.versions", "viewer_artifact"),
+        ("grids.reading", "open_grid"),
+        ("search.sources.viewer", "load_viewer"),
+        ("config.roles", "_require_active"),
+        ("notifications.access", "_me"),
     ):
         assert _uses_viewer_access(mod, fn, func_calls, mod_imports), (
             f"Shared wrapper {mod}.{fn} no longer delegates to viewer_access!"
@@ -762,7 +781,7 @@ def test_every_viewer_and_room_route_uses_shared_viewer_access_helper(apps):
     violations: list[str] = []
     for full_path, route in sorted(routes, key=lambda x: (x[0], sorted(x[1].methods))):
         ep = route.endpoint
-        mod = ep.__module__.split(".")[-1]
+        mod = ep.__module__.removeprefix("session_svc.")
         fn = ep.__name__
         sig = inspect.signature(ep)
         params = set(sig.parameters.keys())
@@ -800,7 +819,7 @@ def test_guard_catches_unprotected_synthetic_handler():
     assert not _uses_viewer_access("synthetic_api", "get_secret_notes", func_calls, mod_imports)
 
     func_calls_ok = {("synthetic_api", "get_secret_notes"): {"room_scope", "execute"}}
-    mod_imports_ok = {"synthetic_api": {"room_scope": ("viewer_access", "room_scope")}}
+    mod_imports_ok = {"synthetic_api": {"room_scope": ("access.viewer_access.rooms", "room_scope")}}
     assert "room_scope" in _uses_viewer_access(
         "synthetic_api", "get_secret_notes", func_calls_ok, mod_imports_ok
     )
@@ -809,9 +828,9 @@ def test_guard_catches_unprotected_synthetic_handler():
 def _collect_role_checks() -> dict[tuple[str, str], set[str]]:
     """Map ``(module, function)`` -> direct Compliance/admin role checks found in its AST."""
     out: dict[tuple[str, str], set[str]] = {}
-    for py in sorted(SESSION_SVC_DIR.glob("*.py")):
+    for py in sorted(SESSION_SVC_DIR.rglob("*.py")):
         tree = ast.parse(py.read_text(), filename=str(py))
-        mod = py.stem
+        mod = _module_name(py)
 
         class _RoleVisitor(ast.NodeVisitor):
             def __init__(self, module_name: str) -> None:
@@ -862,7 +881,7 @@ def _direct_role_checks(
     if (
         (mod, fn_name) in seen
         or depth > 6
-        or mod == "viewer_access"
+        or _is_viewer_access(mod)
         or (mod, fn_name) in CENTRAL_ROLE_HELPERS
     ):
         return set()
@@ -908,7 +927,7 @@ def test_room_content_routes_do_not_bypass_viewer_access_with_role_checks(apps):
     violations: list[str] = []
     for full_path, route in sorted(routes, key=lambda x: (x[0], sorted(x[1].methods))):
         ep = route.endpoint
-        mod = ep.__module__.split(".")[-1]
+        mod = ep.__module__.removeprefix("session_svc.")
         fn = ep.__name__
         hits = _direct_role_checks(mod, fn, func_calls, mod_imports, role_hits)
         if not hits:
@@ -928,7 +947,9 @@ def test_guard_catches_role_bypass_after_calling_viewer_access():
     """Self-test: a handler that calls require_active_principal AND THEN checks is_compliance to skip
     membership/visibility checks passes the basic helper check but FAILS the role-bypass guard."""
     func_calls = {("leaky_api", "read_private_draft"): {"require_active_principal", "execute"}}
-    mod_imports = {"leaky_api": {"require_active_principal": ("viewer_access", "require_active_principal")}}
+    mod_imports = {
+        "leaky_api": {"require_active_principal": ("access.viewer_access.rooms", "require_active_principal")}
+    }
     role_hits = {("leaky_api", "read_private_draft"): {"is_compliance"}}
 
     assert _uses_viewer_access("leaky_api", "read_private_draft", func_calls, mod_imports)
@@ -941,8 +962,8 @@ def test_guard_catches_role_bypass_after_calling_viewer_access():
     }
     safe_imports = {
         "safe_api": {
-            "require_active_principal": ("viewer_access", "require_active_principal"),
-            "compliance_may_see_space_item": ("viewer_access", "compliance_may_see_space_item"),
+            "require_active_principal": ("access.viewer_access.rooms", "require_active_principal"),
+            "compliance_may_see_space_item": ("access.viewer_access.rooms", "compliance_may_see_space_item"),
         }
     }
     assert not _direct_role_checks("safe_api", "read_private_draft", safe_calls, safe_imports, {})
@@ -953,7 +974,7 @@ def test_agent_tools_manifest_pinned_hash_and_routes():
     import hashlib
     import json
 
-    manifest_path = SESSION_SVC_DIR / "agent_tools_manifest.json"
+    manifest_path = SESSION_SVC_DIR / "agents" / "agent_tools_manifest.json"
     raw = manifest_path.read_bytes()
     assert (
         hashlib.sha256(raw).hexdigest() == "72af6e8e0a860aeef9920c63e14f5c28861ca64bafb1299995265f25c6d23282"
