@@ -473,3 +473,12 @@ def test_subprocess_env_propagation_and_start_span():
         sc = trace.get_current_span(extracted).get_span_context()
         assert f"{sc.trace_id:032x}" == tid
         assert current_trace_headers()["traceparent"].startswith(f"00-{tid}-")
+
+
+def test_configure_logging_updates_default_service_name():
+    from conclave_telemetry.formatters import configure_logging
+    from conclave_telemetry.logging import _build_record_dict
+
+    configure_logging("audit-exporter")
+    rec = logging.LogRecord("test", logging.INFO, __file__, 1, "exported", (), None)
+    assert _build_record_dict(rec, "")["service"] == "audit-exporter"

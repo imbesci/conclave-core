@@ -14,7 +14,7 @@ dependencies = [
 ]
 
 [project.scripts]
-conclave-audit-export = "session_svc.audit:main"
+conclave-audit-export = "session_svc.governance.audit.command_line:main"
 
 [build-system]
 requires = ["hatchling"]

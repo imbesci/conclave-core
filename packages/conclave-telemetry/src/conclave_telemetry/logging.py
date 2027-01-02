@@ -15,6 +15,11 @@ _FACTORY_INSTALLED: bool = False
 _PREV_RECORD_FACTORY = logging.getLogRecordFactory()
 
 
+def _set_default_service_name(service_name: str) -> None:
+    global _SERVICE_NAME
+    _SERVICE_NAME = service_name
+
+
 _STD_LOG_RECORD_ATTRS: frozenset[str] = frozenset(
     {
         "args",

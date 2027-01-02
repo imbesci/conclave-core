@@ -5,7 +5,11 @@ import logging
 import os
 import sys
 
-from conclave_telemetry.logging import _build_record_dict, _install_record_factory
+from conclave_telemetry.logging import (
+    _build_record_dict,
+    _install_record_factory,
+    _set_default_service_name,
+)
 
 
 class ConclaveJsonFormatter(logging.Formatter):
@@ -72,8 +76,7 @@ class ConclavePrettyFormatter(logging.Formatter):
 
 def configure_logging(service_name: str, *, level: str | None = None) -> None:
     """Install Conclave's unified structured logger on the root logger (and uvicorn loggers)."""
-    global _SERVICE_NAME
-    _SERVICE_NAME = service_name
+    _set_default_service_name(service_name)
     _install_record_factory()
 
     lvl_name = (level or os.environ.get("LOG_LEVEL") or "INFO").upper()
